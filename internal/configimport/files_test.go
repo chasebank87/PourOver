@@ -21,12 +21,12 @@ func TestImportFile_RegularFile(t *testing.T) {
 		TargetDecl: "~/.zshrc",
 		RelSource:  "config/home/zshrc",
 	}
-	link, err := ImportFile(cfgDir, c)
+	out, err := ImportFile(cfgDir, c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if link.Source != "config/home/zshrc" || link.Target != "~/.zshrc" {
-		t.Fatalf("link = %+v", link)
+	if link := out.Link; link.Source != "config/home/zshrc" || link.Target != "~/.zshrc" || out.Skipped {
+		t.Fatalf("outcome = %+v", out)
 	}
 	src := filepath.Join(cfgDir, "config", "home", "zshrc")
 	data, err := os.ReadFile(src)

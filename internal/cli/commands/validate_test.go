@@ -3,6 +3,7 @@ package commands
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,8 +44,12 @@ func TestConfigValidate_ValidWithWarnings(t *testing.T) {
 	}
 
 	out, err = runValidateCmd(t, body, "--strict")
-	if err == nil || !strings.Contains(err.Error(), "--strict") {
-		t.Fatalf("strict err = %v\n%s", err, out)
+	var codeErr *ExitCodeError
+	if !errors.As(err, &codeErr) || codeErr.Code != 1 {
+		t.Fatalf("strict err = %v, want silent exit 1\n%s", err, out)
+	}
+	if !strings.Contains(out, `error: policy.uninstal_mode: unknown key (did you mean "uninstall_mode"?) (--strict)`) || strings.Contains(out, "warning:") {
+		t.Fatalf("strict output:\n%s", out)
 	}
 }
 
@@ -87,5 +92,26 @@ func TestConfigValidate_SyntaxError(t *testing.T) {
 	}
 	if !strings.Contains(out, "error: pourover.lua:2: syntax error") || strings.Contains(out, "traceback") {
 		t.Fatalf("output:\n%s", out)
+	}
+}
+
+func TestConfigValidate_OneLinePerErrorNoSummary(t *testing.T) {
+	out, err := runValidateCmd(t, `return { polcy = {}, policy = { uninstall_mode = "bogus" } }`)
+	var codeErr *ExitCodeError
+	if !errors.As(err, &codeErr) || codeErr.Code != 1 {
+		t.Fatalf("err = %v, want silent exit 1", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want one error and one warning line, got:\n%s", out)
+	}
+	if !strings.HasPrefix(lines[0], "error: ") || !strings.Contains(lines[0], "policy.uninstall_mode") {
+		t.Fatalf("error line = %q", lines[0])
+	}
+	if !strings.HasPrefix(lines[1], "warning: ") || !strings.Contains(lines[1], "polcy") {
+		t.Fatalf("warning line = %q", lines[1])
+	}
+	if strings.Contains(out, "validation failed") {
+		t.Fatalf("summary line duplicated:\n%s", out)
 	}
 }

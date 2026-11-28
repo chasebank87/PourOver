@@ -101,10 +101,14 @@ RELEASE_JSON="$(curl -fsSL "$API")" || die "failed to fetch latest release (crea
 TAG="$(printf '%s\n' "$RELEASE_JSON" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
 [[ -n "$TAG" ]] || die "could not parse release tag"
 
-ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | sed -n 's/.*"browser_download_url":[[:space:]]*"\([^"]*'"${GOARCH}"'[^"]*\.tar\.gz\)".*/\1/p' | head -1)"
-[[ -n "$ASSET_URL" ]] || die "no darwin_${GOARCH} archive found in release ${TAG}"
-
-ASSET_NAME="${ASSET_URL##*/}"
+# GoReleaser archive name_template: {{ .ProjectName }}_{{ .Version }}_darwin_{{ .Arch }}
+# (.Version is the tag without its leading "v"), so match that exact file name.
+VERSION="${TAG#v}"
+ASSET_NAME="${BINARY}_${VERSION}_darwin_${GOARCH}.tar.gz"
+ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | tr ',' '\n' \
+  | sed -n 's/.*"browser_download_url":[[:space:]]*"\([^"]*\)".*/\1/p' \
+  | awk -v n="$ASSET_NAME" '{ f = $0; sub(/.*\//, "", f); if (f == n) { print; exit } }')"
+[[ -n "$ASSET_URL" ]] || die "release ${TAG} has no ${ASSET_NAME} archive"
 CHECKSUMS_URL="$(printf '%s\n' "$RELEASE_JSON" | sed -n 's/.*"browser_download_url":[[:space:]]*"\([^"]*\/checksums\.txt\)".*/\1/p' | head -1)"
 [[ -n "$CHECKSUMS_URL" ]] || die "release ${TAG} has no checksums.txt; refusing to install an unverified binary"
 

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/chasebank87/PourOver/internal/config"
@@ -21,6 +22,8 @@ type backupTab int
 const (
 	backupTabBackup backupTab = iota
 	backupTabRestore
+	backupTabFiles
+	backupTabCount
 )
 
 type snapshotItem struct {
@@ -38,6 +41,13 @@ type BackupModel struct {
 	snapshots []snapshotItem
 	cursor    int
 	top       int
+
+	// File backups (the files apply backed up before replacing them).
+	files      []engine.FileBackupRecord
+	fileCur    int
+	fileTop    int
+	filesErr   string
+	pendingRec *engine.FileBackupRecord // file restore awaiting confirm
 
 	confirm ConfirmModel
 	busy    bool
@@ -60,7 +70,7 @@ func NewBackupModel(configPath string, home HomeModel) BackupModel {
 		height:     home.height,
 	}
 	if err != nil {
-		m.err = err.Error()
+		m.err = friendlyErr(err)
 		m.loading = false
 		return m
 	}
@@ -85,8 +95,113 @@ type restoreDoneMsg struct {
 	err    error
 }
 
+type fileBackupsLoadedMsg struct {
+	records []engine.FileBackupRecord
+	err     error
+}
+
+type fileRestorePreviewMsg struct {
+	preview engine.FileRestorePreview
+	err     error
+}
+
+type fileRestoreDoneMsg struct {
+	result engine.FileRestoreResult
+	err    error
+}
+
 func (m BackupModel) Init() tea.Cmd {
-	return loadSnapshotsCmd(m.stateDir)
+	return tea.Batch(loadSnapshotsCmd(m.stateDir), loadFileBackupsCmd(m.stateDir))
+}
+
+// listFileBackupsFn lists file backups; tests replace it.
+var listFileBackupsFn = engine.ListFileBackups
+
+func loadFileBackupsCmd(stateDir string) tea.Cmd {
+	if stateDir == "" {
+		return nil
+	}
+	return func() tea.Msg {
+		groups, err := listFileBackupsFn(stateDir, "")
+		if err != nil {
+			return fileBackupsLoadedMsg{err: err}
+		}
+		var recs []engine.FileBackupRecord
+		for _, g := range groups {
+			recs = append(recs, g.Backups...)
+		}
+		return fileBackupsLoadedMsg{records: recs}
+	}
+}
+
+// Seams for file restore; tests replace them.
+var (
+	previewFileRestoreFn = engine.PreviewFileRestore
+	restoreFileBackupFn  = engine.RestoreFileBackup
+)
+
+func previewFileRestoreCmd(rec engine.FileBackupRecord) tea.Cmd {
+	return func() tea.Msg {
+		pv, err := previewFileRestoreFn(rec)
+		return fileRestorePreviewMsg{preview: pv, err: err}
+	}
+}
+
+func runFileRestoreCmd(stateDir string, rec engine.FileBackupRecord) tea.Cmd {
+	return func() tea.Msg {
+		lk, err := engine.AcquireRunLock(stateDir)
+		if err != nil {
+			return fileRestoreDoneMsg{err: err}
+		}
+		defer lk.Release()
+		res, err := restoreFileBackupFn(stateDir, rec, time.Now())
+		return fileRestoreDoneMsg{result: res, err: err}
+	}
+}
+
+// fileRestorePrompt is the confirm text for restoring rec.
+func fileRestorePrompt(pv engine.FileRestorePreview) string {
+	b := pv.Backup
+	q := fmt.Sprintf("Restore %s from the backup of %s?", paths.DisplayHome(b.Target), b.CreatedAt.Local().Format("2006-01-02 15:04:05"))
+	switch {
+	case !pv.LiveExists:
+		return q + "\nNothing is there now; the backup is copied into place."
+	case !pv.LiveDiffers:
+		return q + "\nThe current file already matches this backup; nothing will change."
+	default:
+		return q + "\nThe current file differs: it is backed up first, so this can be undone."
+	}
+}
+
+func formatFileRestoreResult(r engine.FileRestoreResult) string {
+	target := paths.DisplayHome(r.Backup.Target)
+	switch {
+	case r.Unchanged:
+		return target + " already matches that backup; nothing changed."
+	case r.LiveBackup != "":
+		return fmt.Sprintf("Restored %s (previous version backed up to %s)", target, r.LiveBackup)
+	default:
+		return "Restored " + target
+	}
+}
+
+func fileBackupLine(r engine.FileBackupRecord) string {
+	kind := ""
+	if r.Dir {
+		kind = " (dir)"
+	}
+	return fmt.Sprintf("%s  %s%s  %s", r.CreatedAt.Local().Format("2006-01-02 15:04:05"), paths.DisplayHome(r.Target), kind, formatBytes(r.Size))
+}
+
+func formatBytes(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
 }
 
 func loadSnapshotsCmd(stateDir string) tea.Cmd {
@@ -165,12 +280,48 @@ func (m BackupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.top = ensureVisible(m.top, m.cursor, len(m.snapshots), m.listRows())
+		m.fileTop = ensureVisible(m.fileTop, m.fileCur, len(m.files), m.listRows())
 		return m, nil
+
+	case fileBackupsLoadedMsg:
+		if msg.err != nil {
+			m.filesErr = friendlyErr(msg.err)
+			m.files = nil
+			return m, nil
+		}
+		m.filesErr = ""
+		m.files = msg.records
+		m.fileCur = clampIndex(m.fileCur, len(m.files))
+		m.fileTop = ensureVisible(m.fileTop, m.fileCur, len(m.files), m.listRows())
+		return m, nil
+
+	case fileRestorePreviewMsg:
+		m.busy = false
+		if msg.err != nil {
+			m.err = friendlyErr(msg.err)
+			return m, nil
+		}
+		rec := msg.preview.Backup
+		m.pendingRec = &rec
+		m.confirm = ConfirmModel{Prompt: fileRestorePrompt(msg.preview), Active: true}
+		return m, nil
+
+	case fileRestoreDoneMsg:
+		m.busy = false
+		if msg.err != nil {
+			m.err = friendlyErr(msg.err)
+			m.status = ""
+			return m, nil
+		}
+		m.err = ""
+		m.status = formatFileRestoreResult(msg.result)
+		// A restore that backed up the live file adds a new backup.
+		return m, loadFileBackupsCmd(m.stateDir)
 
 	case snapshotsLoadedMsg:
 		m.loading = false
 		if msg.err != nil {
-			m.err = msg.err.Error()
+			m.err = friendlyErr(msg.err)
 			m.snapshots = nil
 			return m, nil
 		}
@@ -183,7 +334,7 @@ func (m BackupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case backupDoneMsg:
 		m.busy = false
 		if msg.err != nil {
-			m.err = msg.err.Error()
+			m.err = friendlyErr(msg.err)
 			m.status = ""
 			return m, nil
 		}
@@ -198,7 +349,7 @@ func (m BackupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case restoreDoneMsg:
 		m.busy = false
 		if msg.err != nil {
-			m.err = msg.err.Error()
+			m.err = friendlyErr(msg.err)
 			m.status = ""
 			return m, nil
 		}
@@ -223,6 +374,7 @@ func (m BackupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch msg.String() {
 			case "esc":
 				m.confirm.Active = false
+				m.pendingRec = nil
 				return m, nil
 			case "ctrl+c":
 				return m, tea.Quit
@@ -231,6 +383,17 @@ func (m BackupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.confirm, answered = m.confirm.Update(msg)
 			if answered == nil {
 				return m, nil
+			}
+			if m.pendingRec != nil {
+				rec := *m.pendingRec
+				m.pendingRec = nil
+				if !*answered {
+					return m, nil
+				}
+				m.busy = true
+				m.err = ""
+				m.status = ""
+				return m, runFileRestoreCmd(m.stateDir, rec)
 			}
 			if !*answered {
 				return m, nil
@@ -253,31 +416,29 @@ func (m BackupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "esc":
 			return backHome(m.home, m.width, m.height)
 		case "tab", "right", "l":
-			if m.tab == backupTabBackup {
-				m.tab = backupTabRestore
-			} else {
-				m.tab = backupTabBackup
-			}
+			m.tab = (m.tab + 1) % backupTabCount
 			return m, nil
-		case "left", "h":
-			if m.tab == backupTabRestore {
-				m.tab = backupTabBackup
-			} else {
-				m.tab = backupTabRestore
-			}
+		case "shift+tab", "left", "h":
+			m.tab = (m.tab + backupTabCount - 1) % backupTabCount
 			return m, nil
 		case "enter":
 			return m.activate()
 		case "r":
 			m.loading = true
 			m.err = ""
-			return m, loadSnapshotsCmd(m.stateDir)
+			return m, tea.Batch(loadSnapshotsCmd(m.stateDir), loadFileBackupsCmd(m.stateDir))
 		}
-		if m.tab == backupTabRestore {
-			rows := m.listRows()
+		rows := m.listRows()
+		switch m.tab {
+		case backupTabRestore:
 			if c, ok := moveCursor(msg.String(), m.cursor, len(m.snapshots), rows); ok {
 				m.cursor = c
 				m.top = ensureVisible(m.top, c, len(m.snapshots), rows)
+			}
+		case backupTabFiles:
+			if c, ok := moveCursor(msg.String(), m.fileCur, len(m.files), rows); ok {
+				m.fileCur = c
+				m.fileTop = ensureVisible(m.fileTop, c, len(m.files), rows)
 			}
 		}
 	}
@@ -301,6 +462,14 @@ func (m BackupModel) activate() (tea.Model, tea.Cmd) {
 			Active: true,
 		}
 		return m, nil
+	case backupTabFiles:
+		if len(m.files) == 0 {
+			return m, nil
+		}
+		m.busy = true
+		m.err = ""
+		m.status = ""
+		return m, previewFileRestoreCmd(m.files[clampIndex(m.fileCur, len(m.files))])
 	}
 	return m, nil
 }
@@ -371,6 +540,8 @@ func (m BackupModel) View() string {
 			b.WriteString(m.renderBackupTab())
 		case backupTabRestore:
 			b.WriteString(m.renderRestoreTab())
+		case backupTabFiles:
+			b.WriteString(m.renderFilesTab())
 		}
 	}
 
@@ -379,16 +550,31 @@ func (m BackupModel) View() string {
 }
 
 func (m BackupModel) renderTabs() string {
-	backupLabel := "Backup"
-	restoreLabel := "Restore"
-	if m.tab == backupTabBackup {
-		backupLabel = styleSelected.Render("[Backup]")
-		restoreLabel = styleMenu.Render("Restore")
-	} else {
-		backupLabel = styleMenu.Render("Backup")
-		restoreLabel = styleSelected.Render("[Restore]")
+	labels := []string{"Backup", "Restore", "File backups"}
+	out := make([]string, len(labels))
+	for i, l := range labels {
+		if backupTab(i) == m.tab {
+			out[i] = styleSelected.Render("[" + l + "]")
+		} else {
+			out[i] = styleMenu.Render(l)
+		}
 	}
-	return backupLabel + "  " + restoreLabel
+	return strings.Join(out, "  ")
+}
+
+func (m BackupModel) renderFilesTab() string {
+	switch {
+	case m.filesErr != "":
+		return styleFail.Render("error: "+m.filesErr) + "\n"
+	case len(m.files) == 0:
+		return styleMuted.Render("no file backups (apply backs up files before replacing them)") + "\n"
+	}
+	lines := make([]string, len(m.files))
+	for i, r := range m.files {
+		lines[i] = cursorLine(i == m.fileCur, fileBackupLine(r))
+	}
+	rows := m.listRows()
+	return renderWindow(lines, ensureVisible(m.fileTop, m.fileCur, len(lines), rows), rows, m.width)
 }
 
 func (m BackupModel) renderBackupTab() string {
@@ -427,8 +613,11 @@ func (m BackupModel) footer() string {
 	if m.confirm.Active {
 		return "y yes · n no · esc cancel"
 	}
-	if m.tab == backupTabBackup {
+	switch m.tab {
+	case backupTabBackup:
 		return "tab switch · enter run backup · esc back · q quit"
+	case backupTabFiles:
+		return "↑/↓ or j/k · enter restore file · tab switch · r refresh · esc back · q quit"
 	}
 	return "↑/↓ or j/k · enter restore · tab switch · r refresh · esc back · q quit"
 }

@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -19,10 +20,42 @@ import (
 // FileApplyOptions configures file copy apply with optional backup-on-replace.
 type FileApplyOptions struct {
 	ConfigDir    string
-	StateDir     string
+	StateDir     string // receives backups; without it no implicit backup is possible
 	GenerationID string // when set, link/managed/template payloads come from generation blobs
 	FileReplace  config.FileReplaceMode
 	Now          func() time.Time
+	// OnBackup, when set, receives every backup made during the phase (file
+	// replace, directory moved aside, legacy link materialized, prune), after
+	// the "backed up <target> -> <backup>" progress line.
+	OnBackup func(FileBackup)
+}
+
+// FileBackup records one target copied or moved into the file backups dir.
+type FileBackup struct {
+	Target string `json:"target"` // absolute path that was backed up
+	Path   string `json:"path"`   // backup location under BackupDir(stateDir)
+}
+
+// BackupProgressPrefix starts the progress line reported for each backup:
+// "backed up <target> -> <backup path>".
+const BackupProgressPrefix = "backed up "
+
+// reportBackup sends the backup progress line and the OnBackup callback.
+func (o FileApplyOptions) reportBackup(progress Progress, target, dest string) {
+	if progress != nil {
+		progress(fmt.Sprintf("%s%s -> %s", BackupProgressPrefix, target, dest))
+	}
+	if o.OnBackup != nil {
+		o.OnBackup(FileBackup{Target: target, Path: dest})
+	}
+}
+
+// ctxErr is ctx.Err() that tolerates a nil ctx.
+func ctxErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
 }
 
 func (o FileApplyOptions) clock() time.Time {
@@ -33,13 +66,17 @@ func (o FileApplyOptions) clock() time.Time {
 }
 
 // writeOptions builds the per-action write options for a.
-func (o FileApplyOptions) writeOptions(a plan.Action) ManagedCopyOptions {
+func (o FileApplyOptions) writeOptions(a plan.Action, progress Progress) ManagedCopyOptions {
 	return ManagedCopyOptions{
 		ConfigDir:   o.ConfigDir,
 		StateDir:    o.StateDir,
 		BackupFirst: actionBackupFirst(a, o.FileReplace),
 		ModeOnly:    a.ModeOnly,
+		AppliedHash: a.AppliedHash,
 		Now:         o.clock(),
+		OnBackup: func(target, dest string) {
+			o.reportBackup(progress, target, dest)
+		},
 	}
 }
 
@@ -59,8 +96,9 @@ func actionBackupFirst(a plan.Action, replace config.FileReplaceMode) bool {
 // Otherwise copies from ConfigDir sources. Never creates symlinks.
 // Existing symlinks at the target are replaced with regular files.
 // link_replace / backup mode backs unexpected targets up first.
-// Returns absolute paths successfully written.
-func ApplyFileLinks(p plan.Plan, opts FileApplyOptions, progress Progress) ([]string, error) {
+// Returns absolute paths successfully written. Cancelling ctx stops before the
+// next action; the error then wraps ctx.Err().
+func ApplyFileLinks(ctx context.Context, p plan.Plan, opts FileApplyOptions, progress Progress) ([]string, error) {
 	var written []string
 	var errs []error
 	for _, a := range p.Actions {
@@ -68,6 +106,10 @@ func ApplyFileLinks(p plan.Plan, opts FileApplyOptions, progress Progress) ([]st
 		case plan.ActionLinkCreate, plan.ActionLinkUpdate, plan.ActionLinkReplace:
 		default:
 			continue
+		}
+		if err := ctxErr(ctx); err != nil {
+			errs = append(errs, err)
+			break
 		}
 
 		report(progress, a)
@@ -86,7 +128,7 @@ func ApplyFileLinks(p plan.Plan, opts FileApplyOptions, progress Progress) ([]st
 			continue
 		}
 
-		if err := writeManagedBytes(targetPath, data, mode, opts.writeOptions(a), "link activate"); err != nil {
+		if err := writeManagedBytes(targetPath, data, mode, opts.writeOptions(a, progress), "link activate"); err != nil {
 			reportFailure(progress, err)
 			errs = append(errs, err)
 			continue
@@ -175,21 +217,17 @@ func BackupAside(stateDir, path string, at time.Time) (string, error) {
 
 // BackupCopy copies path into a new backup slot (same layout as BackupAside)
 // and leaves path in place, so the caller can replace it with a single rename
-// and the target never goes missing. Regular files are hard-linked when
-// possible and copied otherwise; symlinks are recreated, not followed.
+// and the target never goes missing. Regular files are always copied, never
+// hard-linked, so the backup and the live file never share an inode (an
+// in-place write to one cannot change the other); symlinks are recreated,
+// not followed.
 func BackupCopy(stateDir, path string, at time.Time) (string, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
+	if _, err := os.Lstat(path); err != nil {
 		return "", fmt.Errorf("backup %s: %w", path, err)
 	}
 	dest, err := backupDest(stateDir, path, at)
 	if err != nil {
 		return "", err
-	}
-	if info.Mode().IsRegular() {
-		if err := os.Link(path, dest); err == nil {
-			return dest, nil
-		}
 	}
 	if err := copyTree(path, dest); err != nil {
 		_ = os.RemoveAll(dest)
@@ -367,13 +405,18 @@ func expandHomePath(path string) (string, error) {
 // Otherwise sources are resolved relative to configDir. Targets expand ~.
 // When FileReplace is backup, unexpected target types (e.g. directories) are moved aside first.
 // Per-file failures are collected so later copies still run.
-// Returns absolute paths successfully written.
-func ApplyManagedCopies(p plan.Plan, opts FileApplyOptions, progress Progress) ([]string, error) {
+// Returns absolute paths successfully written. Cancelling ctx stops before the
+// next action; the error then wraps ctx.Err().
+func ApplyManagedCopies(ctx context.Context, p plan.Plan, opts FileApplyOptions, progress Progress) ([]string, error) {
 	var written []string
 	var errs []error
 	for _, a := range p.Actions {
 		if a.Type != plan.ActionManagedCopy {
 			continue
+		}
+		if err := ctxErr(ctx); err != nil {
+			errs = append(errs, err)
+			break
 		}
 		report(progress, a)
 
@@ -391,7 +434,7 @@ func ApplyManagedCopies(p plan.Plan, opts FileApplyOptions, progress Progress) (
 			continue
 		}
 
-		if err := writeManagedBytes(targetPath, data, mode, opts.writeOptions(a), "managed copy"); err != nil {
+		if err := writeManagedBytes(targetPath, data, mode, opts.writeOptions(a, progress), "managed copy"); err != nil {
 			reportFailure(progress, err)
 			errs = append(errs, err)
 			continue
@@ -412,7 +455,20 @@ type ManagedCopyOptions struct {
 	// ModeOnly fixes permissions in place when the target already holds the
 	// exact bytes; otherwise the write proceeds normally.
 	ModeOnly bool
-	Now      time.Time
+	// AppliedHash is the SHA-256 PourOver last wrote to the target ("" when
+	// none is recorded). Right before replacing a live regular file, the file
+	// is backed up (when StateDir is set) unless it already holds the new
+	// bytes or matches AppliedHash, whatever BackupFirst says.
+	AppliedHash string
+	Now         time.Time
+	// OnBackup, when set, is called with each target and its backup path.
+	OnBackup func(target, backup string)
+}
+
+func (o ManagedCopyOptions) backedUp(target, dest string) {
+	if o.OnBackup != nil {
+		o.OnBackup(target, dest)
+	}
 }
 
 func (o ManagedCopyOptions) roots() []string {
@@ -448,13 +504,18 @@ func ManagedCopy(sourcePath, targetPath string, opts ...ManagedCopyOptions) erro
 // Otherwise re-renders from ConfigDir sources at apply time; the target then
 // inherits the template source's permission bits.
 // Soft-fails per file.
-// Returns absolute paths successfully written.
-func ApplyTemplateWrites(p plan.Plan, opts FileApplyOptions, progress Progress) ([]string, error) {
+// Returns absolute paths successfully written. Cancelling ctx stops before the
+// next action; the error then wraps ctx.Err().
+func ApplyTemplateWrites(ctx context.Context, p plan.Plan, opts FileApplyOptions, progress Progress) ([]string, error) {
 	var written []string
 	var errs []error
 	for _, a := range p.Actions {
 		if a.Type != plan.ActionTemplateWrite {
 			continue
+		}
+		if err := ctxErr(ctx); err != nil {
+			errs = append(errs, err)
+			break
 		}
 		report(progress, a)
 
@@ -487,7 +548,7 @@ func ApplyTemplateWrites(p plan.Plan, opts FileApplyOptions, progress Progress) 
 				errs = append(errs, err)
 				continue
 			}
-			ctx, err := tmpl.DefaultContext()
+			tctx, err := tmpl.DefaultContext()
 			if err != nil {
 				reportFailure(progress, err)
 				errs = append(errs, err)
@@ -503,7 +564,7 @@ func ApplyTemplateWrites(p plan.Plan, opts FileApplyOptions, progress Progress) 
 			if info, err := os.Stat(sourcePath); err == nil {
 				mode = info.Mode().Perm()
 			}
-			rendered, err := tmpl.Render(string(src), ctx)
+			rendered, err := tmpl.Render(string(src), tctx)
 			if err != nil {
 				err = fmt.Errorf("template write %s: %w", targetPath, err)
 				reportFailure(progress, err)
@@ -513,7 +574,7 @@ func ApplyTemplateWrites(p plan.Plan, opts FileApplyOptions, progress Progress) 
 			data = []byte(rendered)
 		}
 
-		if err := writeManagedBytes(targetPath, data, mode, opts.writeOptions(a), "template write"); err != nil {
+		if err := writeManagedBytes(targetPath, data, mode, opts.writeOptions(a, progress), "template write"); err != nil {
 			reportFailure(progress, err)
 			errs = append(errs, err)
 			continue
@@ -531,7 +592,10 @@ func ApplyTemplateWrites(p plan.Plan, opts FileApplyOptions, progress Progress) 
 //     (same filesystem, so the final rename is atomic and never EXDEV);
 //  3. when BackupFirst is set, the current target is backed up: regular files
 //     and symlinks are copied (they stay in place), directories are moved
-//     aside because a rename cannot replace a directory with a file;
+//     aside because a rename cannot replace a directory with a file. A live
+//     regular file is re-checked at this point too: when it holds neither the
+//     new bytes nor what PourOver last wrote (o.AppliedHash), it is backed up
+//     even without BackupFirst, so edits made after planning are kept;
 //  4. the temp file is renamed over the target.
 //
 // op is used in error messages (e.g. "managed copy" or "template write").
@@ -589,7 +653,7 @@ func writeManagedBytes(targetPath string, data []byte, mode os.FileMode, o Manag
 	}
 
 	if info, err := os.Lstat(targetPath); err == nil {
-		if err := prepareTarget(targetPath, info, o); err != nil {
+		if err := prepareTarget(targetPath, info, generation.HashBytes(data), o); err != nil {
 			return fmt.Errorf("%s %s: %w", op, targetPath, err)
 		}
 	} else if !os.IsNotExist(err) {
@@ -604,29 +668,60 @@ func writeManagedBytes(targetPath string, data []byte, mode os.FileMode, o Manag
 }
 
 // prepareTarget backs up (or refuses) the existing target before the temp file
-// is renamed over it.
-func prepareTarget(targetPath string, info os.FileInfo, o ManagedCopyOptions) error {
+// is renamed over it. newHash is the SHA-256 of the content about to be written.
+func prepareTarget(targetPath string, info os.FileInfo, newHash string, o ManagedCopyOptions) error {
+	var (
+		dest string
+		err  error
+	)
 	switch {
 	case info.IsDir():
 		if !o.BackupFirst {
 			return errors.New("target is a directory")
 		}
-		_, err := BackupAside(o.StateDir, targetPath, o.Now)
-		return err
-	case info.Mode().IsRegular(), info.Mode()&os.ModeSymlink != 0:
-		// rename(2) replaces a file or a symlink (not its destination) in one step.
+		dest, err = BackupAside(o.StateDir, targetPath, o.Now)
+	case info.Mode().IsRegular():
+		backup := o.BackupFirst
+		if !backup && o.StateDir != "" {
+			if backup, err = liveNeedsBackup(targetPath, newHash, o.AppliedHash); err != nil {
+				return err
+			}
+		}
+		if !backup {
+			return nil
+		}
+		// rename(2) replaces a file (not its destination) in one step.
+		dest, err = BackupCopy(o.StateDir, targetPath, o.Now)
+	case info.Mode()&os.ModeSymlink != 0:
 		if !o.BackupFirst {
 			return nil
 		}
-		_, err := BackupCopy(o.StateDir, targetPath, o.Now)
-		return err
+		dest, err = BackupCopy(o.StateDir, targetPath, o.Now)
 	default:
 		if !o.BackupFirst {
 			return nil
 		}
-		_, err := BackupAside(o.StateDir, targetPath, o.Now)
+		dest, err = BackupAside(o.StateDir, targetPath, o.Now)
+	}
+	if err != nil {
 		return err
 	}
+	o.backedUp(targetPath, dest)
+	return nil
+}
+
+// liveNeedsBackup reports whether the live regular file at path holds content
+// PourOver did not write: it differs from newHash and from appliedHash (or no
+// applied hash is recorded).
+func liveNeedsBackup(path, newHash, appliedHash string) (bool, error) {
+	live, err := generation.HashFile(path)
+	if err != nil {
+		return false, fmt.Errorf("hash live file: %w", err)
+	}
+	if live == newHash {
+		return false, nil
+	}
+	return appliedHash == "" || live != appliedHash, nil
 }
 
 // chmodIfSameBytes sets mode on targetPath when it is a regular file that
@@ -682,9 +777,11 @@ func materializeSymlinkAncestors(targetPath string, o ManagedCopyOptions, op str
 			continue
 		}
 		if o.BackupFirst {
-			if _, err := BackupAside(o.StateDir, link, o.Now); err != nil {
+			dest, err := BackupAside(o.StateDir, link, o.Now)
+			if err != nil {
 				return fmt.Errorf("%s %s: materialize %s: %w", op, targetPath, link, err)
 			}
+			o.backedUp(link, dest)
 		} else if err := os.Remove(link); err != nil {
 			return fmt.Errorf("%s %s: remove symlink ancestor %s: %w", op, targetPath, link, err)
 		}
@@ -698,13 +795,18 @@ func materializeSymlinkAncestors(targetPath string, o ManagedCopyOptions, op str
 // ApplyFileUnlinks runs file_unlink actions with apply-time safety checks.
 // Paths expand ~. Symlinks and regular files are removed; directories are refused.
 // Per-path failures are collected so later unlinks still run.
-// Returns absolute paths successfully unlinked.
-func ApplyFileUnlinks(p plan.Plan, progress Progress) ([]string, error) {
+// Returns absolute paths successfully unlinked. Cancelling ctx stops before
+// the next action; the error then wraps ctx.Err().
+func ApplyFileUnlinks(ctx context.Context, p plan.Plan, progress Progress) ([]string, error) {
 	var removed []string
 	var errs []error
 	for _, a := range p.Actions {
 		if a.Type != plan.ActionFileUnlink {
 			continue
+		}
+		if err := ctxErr(ctx); err != nil {
+			errs = append(errs, err)
+			break
 		}
 		report(progress, a)
 
@@ -756,9 +858,12 @@ type ConfirmPrunes func(paths []string) bool
 // confirm may be nil when mode is not safe (or when there are no prunes).
 // Returns absolute paths successfully removed. Per-path failures are collected
 // so later prunes still run; failed paths are omitted from the returned list.
-// When stateDir is set, a pruned regular file is moved into the file backups
-// dir (see BackupAside) instead of being deleted, so local edits are never lost.
-func ApplyFilePrunes(p plan.Plan, mode config.FilesMode, confirm ConfirmPrunes, progress Progress, stateDir string) ([]string, error) {
+// When opts.StateDir is set, a pruned regular file is moved into the file
+// backups dir (see BackupAside) instead of being deleted, so local edits are
+// never lost; each backup is reported like other file backups. Only StateDir,
+// Now and OnBackup of opts are used. Cancelling ctx stops before the next
+// prune; the error then wraps ctx.Err().
+func ApplyFilePrunes(ctx context.Context, p plan.Plan, mode config.FilesMode, confirm ConfirmPrunes, progress Progress, opts FileApplyOptions) ([]string, error) {
 	var prunes []plan.Action
 	for _, a := range p.Actions {
 		if a.Type == plan.ActionFilePrune {
@@ -767,6 +872,9 @@ func ApplyFilePrunes(p plan.Plan, mode config.FilesMode, confirm ConfirmPrunes, 
 	}
 	if len(prunes) == 0 {
 		return nil, nil
+	}
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
 	}
 
 	switch mode {
@@ -795,6 +903,10 @@ func ApplyFilePrunes(p plan.Plan, mode config.FilesMode, confirm ConfirmPrunes, 
 	var removed []string
 	var errs []error
 	for _, a := range prunes {
+		if err := ctxErr(ctx); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		report(progress, a)
 
 		targetPath, err := resolveLinkTarget(a.Name)
@@ -803,7 +915,7 @@ func ApplyFilePrunes(p plan.Plan, mode config.FilesMode, confirm ConfirmPrunes, 
 			errs = append(errs, err)
 			continue
 		}
-		if err := pruneTarget(stateDir, targetPath); err != nil {
+		if err := pruneTarget(opts, progress, targetPath); err != nil {
 			reportFailure(progress, err)
 			errs = append(errs, err)
 			continue
@@ -814,8 +926,8 @@ func ApplyFilePrunes(p plan.Plan, mode config.FilesMode, confirm ConfirmPrunes, 
 }
 
 // pruneTarget removes a pruned target. Regular files are moved to a backup
-// slot when stateDir is set; symlinks and missing paths are unlinked as before.
-func pruneTarget(stateDir, path string) error {
+// slot when opts.StateDir is set; symlinks and missing paths are unlinked as before.
+func pruneTarget(opts FileApplyOptions, progress Progress, path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -823,10 +935,12 @@ func pruneTarget(stateDir, path string) error {
 		}
 		return fmt.Errorf("prune %s: %w", path, err)
 	}
-	if stateDir != "" && info.Mode().IsRegular() {
-		if _, err := BackupAside(stateDir, path, time.Now()); err != nil {
+	if opts.StateDir != "" && info.Mode().IsRegular() {
+		dest, err := BackupAside(opts.StateDir, path, opts.clock())
+		if err != nil {
 			return fmt.Errorf("prune %s: %w", path, err)
 		}
+		opts.reportBackup(progress, path, dest)
 		return nil
 	}
 	return SafeUnlink(path)

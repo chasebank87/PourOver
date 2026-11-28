@@ -142,7 +142,12 @@ dotfiles from ~/.pourover via an activation generation: pourover apply.`,
 			}
 			return nil
 		},
+		// Only global flags and no subcommand (e.g. pourover --config PATH):
+		// open the TUI on that config in an interactive terminal, else help.
+		RunE: runRootNoSubcommand,
 	}
+	// Keep cobra's completion command reachable (pourover completion zsh).
+	cmd.CompletionOptions.DisableDefaultCmd = false
 	registerPersistentFlags(cmd)
 	cmd.AddCommand(
 		commands.NewInitCmd(),
@@ -156,6 +161,7 @@ dotfiles from ~/.pourover via an activation generation: pourover apply.`,
 		commands.NewSelfUpdateCmd(),
 		commands.NewDoctorCmd(),
 		commands.NewBackupCmd(),
+		commands.NewBackupsCmd(),
 		commands.NewRestoreCmd(),
 		commands.NewHistoryCmd(),
 		commands.NewGenerationsCmd(),
@@ -164,6 +170,27 @@ dotfiles from ~/.pourover via an activation generation: pourover apply.`,
 	)
 	markUsageErrors(cmd)
 	return cmd
+}
+
+// launchTUI starts the TUI; tests replace it.
+var launchTUI = tui.RunWith
+
+// autoLaunchTUI reports whether a bare invocation should open the TUI; tests
+// replace it.
+var autoLaunchTUI = func() bool { return isInteractive() && !isCI() }
+
+// runRootNoSubcommand handles the root command run with flags but no
+// subcommand. Run auto-launches the TUI only for zero args, so this covers
+// global flags such as --config PATH, which the TUI must receive.
+func runRootNoSubcommand(cmd *cobra.Command, args []string) error {
+	if !autoLaunchTUI() {
+		return cmd.Help()
+	}
+	configPath, err := commands.ExpandHome(global.ConfigPath)
+	if err != nil {
+		return err
+	}
+	return launchTUI(tui.Options{ConfigPath: configPath})
 }
 
 // markUsageErrors makes flag-parse and positional-argument errors on every

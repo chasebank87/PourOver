@@ -21,6 +21,7 @@ type DoctorModel struct {
 	loading    bool
 	fixing     bool
 	cursor     int
+	top        int
 	pendingFix string
 	confirm    ConfirmModel
 	width      int
@@ -114,13 +115,14 @@ func (m DoctorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		m.top = ensureVisible(m.top, m.cursor, len(m.bodyLines()), m.bodyRows())
 		return m, nil
 
 	case doctorLoadedMsg:
 		m.loading = false
 		m.fixing = false
 		if msg.err != nil {
-			m.err = msg.err.Error()
+			m.err = friendlyErr(msg.err)
 			m.report = engine.DoctorReport{}
 			return m, nil
 		}
@@ -132,13 +134,14 @@ func (m DoctorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(m.report.Checks) == 0 {
 			m.cursor = 0
 		}
+		m.top = ensureVisible(m.top, m.cursor, len(m.bodyLines()), m.bodyRows())
 		return m, nil
 
 	case doctorFixDoneMsg:
 		m.fixing = false
 		m.pendingFix = ""
 		if msg.err != nil {
-			m.err = msg.err.Error()
+			m.err = friendlyErr(msg.err)
 			return m, nil
 		}
 		m.err = ""
@@ -195,18 +198,13 @@ func (m DoctorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = ""
 			m.tip = ""
 			return m, loadDoctorReport(m.configPath)
-		case "up", "k":
-			if m.cursor > 0 {
-				m.cursor--
-			}
-			return m, nil
-		case "down", "j":
-			if m.cursor < len(m.report.Checks)-1 {
-				m.cursor++
-			}
-			return m, nil
 		case "f":
 			return m.offerFix()
+		}
+		rows := m.bodyRows()
+		if c, ok := moveCursor(msg.String(), m.cursor, len(m.report.Checks), rows); ok {
+			m.cursor = c
+			m.top = ensureVisible(m.top, c, len(m.bodyLines()), rows)
 		}
 	}
 	return m, nil
@@ -269,7 +267,7 @@ func tipForCheck(c engine.DoctorCheck) string {
 	}
 }
 
-func (m DoctorModel) View() string {
+func (m DoctorModel) header() string {
 	var b strings.Builder
 	b.WriteString(styleTitle.Render("PourOver"))
 	b.WriteString("\n\n")
@@ -277,47 +275,46 @@ func (m DoctorModel) View() string {
 	b.WriteString("\n")
 	b.WriteString(styleSummary.Render("Doctor"))
 	b.WriteString("\n\n")
+	return b.String()
+}
 
-	if m.confirm.Active {
-		b.WriteString(m.confirm.View())
-		return b.String()
-	}
-
+// bodyLines are the scrollable rows: one per check (cursor rows line up
+// with check indexes), or a single status line.
+func (m DoctorModel) bodyLines() []string {
 	switch {
 	case m.loading:
-		b.WriteString(styleMuted.Render("loading doctor…"))
-		b.WriteString("\n")
+		return []string{styleMuted.Render("loading doctor…")}
 	case m.fixing:
-		b.WriteString(styleMuted.Render("applying fix…"))
-		b.WriteString("\n")
+		return []string{styleMuted.Render("applying fix…")}
 	case m.err != "":
-		b.WriteString(styleFail.Render("error: " + m.err))
-		b.WriteString("\n")
+		return []string{styleFail.Render("error: " + m.err)}
 	case len(m.report.Checks) == 0:
-		b.WriteString(styleMuted.Render("no checks"))
-		b.WriteString("\n")
-	default:
-		for i, c := range m.report.Checks {
-			marker := "  "
-			if i == m.cursor {
-				marker = styleAccent.Render("> ")
-			}
-			status := styleSuccess.Render("[PASS]")
-			if !c.OK {
-				status = styleFail.Render("[FAIL]")
-			} else if c.Warn {
-				status = styleWarning.Render("[WARN]")
-			}
-			detail := fmt.Sprintf("%s: %s", c.Name, c.Detail)
-			if i == m.cursor {
-				detail = styleSelected.Render(detail)
-			}
-			b.WriteString(marker)
-			b.WriteString(status)
-			b.WriteString(" ")
-			b.WriteString(detail)
-			b.WriteString("\n")
+		return []string{styleMuted.Render("no checks")}
+	}
+	lines := make([]string, 0, len(m.report.Checks))
+	for i, c := range m.report.Checks {
+		marker := "  "
+		if i == m.cursor {
+			marker = styleAccent.Render("> ")
 		}
+		status := styleSuccess.Render("[PASS]")
+		if !c.OK {
+			status = styleFail.Render("[FAIL]")
+		} else if c.Warn {
+			status = styleWarning.Render("[WARN]")
+		}
+		detail := fmt.Sprintf("%s: %s", c.Name, c.Detail)
+		if i == m.cursor {
+			detail = styleSelected.Render(detail)
+		}
+		lines = append(lines, marker+status+" "+detail)
+	}
+	return lines
+}
+
+func (m DoctorModel) footer() string {
+	var b strings.Builder
+	if !m.loading && !m.fixing && m.err == "" && len(m.report.Checks) > 0 {
 		b.WriteString("\n")
 		if m.report.OK() {
 			b.WriteString(styleSuccess.Render("All checks passed."))
@@ -326,15 +323,31 @@ func (m DoctorModel) View() string {
 		}
 		b.WriteString("\n")
 	}
-
 	if tip := strings.TrimSpace(m.tip); tip != "" {
 		b.WriteString("\n")
 		b.WriteString(styleWarning.Render("tip: " + tip))
 		b.WriteString("\n")
 	}
-
 	b.WriteString("\n")
 	b.WriteString(styleMuted.Render("↑↓ select · f fix · r refresh · esc back · q quit"))
 	b.WriteString("\n")
+	return b.String()
+}
+
+func (m DoctorModel) bodyRows() int {
+	return bodyRows(m.height, m.header(), m.footer())
+}
+
+func (m DoctorModel) View() string {
+	var b strings.Builder
+	b.WriteString(m.header())
+	if m.confirm.Active {
+		b.WriteString(m.confirm.View())
+		return b.String()
+	}
+	lines := m.bodyLines()
+	rows := m.bodyRows()
+	b.WriteString(renderWindow(lines, ensureVisible(m.top, m.cursor, len(lines), rows), rows, m.width))
+	b.WriteString(m.footer())
 	return b.String()
 }

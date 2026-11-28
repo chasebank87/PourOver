@@ -301,3 +301,70 @@ func TestPersistApplyState_RecordsAppliedHashes(t *testing.T) {
 		t.Fatalf("lock.json missing applied_hashes: %s", data)
 	}
 }
+
+func TestRecordInSyncHashes(t *testing.T) {
+	owned := "/home/u/.zshrc"
+	notOwned := "/home/u/.vimrc"
+	drift := "/home/u/.netrc"
+	differ := "/home/u/.gitconfig"
+	st := func(path string, kind generation.FileStatusKind, entry, live string) generation.FileStatus {
+		return generation.FileStatus{
+			Entry:      generation.FileEntry{Target: path, Hash: entry},
+			TargetPath: path,
+			Kind:       kind,
+			LiveHash:   live,
+		}
+	}
+	prev := map[string]string{differ: "old"}
+	lock := Lock{OwnedFiles: []string{owned, drift, differ}, AppliedHashes: prev}
+	got := RecordInSyncHashes(lock, []generation.FileStatus{
+		st(owned, generation.FileStatusSame, "h1", "h1"),
+		st(notOwned, generation.FileStatusSame, "h2", "h2"),
+		st(drift, generation.FileStatusModeDrift, "h3", "h3"),
+		st(differ, generation.FileStatusDiffer, "new", "edited"),
+	})
+	want := map[string]string{owned: "h1", drift: "h3", differ: "old"}
+	if !reflect.DeepEqual(got.AppliedHashes, want) {
+		t.Fatalf("AppliedHashes = %v, want %v", got.AppliedHashes, want)
+	}
+	if len(prev) != 1 {
+		t.Fatalf("prev mutated: %v", prev)
+	}
+	if RecordInSyncHashes(Lock{}, nil).AppliedHashes != nil {
+		t.Fatal("empty lock should keep nil AppliedHashes")
+	}
+}
+
+func TestPersistApplyState_RecordsInSyncTargets(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	configDir := filepath.Join(root, "cfg")
+	target := filepath.Join(root, "home", ".zshrc")
+	for path, body := range map[string]string{
+		filepath.Join(configDir, "zshrc"): "in sync\n",
+		target:                            "in sync\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := config.Manifest{Files: config.Files{Managed: []config.ManagedFile{{Source: "zshrc", Target: target}}}}
+	res, err := generation.Build(stateDir, configDir, m, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Owned from an old lock without applied_hashes; nothing was written.
+	if err := PersistApplyState(stateDir, m, plan.Plan{}, time.Now(), []string{target}, res.Manifest.ID); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := LoadLock(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := generation.HashBytes([]byte("in sync\n")); lock.AppliedHashes[target] != want {
+		t.Fatalf("AppliedHashes = %v, want %s for in-sync target", lock.AppliedHashes, want)
+	}
+}

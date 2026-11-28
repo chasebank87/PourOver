@@ -1,6 +1,7 @@
 package generation_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,7 +51,7 @@ func TestApplyMigratesLegacySymlinkToRegularFile(t *testing.T) {
 		t.Fatalf("plan = %+v, want link_update for legacy symlink", p.Actions)
 	}
 
-	paths, err := exec.ApplyFileLinks(p, exec.FileApplyOptions{
+	paths, err := exec.ApplyFileLinks(context.Background(), p, exec.FileApplyOptions{
 		StateDir:     stateDir,
 		GenerationID: res.Manifest.ID,
 	}, nil)
@@ -100,7 +101,7 @@ func TestLocalEditsBackedUpEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		written, err := exec.ApplyManagedCopies(p, exec.FileApplyOptions{
+		written, err := exec.ApplyManagedCopies(context.Background(), p, exec.FileApplyOptions{
 			ConfigDir: configDir, StateDir: stateDir, GenerationID: res.Manifest.ID,
 			Now: func() time.Time { return at },
 		}, nil)
@@ -135,5 +136,53 @@ func TestLocalEditsBackedUpEndToEnd(t *testing.T) {
 	backup := filepath.Join(exec.BackupDir(stateDir), t2.UTC().Format("20060102T150405.000000000Z"), strings.TrimPrefix(target, "/"))
 	if got, err := os.ReadFile(backup); err != nil || string(got) != "user edit\n" {
 		t.Fatalf("backup %s = %q err=%v", backup, got, err)
+	}
+}
+
+func TestFirstApplyBacksUpExistingFileEndToEnd(t *testing.T) {
+	configDir := t.TempDir()
+	stateDir := t.TempDir()
+	target := filepath.Join(t.TempDir(), ".zshrc")
+	if err := os.WriteFile(filepath.Join(configDir, "zshrc"), []byte("declared\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("pre-existing\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := config.Manifest{Files: config.Files{Links: []config.FileLink{{Source: "zshrc", Target: target}}}}
+	at := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
+	res, err := generation.Build(stateDir, configDir, m, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := generation.DiscoverFiles(res.Manifest.Files, generation.DiscoverOptions{ConfigDir: configDir, StateDir: stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := plan.BuildGenerationFilePlanWithHashes(statuses, config.FileReplaceError, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Actions) != 1 || !p.Actions[0].Untracked || !p.Actions[0].Backup {
+		t.Fatalf("plan = %+v, want untracked backup", p.Actions)
+	}
+	if !strings.Contains(plan.RenderText(p), "(existing file will be backed up)") {
+		t.Fatalf("render = %q", plan.RenderText(p))
+	}
+	var backups []exec.FileBackup
+	if _, err := exec.ApplyFileLinks(context.Background(), p, exec.FileApplyOptions{
+		ConfigDir: configDir, StateDir: stateDir, GenerationID: res.Manifest.ID,
+		Now: func() time.Time { return at }, OnBackup: func(b exec.FileBackup) { backups = append(backups, b) },
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(backups) != 1 {
+		t.Fatalf("backups = %+v", backups)
+	}
+	if got, err := os.ReadFile(backups[0].Path); err != nil || string(got) != "pre-existing\n" {
+		t.Fatalf("backup = %q err=%v", got, err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "declared\n" {
+		t.Fatalf("target = %q", got)
 	}
 }

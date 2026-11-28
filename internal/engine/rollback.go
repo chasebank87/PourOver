@@ -5,31 +5,40 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 
 	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/generation"
 	"github.com/chasebank87/PourOver/internal/paths"
+	"github.com/chasebank87/PourOver/internal/state"
 )
+
+// RollbackLimitsNote is the paragraph frontends show above the rollback
+// confirmation.
+const RollbackLimitsNote = "Rollback limits: packages are reconciled to that generation's list at their current versions (no downgrades). " +
+	"macOS defaults declared there are written again, but defaults not declared there keep their current values. " +
+	"pourover.lua is not changed, so the next pourover apply returns to your current config."
 
 // GenerationInfo summarizes one stored activation generation.
 type GenerationInfo struct {
 	ID        string `json:"id"`
 	CreatedAt string `json:"created_at"`
 	Current   bool   `json:"current"`
-	Taps      int    `json:"taps"`
-	Formulae  int    `json:"formulae"`
-	Casks     int    `json:"casks"`
-	Mas       int    `json:"mas"`
-	Files     int    `json:"files"`
+	// Activated is true when a successful apply, upgrade or rollback
+	// activated this generation (per history), or it is the current one.
+	// Build-only and failed-apply generations are false.
+	Activated bool `json:"activated"`
+	Taps      int  `json:"taps"`
+	Formulae  int  `json:"formulae"`
+	Casks     int  `json:"casks"`
+	Mas       int  `json:"mas"`
+	Files     int  `json:"files"`
 }
 
-// ListGenerations returns stored generations, newest first. Generation ids
-// start with a UTC timestamp, so id order is creation order. Dirs without a
-// readable manifest are skipped.
+// ListGenerations returns stored generations, newest first by creation time.
+// Dirs without a readable manifest are skipped.
 func ListGenerations(stateDir string) ([]GenerationInfo, error) {
-	ids, err := generationIDs(stateDir)
+	ids, err := generation.ListIDs(stateDir)
 	if err != nil {
 		return nil, err
 	}
@@ -37,16 +46,19 @@ func ListGenerations(stateDir string) ([]GenerationInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read current generation: %w", err)
 	}
+	activated := activatedSet(stateDir)
 	out := make([]GenerationInfo, 0, len(ids))
 	for i := len(ids) - 1; i >= 0; i-- {
 		man, err := generation.Load(stateDir, ids[i])
 		if err != nil {
 			continue
 		}
+		_, act := activated[ids[i]]
 		out = append(out, GenerationInfo{
 			ID:        man.ID,
 			CreatedAt: man.CreatedAt,
 			Current:   ids[i] == current,
+			Activated: act || ids[i] == current,
 			Taps:      len(man.Packages.Taps),
 			Formulae:  len(man.Packages.Formulae),
 			Casks:     len(man.Packages.Casks),
@@ -57,61 +69,105 @@ func ListGenerations(stateDir string) ([]GenerationInfo, error) {
 	return out, nil
 }
 
-// generationIDs returns ids of generation dirs holding a manifest, oldest first.
-func generationIDs(stateDir string) ([]string, error) {
-	ents, err := os.ReadDir(generation.GenerationsDir(stateDir))
+// Activation is one successful run that activated a generation.
+type Activation struct {
+	GenerationID string
+	At           string            // history timestamp (RFC 3339)
+	Kind         state.HistoryKind // apply, upgrade or rollback
+}
+
+// ListActivations returns successful generation activations from history,
+// newest first. Failed or interrupted runs, and records written before
+// history stored generation ids, are not activations.
+func ListActivations(stateDir string) ([]Activation, error) {
+	recs, err := ListHistory(stateDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	var ids []string
-	for _, e := range ents {
-		if !e.IsDir() {
+	var out []Activation
+	for _, r := range recs {
+		e := r.Entry
+		if !e.Success || e.GenerationID == "" {
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(generation.Dir(stateDir, e.Name()), "manifest.json")); err != nil {
-			continue
+		kind := e.Kind
+		if kind == "" {
+			kind = state.HistoryKindApply
 		}
-		ids = append(ids, e.Name())
+		out = append(out, Activation{GenerationID: e.GenerationID, At: e.Timestamp, Kind: kind})
 	}
-	sort.Strings(ids)
-	return ids, nil
+	return out, nil
+}
+
+func activatedSet(stateDir string) map[string]struct{} {
+	acts, _ := ListActivations(stateDir)
+	out := make(map[string]struct{}, len(acts))
+	for _, a := range acts {
+		out[a.GenerationID] = struct{}{}
+	}
+	return out
+}
+
+// RollbackTarget is the generation a rollback re-activates.
+type RollbackTarget struct {
+	Manifest generation.Manifest
+	// NeverActivated is true for an explicit id that no successful run ever
+	// activated (a build-only or failed-apply generation): frontends warn.
+	NeverActivated bool
 }
 
 // ResolveRollbackTarget returns the generation to roll back to. With an id it
-// loads that generation. Without one it picks the generation created just
-// before the current one.
+// loads that stored generation. Without one it picks the most recent
+// successfully activated generation other than the current one (see
+// ListActivations), never a build-only or failed-apply generation.
 func ResolveRollbackTarget(stateDir, id string) (generation.Manifest, error) {
+	t, err := ResolveRollbackTargetInfo(stateDir, id)
+	return t.Manifest, err
+}
+
+// ResolveRollbackTargetInfo is ResolveRollbackTarget that also reports
+// whether an explicit target was ever activated.
+func ResolveRollbackTargetInfo(stateDir, id string) (RollbackTarget, error) {
 	if id != "" {
 		if id != filepath.Base(id) || id == "." || id == ".." {
-			return generation.Manifest{}, fmt.Errorf("invalid generation id %q", id)
+			return RollbackTarget{}, fmt.Errorf("invalid generation id %q", id)
 		}
 		if _, err := os.Stat(generation.Dir(stateDir, id)); err != nil {
-			return generation.Manifest{}, fmt.Errorf("generation %q not found (see pourover generations list)", id)
+			return RollbackTarget{}, fmt.Errorf("generation %q not found (see pourover generations list)", id)
 		}
-		return generation.Load(stateDir, id)
+		man, err := generation.Load(stateDir, id)
+		if err != nil {
+			return RollbackTarget{}, err
+		}
+		current, _ := generation.Current(stateDir)
+		_, act := activatedSet(stateDir)[id]
+		return RollbackTarget{Manifest: man, NeverActivated: !act && id != current}, nil
 	}
 	current, err := generation.Current(stateDir)
 	if err != nil {
-		return generation.Manifest{}, fmt.Errorf("read current generation: %w", err)
+		return RollbackTarget{}, fmt.Errorf("read current generation: %w", err)
 	}
 	if current == "" {
-		return generation.Manifest{}, fmt.Errorf("no current generation recorded yet (run pourover apply first, or pass a generation id)")
+		return RollbackTarget{}, fmt.Errorf("no current generation recorded yet (run pourover apply first, or pass a generation id)")
 	}
-	ids, err := generationIDs(stateDir)
+	acts, err := ListActivations(stateDir)
 	if err != nil {
-		return generation.Manifest{}, err
+		return RollbackTarget{}, err
 	}
-	idx := sort.SearchStrings(ids, current)
-	if idx >= len(ids) || ids[idx] != current {
-		return generation.Manifest{}, fmt.Errorf("current generation %s is missing; pass a generation id (see pourover generations list)", current)
+	for _, a := range acts {
+		if a.GenerationID == current {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(generation.Dir(stateDir, a.GenerationID), "manifest.json")); err != nil {
+			continue // pruned since
+		}
+		man, err := generation.Load(stateDir, a.GenerationID)
+		if err != nil {
+			continue
+		}
+		return RollbackTarget{Manifest: man}, nil
 	}
-	if idx == 0 {
-		return generation.Manifest{}, fmt.Errorf("no generation older than the current one (%s) to roll back to", current)
-	}
-	return generation.Load(stateDir, ids[idx-1])
+	return RollbackTarget{}, fmt.Errorf("no earlier successfully applied generation is stored (current: %s); pass a generation id (see pourover generations list)", current)
 }
 
 // RollbackOptions configures BuildRollbackPlan.
@@ -121,7 +177,7 @@ type RollbackOptions struct {
 	// The generation's frozen packages/files are what gets applied.
 	ConfigPath     string
 	StateDir       string // empty → paths.DefaultStateDir
-	GenerationID   string // empty → the generation before the current one
+	GenerationID   string // empty → the previous successfully activated generation
 	Runner         discovery.Runner
 	DefaultsRunner discovery.DefaultsRunner
 	MasRunner      discovery.MasRunner
@@ -131,8 +187,9 @@ type RollbackOptions struct {
 
 // BuildRollbackPlan plans live state against a stored generation's frozen
 // manifest and file blobs. Apply the result like any plan (Apply then
-// FinalizeApply with GenerationID = result.GenerationID); that re-activates
-// the generation. Packages are reconciled to that generation's package list.
+// FinalizeApply with GenerationID = result.GenerationID and Kind =
+// state.HistoryKindRollback); that re-activates the generation. See
+// RollbackLimitsNote for what a rollback does and does not restore.
 // pourover.lua is not changed, so the next pourover apply moves back to the
 // current config.
 func BuildRollbackPlan(ctx context.Context, opts RollbackOptions) (PlanResult, error) {
@@ -144,10 +201,11 @@ func BuildRollbackPlan(ctx context.Context, opts RollbackOptions) (PlanResult, e
 			return PlanResult{}, fmt.Errorf("state directory: %w", err)
 		}
 	}
-	gen, err := ResolveRollbackTarget(stateDir, opts.GenerationID)
+	target, err := ResolveRollbackTargetInfo(stateDir, opts.GenerationID)
 	if err != nil {
 		return PlanResult{}, err
 	}
+	gen := target.Manifest
 	configDir := ""
 	if opts.ConfigPath != "" {
 		configDir = filepath.Dir(opts.ConfigPath)
@@ -165,6 +223,7 @@ func BuildRollbackPlan(ctx context.Context, opts RollbackOptions) (PlanResult, e
 		return PlanResult{}, err
 	}
 	res.Manifest = rollbackManifest(gen, opts.ConfigPath)
+	res.NeverActivated = target.NeverActivated
 	return res, nil
 }
 

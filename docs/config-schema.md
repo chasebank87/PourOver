@@ -154,7 +154,7 @@ Each entry:
 - A **symlink at the target itself** is replaced with a regular file on apply.
 - **Symlinked directories above the target** are handled by where they point. A legacy PourOver directory link (one that resolves into the config dir or the state/generation dirs, e.g. `~/.config/nvim -> ~/.pourover/config/nvim`) is planned as an update and replaced with a real directory on apply. Any other symlinked directory (your own layout, e.g. `~/.config -> ~/dotfiles/config`) is followed: PourOver compares and writes the file behind it and leaves the symlink in place.
 - If `target` is an unexpected type (e.g. directory) → plan error unless `policy.file_replace = "backup"` (or `"force"`), which moves the target into a backup slot under `state/backups/files/` before writing.
-- If the live file was edited since PourOver last wrote it, apply backs it up first regardless of `file_replace` (see [Local edits](#local-edits-and-lockjson)).
+- If a regular file at the target is not what PourOver last wrote (edited since, or never written by PourOver), apply backs it up first regardless of `file_replace` (see [Local edits](#local-edits-and-lockjson)).
 - Undeclared **owned** paths may be pruned when `policy.files_mode` is `safe` or `strict` (see below). Use `files.unlink` for explicit removals.
 - Typical layout: sources under `~/.pourover/config/...`, targets under `~/.config/...`.
 
@@ -180,7 +180,7 @@ Each entry:
 | `source` | yes | string | Path to a Go `text/template` file (relative to the config directory, or absolute) |
 | `target` | yes | string | Destination path on disk (`~` expanded) |
 
-Renders `source` with a fixed sandboxed context (no arbitrary code execution) **at generation build time**, then writes the result to `target` like managed copies. Empty `source`/`target` (after trim) fail validation. Plan emits `template_write` when the target is missing or content differs; JSON `value` is the generation **content hash**. Plan does not show a diff of the rendered content. Apply writes the blob atomically.
+Renders `source` with a fixed sandboxed context (no arbitrary code execution) **at generation build time**, then writes the result to `target` like managed copies. Empty `source`/`target` (after trim) fail validation. Plan emits `template_write` when the target is missing or content differs; JSON `value` is the generation **content hash**. `pourover plan --diff` shows a diff of the rendered content. Apply writes the blob atomically.
 
 Templates have no `mode` field. The rendered target gets the template source's permission bits, so keep a template that renders secrets at `0600` (`chmod 600 config/netrc.tmpl`). A permissions-only difference plans a mode-only `template_write` (text: `(mode -> 0600)`).
 
@@ -276,7 +276,7 @@ Backup destination:
 
 Example: `~/Library/Application Support/PourOver/state/backups/files/20260815T053000.123456789Z/Users/chase/.zshrc`
 
-The timestamp has nanosecond precision. An existing backup is never overwritten: if a slot is taken, PourOver uses `<timestamp>-1`, `<timestamp>-2`, and so on. Local-edit backups (below) use the same layout.
+The timestamp has nanosecond precision. An existing backup is never overwritten: if a slot is taken, PourOver uses `<timestamp>-1`, `<timestamp>-2`, and so on. Local-edit, existing-file and prune backups (below) use the same layout, and `backups/files-index.jsonl` records which path in each slot is the backup. List, restore and prune them with `pourover backups list`, `pourover backups restore` and `pourover backups prune`. After each successful apply, backups older than 90 days are removed, keeping the newest backup of each path.
 
 ```lua
 policy = {
@@ -292,13 +292,20 @@ After each apply, `lock.json` in the state directory records the following (a pa
 
 | Field | Description |
 |-------|-------------|
+| `applied_at` | Time of the last fully successful apply; failed or partial applies leave it unchanged |
 | `owned_files` | Absolute targets PourOver manages (drives `file_prune`) |
-| `applied_hashes` | Map of owned target → SHA-256 of the content PourOver last wrote there |
+| `applied_hashes` | Map of owned target → SHA-256 of the content PourOver last wrote there. A successful apply also records owned targets that were already in sync |
 | `generation_id` | The generation that apply activated |
+| `removals_confirmed` | `true` once the user opted in to removing undeclared packages (`--prune`, or yes at the interactive prompt) |
 
-On the next plan, a target whose live content differs from both the new generation blob and its `applied_hashes` entry was edited outside PourOver. The write action is flagged (`local_edits` and `backup` in JSON, `(local edits will be backed up)` in text), and apply copies the live file into a backup slot before replacing it. This happens under every `policy.file_replace` value, including `error`. Targets without a recorded hash (never written by PourOver, or locks from older versions) are not flagged.
+On the next plan, a write action that would replace an existing regular file whose content differs from the new generation blob is flagged when the file is not what PourOver last wrote:
 
-`lock.json` is also how PourOver detects a first apply: without it, undeclared packages and taps are held back from removal (see [plan output](plan-output.md#first-apply)).
+- The file differs from its `applied_hashes` entry: it was edited outside PourOver. JSON `local_edits` and `backup`; text `(local edits will be backed up)`.
+- The target has no `applied_hashes` entry (a file PourOver never wrote, e.g. on the first apply, or a lock from an older version): JSON `untracked` and `backup`; text `(existing file will be backed up)`.
+
+Apply copies a flagged file into a backup slot before replacing it. This happens under every `policy.file_replace` value, including `error`. Apply also repeats the check right before each write, so a file changed after `plan` is backed up even when the plan did not flag it. Symlinks at the target are not flagged.
+
+`lock.json` also drives the removal guard. Undeclared packages, taps and managed App Store apps are held back from removal until an apply has fully succeeded (`applied_at` is set) and `removals_confirmed` is `true`, unless `--prune` is passed (see [plan output](plan-output.md#held-back-removes)).
 
 ## `backup`
 

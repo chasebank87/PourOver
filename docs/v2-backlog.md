@@ -12,8 +12,8 @@ Ideas and scope **explicitly deferred from v1**. When we cut v1, anything not do
 - **Phase 2** (TUI complete control) — done. Backup/Restore, Import, Config (iCloud + git), self-update from TUI, and opt-in doctor fixes (`f` + y/n; never silent).
 - **Phase 3** (file essentials) — done. `files.managed`, `files.unlink`, and `policy.file_replace` (backup-on-replace under `state/backups/files/`).
 - **Phase 4** (ownership & prune) — done. `lock.json` `owned_files`, `policy.files_mode`, and apply-time `file_prune` (safe confirm / strict / non_destructive).
-- **Phase 5** (templates) — done. `files.templates` sandboxed render, atomic apply writes, and ownership tracking. Plan reports a content hash for each `template_write`, not a diff of the rendered output.
-- **Polish pass** — done. `pourover config validate` with unknown-key warnings (`--strict` to fail), `pourover.host` facts in Lua, `history` / `generations list` / `rollback` CLI commands, the run lock, `plan --exit-code`, first-apply removal guard, local-edit backups, and checksum-verified install and self-update.
+- **Phase 5** (templates) — done. `files.templates` sandboxed render, atomic apply writes, and ownership tracking. Plan reports a content hash for each `template_write`; `plan --diff` shows the rendered change.
+- **Polish pass** — done. `pourover config validate` with unknown-key warnings (`--strict` to fail), `pourover.host` facts in Lua, `history` / `generations list` / `rollback` CLI commands, the run lock, `plan --exit-code`, removal guard (one-time opt-in saved in `lock.json`), local-edit and existing-file backups, and checksum-verified install and self-update.
 - **V2 roadmap complete.** Remaining rows below (web dashboard, declarative multi-host profiles, remote state sync beyond iCloud, nix-darwin launchd/services/programs, etc.) stay deferred / out of scope for V2.
 
 ---
@@ -24,8 +24,8 @@ Ideas and scope **explicitly deferred from v1**. When we cut v1, anything not do
 |------|---------------|-------|
 | `files.managed` — copy files to target | D3 (v1 = links only) | **Done (Phase 3)** — atomic copy; `policy.file_replace` for unexpected targets |
 | Template / rendered config files | D3 | **Done (Phase 5)** — `files.templates`; sandboxed `text/template`; atomic apply; rendered file keeps the source's mode |
-| Unified diff of template / file changes in plan | Phase 5 | Plan shows only a content hash per file write today |
-| Protect local edits to managed files | — | **Done** — `lock.json` `applied_hashes`; apply backs up an edited target before overwriting it |
+| Unified diff of template / file changes in plan | Phase 5 | **Done** — `plan --diff` / `apply --dry-run --diff`; JSON `diff` per file action; TUI `d` toggle |
+| Protect local edits to managed files | — | **Done** — `lock.json` `applied_hashes`; apply backs up an edited or untracked target before overwriting it and re-checks right before the write; `pourover backups list/restore/prune` |
 | Directory-only links mode | M4 discussion | Restrict links to directories only; stricter validation |
 | Auto-unlink / prune undeclared symlinks | M4 discussion | **Done (Phase 4)** — prune PourOver-owned undeclared targets via `owned_files` + `policy.files_mode` |
 | `files.unlink` explicit removal list | M4 discussion | **Done (Phase 3)** — safe unlink of files/symlinks; directories refused |
@@ -64,7 +64,7 @@ Ideas and scope **explicitly deferred from v1**. When we cut v1, anything not do
 | Default iCloud path formalized + override UX | D5 | v1 will pick a default at M9; document here when chosen |
 | Remote sync beyond iCloud (S3, git remote **state**) | Design v2 | Git **config** sync (`pourover config git`) landed; state remotes still deferred |
 | Rich history browser / drift UI | Design v2 | **Phase 1 done** — TUI History + Plan/drift views; deeper browse still optional |
-| Rollback command beyond `restore` | — | **Done** — `pourover rollback [id]` re-applies a stored generation (default: the previous one); `pourover generations list` shows ids |
+| Rollback command beyond `restore` | — | **Done** — `pourover rollback [id]` re-applies a stored generation (default: the previous successfully applied one); `pourover generations list` shows ids |
 
 ## Dashboard & tooling
 

@@ -208,6 +208,12 @@ func runConfigGitRestore(cmd *cobra.Command, url, branch string, force bool) err
 	if err != nil {
 		return err
 	}
+	// Replacing the config dir must not race an apply that is reading it.
+	release, err := acquireDefaultRunLock()
+	if err != nil {
+		return err
+	}
+	defer release()
 	empty, err := configgit.DirEmpty(cfgDir)
 	if err != nil {
 		return err
@@ -384,27 +390,16 @@ func requireConfigFile(configPath string) error {
 	return nil
 }
 
-// maybeAutoPushConfig soft-fails git auto-push after apply/import when enabled.
+// maybeAutoPushConfig runs engine.AutoPushConfig after apply/import and
+// prints its outcome on stderr; problems are warnings, never errors.
 func maybeAutoPushConfig(cmd *cobra.Command, configPath string, manifest config.Manifest) {
-	if !manifest.Backup.Git.Enabled || !manifest.Backup.Git.AutoPush {
-		return
-	}
-	cfgDir := filepath.Dir(configPath)
+	res := engine.AutoPushConfig(configPath, manifest, time.Now())
 	errOut := cmd.ErrOrStderr()
-	if !configgit.IsRepo(cfgDir) {
-		ui.Warnf(errOut, "warning: backup.git.enabled but %s is not a git repo", cfgDir)
+	if res.Warning != "" {
+		ui.Warnf(errOut, "%s", res.Warning)
 		return
 	}
-	branch := manifest.Backup.Git.Branch
-	if branch == "" {
-		branch = "main"
-	}
-	pushed, err := configgit.CommitAndPushIfDirty(cfgDir, branch, time.Now())
-	if err != nil {
-		ui.Warnf(errOut, "warning: config git auto-push failed: %v", err)
-		return
-	}
-	if pushed {
+	if res.Pushed {
 		ui.Successf(errOut, "☕ config synced to git remote")
 	}
 }

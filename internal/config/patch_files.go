@@ -16,7 +16,24 @@ func PatchFilesLinksFile(path string, links []FileLink) error {
 	if err != nil {
 		return err
 	}
-	return writePatchedConfig(path, []byte(out))
+	return writePatchedConfig(path, []byte(out), func(m Manifest) error {
+		return verifyLinks(m.Files.Links, links)
+	})
+}
+
+// verifyLinks reports an error unless got is exactly want (same entries in the
+// same order), which is what PatchFilesLinks writes.
+func verifyLinks(got, want []FileLink) error {
+	if len(got) != len(want) {
+		return fmt.Errorf("files.links has %d entries after patch, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			return fmt.Errorf("files.links[%d] is {source=%q, target=%q} after patch, want {source=%q, target=%q}",
+				i+1, got[i].Source, got[i].Target, want[i].Source, want[i].Target)
+		}
+	}
+	return nil
 }
 
 // PatchFilesLinks surgically replaces the files.links array in Lua source text.

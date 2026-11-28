@@ -66,3 +66,52 @@ func TestDoctor_UsesOwnParseAndReportsUnknownKeys(t *testing.T) {
 		t.Fatalf("no config-keys warning in %+v", report.Checks)
 	}
 }
+
+func TestDoctor_PouroverNotOnPathIsWarning(t *testing.T) {
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(binDir, "pourover")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orig := doctorExecutable
+	doctorExecutable = func() (string, error) { return exe, nil }
+	t.Cleanup(func() { doctorExecutable = orig })
+
+	configPath := filepath.Join(root, "pourover.lua")
+	if err := os.WriteFile(configPath, []byte(`return { packages = { formulae = {} } }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Doctor(DoctorInputs{
+		ConfigPath:  configPath,
+		StateDir:    stateDir,
+		BrewOK:      true,
+		PouroverErr: "pourover not found on PATH",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c *DoctorCheck
+	for i := range report.Checks {
+		if report.Checks[i].Name == "pourover" {
+			c = &report.Checks[i]
+		}
+	}
+	if c == nil || !c.OK || !c.Warn {
+		t.Fatalf("pourover check = %+v, want OK warning", c)
+	}
+	resolvedDir, _ := filepath.EvalSymlinks(binDir)
+	if !strings.Contains(c.Detail, "not found on PATH") || !strings.Contains(c.Detail, resolvedDir) || !strings.Contains(c.Detail, "PATH") {
+		t.Fatalf("detail = %q, want PATH hint with %s", c.Detail, resolvedDir)
+	}
+	if !report.OK() {
+		t.Fatalf("report.OK() = false; a missing PATH entry must not fail doctor: %+v", report.Checks)
+	}
+}

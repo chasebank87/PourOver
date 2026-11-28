@@ -202,6 +202,10 @@ func printImportResult(out, errOut io.Writer, verbose bool, result engine.Import
 			}
 		}
 		for _, line := range result.FileLines {
+			if line.Note != "" {
+				fmt.Fprintf(out, "file: %s -> %s (%s)\n", line.TargetDecl, line.RelSource, line.Note)
+				continue
+			}
 			fmt.Fprintf(out, "file: %s -> %s\n", line.TargetDecl, line.RelSource)
 		}
 		if result.ForceReplace {

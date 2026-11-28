@@ -1,0 +1,720 @@
+package engine
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/chasebank87/PourOver/internal/exec"
+)
+
+// File backups live under exec.BackupDir(stateDir) as
+// <slot>/<absolute target path without the leading slash>, where <slot> is
+// the backup's UTC time (plus "-N" when the slot was taken). An index of
+// (target, backup path) pairs in backups/files-index.jsonl says which path in
+// a slot is the backup itself; slots written before the index (or by code
+// that does not record into it) are read by treating every file and symlink
+// in them as its own backup.
+
+// FileBackupRecord is one stored backup of a live path.
+type FileBackupRecord struct {
+	Target    string    `json:"target"`     // original absolute path
+	Path      string    `json:"path"`       // backup location
+	CreatedAt time.Time `json:"created_at"` // when the backup was made
+	Size      int64     `json:"size"`       // bytes (total of regular files for a directory)
+	Dir       bool      `json:"dir,omitempty"`
+}
+
+// FileBackupGroup is every backup of one target, newest first.
+type FileBackupGroup struct {
+	Target  string             `json:"target"`
+	Backups []FileBackupRecord `json:"backups"`
+}
+
+// fileBackupIndexEntry is one line of the backups index.
+type fileBackupIndexEntry struct {
+	Target    string    `json:"target"`
+	Path      string    `json:"path"` // relative to exec.BackupDir
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// fileBackupIndexPath is stateDir/backups/files-index.jsonl.
+func fileBackupIndexPath(stateDir string) string {
+	return filepath.Join(filepath.Dir(exec.BackupDir(stateDir)), "files-index.jsonl")
+}
+
+// backupSlotLayouts are the slot directory name formats (UTC).
+var backupSlotLayouts = []string{"20060102T150405.000000000Z", "20060102T150405Z"}
+
+func parseBackupSlot(name string) (time.Time, bool) {
+	stamp := name
+	if i := strings.LastIndex(name, "-"); i > 0 {
+		stamp = name[:i]
+	}
+	for _, layout := range backupSlotLayouts {
+		if t, err := time.Parse(layout, name); err == nil {
+			return t, true
+		}
+		if t, err := time.Parse(layout, stamp); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// RecordFileBackup adds b to the backups index so ListFileBackups knows the
+// exact backed-up path (a directory backup is one entry, not one per file).
+func RecordFileBackup(stateDir string, b exec.FileBackup, at time.Time) error {
+	if stateDir == "" || b.Path == "" {
+		return nil
+	}
+	rel, err := filepath.Rel(exec.BackupDir(stateDir), b.Path)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return fmt.Errorf("backup %s is outside %s", b.Path, exec.BackupDir(stateDir))
+	}
+	line, err := json.Marshal(fileBackupIndexEntry{Target: b.Target, Path: rel, CreatedAt: at.UTC()})
+	if err != nil {
+		return err
+	}
+	idx := fileBackupIndexPath(stateDir)
+	if err := os.MkdirAll(filepath.Dir(idx), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(idx, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(append(line, '\n'))
+	return errors.Join(werr, f.Close())
+}
+
+func readFileBackupIndex(stateDir string) (map[string]fileBackupIndexEntry, error) {
+	f, err := os.Open(fileBackupIndexPath(stateDir))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	out := map[string]fileBackupIndexEntry{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		var e fileBackupIndexEntry
+		if err := json.Unmarshal(sc.Bytes(), &e); err != nil || e.Path == "" || e.Target == "" {
+			continue // skip torn or corrupt lines
+		}
+		out[filepath.Clean(e.Path)] = e
+	}
+	return out, sc.Err()
+}
+
+func writeFileBackupIndex(stateDir string, entries []fileBackupIndexEntry) error {
+	var buf bytes.Buffer
+	for _, e := range entries {
+		line, err := json.Marshal(e)
+		if err != nil {
+			return err
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	idx := fileBackupIndexPath(stateDir)
+	if buf.Len() == 0 {
+		if err := os.Remove(idx); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(idx), ".files-index-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), idx)
+}
+
+// listFileBackupRecords returns every stored backup (unsorted).
+func listFileBackupRecords(stateDir string) ([]FileBackupRecord, error) {
+	root := exec.BackupDir(stateDir)
+	index, err := readFileBackupIndex(stateDir)
+	if err != nil {
+		return nil, fmt.Errorf("read backups index: %w", err)
+	}
+	slots, err := os.ReadDir(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("list backups: %w", err)
+	}
+	var out []FileBackupRecord
+	for _, slot := range slots {
+		if !slot.IsDir() {
+			continue
+		}
+		slotTime, slotOK := parseBackupSlot(slot.Name())
+		slotDir := filepath.Join(root, slot.Name())
+		err := filepath.WalkDir(slotDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil // unreadable entry: skip it
+			}
+			if p == slotDir {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, p)
+			entry, indexed := index[rel]
+			if !indexed && d.IsDir() {
+				return nil // intermediate dir of some backup
+			}
+			rec := FileBackupRecord{Path: p, Dir: d.IsDir()}
+			if indexed {
+				rec.Target = entry.Target
+				rec.CreatedAt = entry.CreatedAt
+			} else {
+				inSlot, _ := filepath.Rel(slotDir, p)
+				rec.Target = targetFromSlotPath(inSlot)
+			}
+			if slotOK {
+				rec.CreatedAt = slotTime
+			} else if rec.CreatedAt.IsZero() {
+				if info, err := d.Info(); err == nil {
+					rec.CreatedAt = info.ModTime().UTC()
+				}
+			}
+			rec.Size = treeSize(p)
+			out = append(out, rec)
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// targetFromSlotPath maps a path inside a slot back to the original target.
+func targetFromSlotPath(inSlot string) string {
+	if inSlot == "_root" {
+		return string(filepath.Separator)
+	}
+	return string(filepath.Separator) + inSlot
+}
+
+func treeSize(p string) int64 {
+	info, err := os.Lstat(p)
+	if err != nil {
+		return 0
+	}
+	if !info.IsDir() {
+		return info.Size()
+	}
+	var n int64
+	_ = filepath.WalkDir(p, func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			if fi, err := d.Info(); err == nil {
+				n += fi.Size()
+			}
+		}
+		return nil
+	})
+	return n
+}
+
+// ListFileBackups returns stored file backups grouped by original target.
+// Each group is newest first, and groups are ordered by their newest backup
+// (most recent first). A non-empty target limits the result to that path and
+// paths under it ("~/" is expanded).
+func ListFileBackups(stateDir, target string) ([]FileBackupGroup, error) {
+	recs, err := listFileBackupRecords(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	filter := ""
+	if target != "" {
+		filter, err = cleanTargetPath(target)
+		if err != nil {
+			return nil, err
+		}
+	}
+	byTarget := map[string][]FileBackupRecord{}
+	for _, r := range recs {
+		if filter != "" && r.Target != filter && !strings.HasPrefix(r.Target, strings.TrimSuffix(filter, "/")+"/") {
+			continue
+		}
+		byTarget[r.Target] = append(byTarget[r.Target], r)
+	}
+	groups := make([]FileBackupGroup, 0, len(byTarget))
+	for t, rs := range byTarget {
+		sortBackupsNewestFirst(rs)
+		groups = append(groups, FileBackupGroup{Target: t, Backups: rs})
+	}
+	sort.Slice(groups, func(i, j int) bool {
+		a, b := groups[i].Backups[0].CreatedAt, groups[j].Backups[0].CreatedAt
+		if !a.Equal(b) {
+			return a.After(b)
+		}
+		return groups[i].Target < groups[j].Target
+	})
+	return groups, nil
+}
+
+func sortBackupsNewestFirst(rs []FileBackupRecord) {
+	sort.SliceStable(rs, func(i, j int) bool {
+		if !rs[i].CreatedAt.Equal(rs[j].CreatedAt) {
+			return rs[i].CreatedAt.After(rs[j].CreatedAt)
+		}
+		return rs[i].Path > rs[j].Path
+	})
+}
+
+// cleanTargetPath expands "~", makes p absolute and cleans it.
+func cleanTargetPath(p string) (string, error) {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		exp, err := expandUnmanageTarget(p)
+		if err != nil {
+			return "", err
+		}
+		p = exp
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(abs), nil
+}
+
+// ResolveFileBackup picks the backup named by selector: a backup path (or a
+// path inside a directory backup), or an original target, which selects that
+// target's newest backup.
+func ResolveFileBackup(stateDir, selector string) (FileBackupRecord, error) {
+	if strings.TrimSpace(selector) == "" {
+		return FileBackupRecord{}, fmt.Errorf("backup path or target required")
+	}
+	p, err := cleanTargetPath(selector)
+	if err != nil {
+		return FileBackupRecord{}, err
+	}
+	recs, err := listFileBackupRecords(stateDir)
+	if err != nil {
+		return FileBackupRecord{}, err
+	}
+	root := exec.BackupDir(stateDir)
+	if within(p, root) || within(evalOrSelf(p), evalOrSelf(root)) {
+		for _, r := range recs {
+			if samePath(r.Path, p) {
+				return r, nil
+			}
+		}
+		for _, r := range recs {
+			if r.Dir && (within(p, r.Path) || within(evalOrSelf(p), evalOrSelf(r.Path))) {
+				rel, err := filepath.Rel(evalOrSelf(r.Path), evalOrSelf(p))
+				if err != nil {
+					continue
+				}
+				sub := FileBackupRecord{Target: filepath.Join(r.Target, rel), Path: p, CreatedAt: r.CreatedAt, Size: treeSize(p)}
+				if info, err := os.Lstat(p); err == nil {
+					sub.Dir = info.IsDir()
+					return sub, nil
+				}
+			}
+		}
+		return FileBackupRecord{}, fmt.Errorf("%s is not a stored backup (see pourover backups list)", selector)
+	}
+	var match []FileBackupRecord
+	for _, r := range recs {
+		if r.Target == p {
+			match = append(match, r)
+		}
+	}
+	if len(match) == 0 {
+		return FileBackupRecord{}, fmt.Errorf("no backups of %s (see pourover backups list)", p)
+	}
+	sortBackupsNewestFirst(match)
+	return match[0], nil
+}
+
+func within(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, "../")
+}
+
+// samePath compares a and b with their parent dirs resolved; the last
+// element is not followed (a backup may itself be a symlink).
+func samePath(a, b string) bool {
+	return filepath.Clean(a) == filepath.Clean(b) || evalParent(a) == evalParent(b)
+}
+
+func evalParent(p string) string {
+	if r, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+		return filepath.Join(r, filepath.Base(p))
+	}
+	return filepath.Clean(p)
+}
+
+func evalOrSelf(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	// Resolve the parent when p itself is missing or a symlink.
+	if r, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+		return filepath.Join(r, filepath.Base(p))
+	}
+	return filepath.Clean(p)
+}
+
+// FileRestorePreview describes what restoring a backup would do.
+type FileRestorePreview struct {
+	Backup FileBackupRecord
+	// LiveExists is true when something is at Backup.Target now.
+	LiveExists bool
+	// LiveDiffers is true when the live path exists and is not identical to
+	// the backup: restore backs it up first.
+	LiveDiffers bool
+}
+
+// PreviewFileRestore compares b with its live target.
+func PreviewFileRestore(b FileBackupRecord) (FileRestorePreview, error) {
+	pv := FileRestorePreview{Backup: b}
+	if _, err := os.Lstat(b.Path); err != nil {
+		return pv, fmt.Errorf("backup %s: %w", b.Path, err)
+	}
+	if _, err := os.Lstat(b.Target); err != nil {
+		if os.IsNotExist(err) {
+			return pv, nil
+		}
+		return pv, err
+	}
+	pv.LiveExists = true
+	same, err := sameTree(b.Target, b.Path)
+	if err != nil {
+		return pv, err
+	}
+	pv.LiveDiffers = !same
+	return pv, nil
+}
+
+// FileRestoreResult reports a backup restore.
+type FileRestoreResult struct {
+	Backup FileBackupRecord
+	// Unchanged is true when the live path already matched the backup.
+	Unchanged bool
+	// LiveBackup is where the replaced live path was backed up ("" when
+	// there was nothing to back up).
+	LiveBackup string
+}
+
+// RestoreFileBackup copies backup b back to its original location. A live
+// path that differs from b is backed up first (and recorded like any other
+// backup), so nothing is overwritten without a copy. b itself is kept, so it
+// can be restored again. Callers hold the run lock.
+func RestoreFileBackup(stateDir string, b FileBackupRecord, now time.Time) (FileRestoreResult, error) {
+	res := FileRestoreResult{Backup: b}
+	if stateDir == "" {
+		return res, fmt.Errorf("restore backup: state directory required")
+	}
+	pv, err := PreviewFileRestore(b)
+	if err != nil {
+		return res, err
+	}
+	if pv.LiveExists && !pv.LiveDiffers {
+		res.Unchanged = true
+		return res, nil
+	}
+	if pv.LiveExists {
+		dest, err := exec.BackupCopy(stateDir, b.Target, now)
+		if err != nil {
+			return res, fmt.Errorf("back up current %s: %w", b.Target, err)
+		}
+		res.LiveBackup = dest
+		if err := RecordFileBackup(stateDir, exec.FileBackup{Target: b.Target, Path: dest}, now); err != nil {
+			return res, fmt.Errorf("record backup of %s: %w", b.Target, err)
+		}
+	}
+	parent := filepath.Dir(b.Target)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return res, fmt.Errorf("restore %s: %w", b.Target, err)
+	}
+	stage, err := os.MkdirTemp(parent, "."+filepath.Base(b.Target)+".pourover-restore-")
+	if err != nil {
+		return res, fmt.Errorf("restore %s: %w", b.Target, err)
+	}
+	defer os.RemoveAll(stage)
+	item := filepath.Join(stage, "item")
+	if err := copyBackupTree(b.Path, item); err != nil {
+		return res, fmt.Errorf("restore %s: copy backup: %w", b.Target, err)
+	}
+	if err := swapIntoPlace(item, b.Target, filepath.Join(stage, "old")); err != nil {
+		return res, fmt.Errorf("restore %s: %w", b.Target, err)
+	}
+	return res, nil
+}
+
+// swapIntoPlace renames item onto target. A file or symlink replaces a file
+// or symlink in one rename; when either side is a directory the live path is
+// first moved to old (and moved back if the second rename fails).
+func swapIntoPlace(item, target, old string) error {
+	itemInfo, err := os.Lstat(item)
+	if err != nil {
+		return err
+	}
+	liveInfo, err := os.Lstat(target)
+	if os.IsNotExist(err) {
+		return os.Rename(item, target)
+	}
+	if err != nil {
+		return err
+	}
+	if !itemInfo.IsDir() && !liveInfo.IsDir() {
+		return os.Rename(item, target)
+	}
+	if err := os.Rename(target, old); err != nil {
+		return err
+	}
+	if err := os.Rename(item, target); err != nil {
+		if rerr := os.Rename(old, target); rerr != nil {
+			return fmt.Errorf("%w (the previous copy is at %s: %v)", err, old, rerr)
+		}
+		return err
+	}
+	return os.RemoveAll(old)
+}
+
+// copyBackupTree copies src to dst: regular files with their permission
+// bits, directories recursively, symlinks recreated (not followed).
+func copyBackupTree(src, dst string) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		link, err := os.Readlink(src)
+		if err != nil {
+			return err
+		}
+		return os.Symlink(link, dst)
+	case info.IsDir():
+		if err := os.Mkdir(dst, 0o700); err != nil {
+			return err
+		}
+		ents, err := os.ReadDir(src)
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			if err := copyBackupTree(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+				return err
+			}
+		}
+		return os.Chmod(dst, info.Mode().Perm()|0o700)
+	case info.Mode().IsRegular():
+		in, err := os.Open(src)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			_ = out.Close()
+			return err
+		}
+		if err := out.Close(); err != nil {
+			return err
+		}
+		return os.Chmod(dst, info.Mode().Perm())
+	default:
+		return fmt.Errorf("%s: unsupported file type %s", src, info.Mode().Type())
+	}
+}
+
+// sameTree reports whether a and b hold the same tree: same types, file
+// bytes and permission bits, symlink targets and directory entries.
+func sameTree(a, b string) (bool, error) {
+	ia, err := os.Lstat(a)
+	if err != nil {
+		return false, err
+	}
+	ib, err := os.Lstat(b)
+	if err != nil {
+		return false, err
+	}
+	if ia.Mode().Type() != ib.Mode().Type() {
+		return false, nil
+	}
+	switch {
+	case ia.Mode()&os.ModeSymlink != 0:
+		la, err := os.Readlink(a)
+		if err != nil {
+			return false, err
+		}
+		lb, err := os.Readlink(b)
+		if err != nil {
+			return false, err
+		}
+		return la == lb, nil
+	case ia.IsDir():
+		ea, err := os.ReadDir(a)
+		if err != nil {
+			return false, err
+		}
+		eb, err := os.ReadDir(b)
+		if err != nil {
+			return false, err
+		}
+		if len(ea) != len(eb) {
+			return false, nil
+		}
+		for i := range ea {
+			if ea[i].Name() != eb[i].Name() {
+				return false, nil
+			}
+			same, err := sameTree(filepath.Join(a, ea[i].Name()), filepath.Join(b, eb[i].Name()))
+			if err != nil || !same {
+				return same, err
+			}
+		}
+		return true, nil
+	case ia.Mode().IsRegular():
+		if ia.Size() != ib.Size() || ia.Mode().Perm() != ib.Mode().Perm() {
+			return false, nil
+		}
+		da, err := os.ReadFile(a)
+		if err != nil {
+			return false, err
+		}
+		db, err := os.ReadFile(b)
+		if err != nil {
+			return false, err
+		}
+		return bytes.Equal(da, db), nil
+	default:
+		return false, nil
+	}
+}
+
+// FileBackupPruneOptions selects backups for PruneFileBackups. A backup is
+// removed when it is not among its target's Keep newest and (when OlderThan
+// is set) is older than OlderThan.
+type FileBackupPruneOptions struct {
+	// Keep is how many of each target's newest backups are always kept
+	// (values below 1 mean 1: the newest backup of a target is never pruned).
+	Keep int
+	// OlderThan limits removal to backups older than this; 0 removes any
+	// backup beyond Keep.
+	OlderThan time.Duration
+	Now       time.Time // zero → time.Now
+	DryRun    bool      // report what would be removed, remove nothing
+}
+
+// FileBackupPruneResult lists the removed (or, for a dry run, removable) backups.
+type FileBackupPruneResult struct {
+	Removed []FileBackupRecord
+	Bytes   int64 // total size of Removed
+}
+
+// PruneFileBackups removes old file backups (see FileBackupPruneOptions),
+// then drops empty slot directories and stale index lines. Callers hold the
+// run lock unless DryRun.
+func PruneFileBackups(stateDir string, opts FileBackupPruneOptions) (FileBackupPruneResult, error) {
+	var res FileBackupPruneResult
+	keep := opts.Keep
+	if keep < 1 {
+		keep = 1
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	groups, err := ListFileBackups(stateDir, "")
+	if err != nil {
+		return res, err
+	}
+	var victims []FileBackupRecord
+	for _, g := range groups {
+		for i, b := range g.Backups {
+			if i < keep {
+				continue
+			}
+			if opts.OlderThan > 0 && now.Sub(b.CreatedAt) <= opts.OlderThan {
+				continue
+			}
+			victims = append(victims, b)
+		}
+	}
+	if opts.DryRun {
+		for _, v := range victims {
+			res.Bytes += v.Size
+		}
+		res.Removed = victims
+		return res, nil
+	}
+	root := exec.BackupDir(stateDir)
+	var errs []error
+	for _, v := range victims {
+		if err := os.RemoveAll(v.Path); err != nil {
+			errs = append(errs, fmt.Errorf("remove backup %s: %w", v.Path, err))
+			continue
+		}
+		removeEmptyParents(filepath.Dir(v.Path), root)
+		res.Removed = append(res.Removed, v)
+		res.Bytes += v.Size
+	}
+	if len(res.Removed) > 0 {
+		if err := compactFileBackupIndex(stateDir); err != nil {
+			errs = append(errs, fmt.Errorf("update backups index: %w", err))
+		}
+	}
+	return res, errors.Join(errs...)
+}
+
+// removeEmptyParents removes dir and its parents while they are empty,
+// stopping at (and keeping) root.
+func removeEmptyParents(dir, root string) {
+	for within(dir, root) {
+		if err := os.Remove(dir); err != nil {
+			return
+		}
+		dir = filepath.Dir(dir)
+	}
+}
+
+// compactFileBackupIndex drops index lines whose backup no longer exists.
+func compactFileBackupIndex(stateDir string) error {
+	index, err := readFileBackupIndex(stateDir)
+	if err != nil || index == nil {
+		return err
+	}
+	root := exec.BackupDir(stateDir)
+	kept := make([]fileBackupIndexEntry, 0, len(index))
+	for rel, e := range index {
+		if _, err := os.Lstat(filepath.Join(root, rel)); err == nil {
+			kept = append(kept, e)
+		}
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].Path < kept[j].Path })
+	return writeFileBackupIndex(stateDir, kept)
+}

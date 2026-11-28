@@ -258,3 +258,134 @@ func TestBuild_SharedBlobUsesMostRestrictiveMode(t *testing.T) {
 		t.Fatalf("shared blob mode = %o, want 600", info.Mode().Perm())
 	}
 }
+
+func TestBuild_SubSecondIDsSortChronologically(t *testing.T) {
+	stateDir := t.TempDir()
+	configDir := t.TempDir()
+	src := filepath.Join(configDir, "a")
+	target := filepath.Join(t.TempDir(), "a")
+	m := config.Manifest{Files: config.Files{Links: []config.FileLink{{Source: "a", Target: target}}}}
+
+	base := time.Date(2026, 11, 28, 18, 33, 53, 0, time.UTC)
+	// Same second, different content; later builds get "smaller" hashes in
+	// no particular order, so only the stamp can order them.
+	var ids []string
+	for i, ns := range []int{900_000_000, 5, 123_456_789} {
+		_ = os.WriteFile(src, []byte{byte('a' + i)}, 0o644)
+		res, err := generation.Build(stateDir, configDir, m, base.Add(time.Duration(ns)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, res.Manifest.ID)
+	}
+	if ids[1] != "20261128T183353.000000005Z-"+generation.ContentKey(ids[1]) {
+		t.Fatalf("id = %q, want nanosecond stamp", ids[1])
+	}
+	got, err := generation.ListIDs(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{ids[1], ids[2], ids[0]}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("ListIDs = %v, want %v", got, want)
+	}
+	// Lexicographic order agrees with chronological order for new ids.
+	for i := 1; i < len(got); i++ {
+		if got[i-1] >= got[i] {
+			t.Fatalf("ids not lexicographically ordered: %v", got)
+		}
+	}
+}
+
+func TestParseID_OldAndNew(t *testing.T) {
+	at, key, ok := generation.ParseID("20261128T183353Z-1a2b3c4d5e6f")
+	if !ok || key != "1a2b3c4d5e6f" || !at.Equal(time.Date(2026, 11, 28, 18, 33, 53, 0, time.UTC)) {
+		t.Fatalf("old id: %v %q %v", at, key, ok)
+	}
+	at, key, ok = generation.ParseID("20261128T183353.123456789Z-1a2b3c4d5e6f")
+	if !ok || key != "1a2b3c4d5e6f" || at.Nanosecond() != 123456789 {
+		t.Fatalf("new id: %v %q %v", at, key, ok)
+	}
+	for _, bad := range []string{"", "x", "junk-abc", "20261128T183353Z-"} {
+		if _, _, ok := generation.ParseID(bad); ok {
+			t.Fatalf("ParseID(%q) ok", bad)
+		}
+	}
+	if generation.ContentKey("20261128T183353Z-abc") != generation.ContentKey("20261129T000000.000000001Z-abc") {
+		t.Fatal("content key differs between old and new id formats")
+	}
+}
+
+func TestSortIDs_MixedOldAndNew(t *testing.T) {
+	ids := []string{
+		"20261128T183354Z-cccc",
+		"20261128T183353.500000000Z-bbbb",
+		"20261128T183353Z-aaaa",
+		"20261128T183352.999999999Z-zzzz",
+		"not-an-id",
+	}
+	generation.SortIDs(ids)
+	want := []string{
+		"not-an-id",
+		"20261128T183352.999999999Z-zzzz",
+		"20261128T183353Z-aaaa",
+		"20261128T183353.500000000Z-bbbb",
+		"20261128T183354Z-cccc",
+	}
+	if fmt.Sprint(ids) != fmt.Sprint(want) {
+		t.Fatalf("SortIDs = %v, want %v", ids, want)
+	}
+}
+
+func TestPrune_KeepsNewestAcrossFormats(t *testing.T) {
+	stateDir := t.TempDir()
+	// Old-format id from the same second sorts after the new one by string,
+	// but is older by time.
+	ids := []string{
+		"20261128T183353Z-old0",
+		"20261128T183353.500000000Z-new1",
+		"20261128T183354.000000001Z-new2",
+	}
+	for _, id := range ids {
+		if err := os.MkdirAll(generation.Dir(stateDir, id), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(generation.Dir(stateDir, id), "manifest.json"), []byte(`{"id":"`+id+`"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := generation.Prune(stateDir, 2); err != nil {
+		t.Fatal(err)
+	}
+	got, err := generation.ListIDs(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := ids[1:]; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("after prune = %v, want %v", got, want)
+	}
+}
+
+func TestBuild_IdenticalContentSharesContentKey(t *testing.T) {
+	configDir := t.TempDir()
+	src := filepath.Join(configDir, "a")
+	if err := os.WriteFile(src, []byte("same\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := config.Manifest{Files: config.Files{Links: []config.FileLink{{Source: "a", Target: filepath.Join(t.TempDir(), "a")}}}}
+	at := time.Date(2026, 11, 28, 18, 33, 53, 1, time.UTC)
+	r1, err := generation.Build(t.TempDir(), configDir, m, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := generation.Build(t.TempDir(), configDir, m, at.Add(time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1.Manifest.ID == r2.Manifest.ID {
+		t.Fatal("ids should differ by stamp")
+	}
+	if generation.ContentKey(r1.Manifest.ID) != generation.ContentKey(r2.Manifest.ID) {
+		t.Fatalf("content keys differ: %s vs %s", r1.Manifest.ID, r2.Manifest.ID)
+	}
+}

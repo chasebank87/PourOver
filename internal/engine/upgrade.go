@@ -18,6 +18,9 @@ type UpgradeOptions struct {
 	Stdout    io.Writer
 	Stderr    io.Writer
 	MasRunner discovery.MasRunner // nil → NewExecMasRunner when mas upgrades run
+	// BeforeAuth parks fancy UI (or hands the terminal over, in the TUI)
+	// before the sudo password prompt that precedes cask upgrades.
+	BeforeAuth func()
 }
 
 // UpgradeResult summarizes brew/mas upgrade outcomes for declared outdated packages.
@@ -109,7 +112,7 @@ func UpgradePackages(ctx context.Context, runner discovery.Runner, p plan.Plan, 
 	counter := newFailureCounter(opts.Progress)
 	var n int
 	err := counter.track(func() (err error) {
-		n, err = exec.ApplyUpgrades(ctx, mutRunner, resolveMasRunner(masRunner), p, counter.progress)
+		n, err = exec.ApplyUpgrades(ctx, mutRunner, resolveMasRunner(masRunner), p, opts.BeforeAuth, counter.progress)
 		return err
 	})
 	return UpgradeResult{Upgraded: n, Failures: counter.n}, err

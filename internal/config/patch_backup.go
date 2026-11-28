@@ -18,7 +18,15 @@ func PatchICloudFile(path string, enabled bool, icloudPath string, setPath bool)
 	if err != nil {
 		return err
 	}
-	return writePatchedConfig(path, []byte(out))
+	return writePatchedConfig(path, []byte(out), func(m Manifest) error {
+		if m.Backup.ICloud.Enabled != enabled {
+			return fmt.Errorf("backup.icloud.enabled is %v after patch, want %v", m.Backup.ICloud.Enabled, enabled)
+		}
+		if setPath && m.Backup.ICloud.Path != icloudPath {
+			return fmt.Errorf("backup.icloud.path is %q after patch, want %q", m.Backup.ICloud.Path, icloudPath)
+		}
+		return nil
+	})
 }
 
 // PatchGitFile sets backup.git fields in pourover.lua and validates the result.
@@ -31,7 +39,16 @@ func PatchGitFile(path string, git GitBackup) error {
 	if err != nil {
 		return err
 	}
-	return writePatchedConfig(path, []byte(out))
+	want := git
+	if want.Branch == "" {
+		want.Branch = "main"
+	}
+	return writePatchedConfig(path, []byte(out), func(m Manifest) error {
+		if got := m.Backup.Git; got != want {
+			return fmt.Errorf("backup.git is %+v after patch, want %+v", got, want)
+		}
+		return nil
+	})
 }
 
 // PatchICloud surgically updates backup.icloud in Lua source text.
@@ -109,8 +126,10 @@ func ensureNestedTable(src string, path []string) (string, error) {
 		}
 		insert := formatNestedInsert(prefix[len(prefix)-1:], 1)
 		// Insert before the closing brace of the current table.
-		src = src[:curEnd] + insert + src[curEnd:]
-		bodyStart, bodyEnd, ok = findTableField(src, curStart, curEnd+len(insert), key)
+		grown := insertField(src, curStart, curEnd, insert)
+		delta := len(grown) - len(src)
+		src = grown
+		bodyStart, bodyEnd, ok = findTableField(src, curStart, curEnd+delta, key)
 		if !ok {
 			return "", fmt.Errorf("failed to insert %s table", strings.Join(prefix, "."))
 		}
@@ -169,7 +188,7 @@ func setBoolField(src string, tablePath []string, field string, value bool) (str
 		lit = "true"
 	}
 	insert := fmt.Sprintf("\n%s%s = %s,", indent, field, lit)
-	return src[:end] + insert + src[end:], nil
+	return insertField(src, start, end, insert), nil
 }
 
 func setStringField(src string, tablePath []string, field, value string) (string, error) {
@@ -183,7 +202,7 @@ func setStringField(src string, tablePath []string, field, value string) (string
 	}
 	indent := detectIndent(src, start, end)
 	insert := fmt.Sprintf("\n%s%s = %s,", indent, field, quoted)
-	return src[:end] + insert + src[end:], nil
+	return insertField(src, start, end, insert), nil
 }
 
 func removeStringField(src string, tablePath []string, field string) (string, error) {
@@ -214,31 +233,62 @@ func locateTable(src string, tablePath []string) (start, end int, err error) {
 	return start, end, nil
 }
 
+// findReturnTable locates the body of the manifest table: the chunk's own
+// `return { ... }` at block depth 0, outside any function, do, if, loop, or
+// repeat block, so a `return {` inside a local helper function is never
+// mistaken for the manifest. When the chunk does not end in a table
+// constructor (e.g. `local cfg = {...} return cfg`), it falls back to the
+// first top-level `{` in code.
 func findReturnTable(src string) (bodyStart, bodyEnd int, err error) {
-	// Prefer `return {` in code (not comments or strings), then fall back to
-	// the first `{` in code.
+	depth := 0
 	firstBrace := -1
 	for i := 0; i < len(src); {
 		if j, ok := skipNonCode(src, i); ok {
 			i = j
 			continue
 		}
-		if src[i] == '{' && firstBrace < 0 {
-			firstBrace = i
-		}
-		if isKeywordAt(src, i, "return") {
-			j := skipSpaceAndComments(src, i+len("return"), len(src))
-			if j < len(src) && src[j] == '{' {
-				closeIdx, ok := matchingBrace(src, j)
-				if !ok {
-					return 0, 0, fmt.Errorf("unbalanced braces in return table")
-				}
-				return j + 1, closeIdx, nil
+		c := src[i]
+		switch {
+		case c == '{':
+			if depth == 0 && firstBrace < 0 {
+				firstBrace = i
 			}
-			i += len("return")
-			continue
+			i++
+		case c >= '0' && c <= '9':
+			// Skip numerals whole so hex digits are not read as identifiers.
+			for i < len(src) && (isIdentCont(src[i]) || src[i] == '.') {
+				i++
+			}
+		case isIdentStart(c):
+			j := i + 1
+			for j < len(src) && isIdentCont(src[j]) {
+				j++
+			}
+			switch src[i:j] {
+			case "function", "do", "if", "repeat":
+				depth++
+			case "end", "until":
+				if depth > 0 {
+					depth--
+				}
+			case "return":
+				if depth != 0 {
+					break
+				}
+				k := skipSpaceAndComments(src, j, len(src))
+				if k < len(src) && src[k] == '{' {
+					closeIdx, ok := matchingBrace(src, k)
+					if !ok {
+						return 0, 0, fmt.Errorf("unbalanced braces in return table")
+					}
+					// A depth-0 return is the chunk's last statement.
+					return k + 1, closeIdx, nil
+				}
+			}
+			i = j
+		default:
+			i++
 		}
-		i++
 	}
 	if firstBrace < 0 {
 		return 0, 0, fmt.Errorf("no table found in config")
@@ -250,16 +300,48 @@ func findReturnTable(src string) (bodyStart, bodyEnd int, err error) {
 	return firstBrace + 1, closeIdx, nil
 }
 
-// isKeywordAt reports whether word appears at src[i] as a whole identifier.
-func isKeywordAt(src string, i int, word string) bool {
-	if !strings.HasPrefix(src[i:], word) {
-		return false
+// insertField inserts text just before the closing brace of the table body
+// src[start:end]. When the body's last field has no trailing ',' or ';', a
+// ',' is added right after that field first so the result stays valid Lua.
+func insertField(src string, start, end int, text string) string {
+	last, sep := lastTokenEnd(src, start, end)
+	if last >= 0 && !sep {
+		return src[:last] + "," + src[last:end] + text + src[end:]
 	}
-	if i > 0 && isIdentCont(src[i-1]) {
-		return false
+	return src[:end] + text + src[end:]
+}
+
+// lastTokenEnd returns the index just past the last code token in
+// src[start:end] (comments and whitespace ignored; strings and nested tables
+// count as one token), and whether that token is a field separator. pos is -1
+// for an empty body.
+func lastTokenEnd(src string, start, end int) (pos int, isSep bool) {
+	pos = -1
+	for i := start; i < end; {
+		c := src[i]
+		if unicode.IsSpace(rune(c)) {
+			i++
+			continue
+		}
+		if j, ok := skipNonCode(src, i); ok {
+			j = min(j, end)
+			if c != '-' { // string literal, not a comment
+				pos, isSep = j, false
+			}
+			i = j
+			continue
+		}
+		if c == '{' {
+			if closeIdx, ok := matchingBrace(src, i); ok && closeIdx < end {
+				i = closeIdx + 1
+				pos, isSep = i, false
+				continue
+			}
+		}
+		i++
+		pos, isSep = i, c == ',' || c == ';'
 	}
-	end := i + len(word)
-	return end >= len(src) || !isIdentCont(src[end])
+	return pos, isSep
 }
 
 func findTableField(src string, start, end int, key string) (bodyStart, bodyEnd int, ok bool) {

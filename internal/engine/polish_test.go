@@ -152,6 +152,28 @@ func TestPlanFor_FirstApplyDefersPackageRemoves(t *testing.T) {
 		t.Fatalf("--prune plan removes %v deferred %v", names, res.DeferredRemoves)
 	}
 
+	if !res.FirstApply || CanOptInDeferredRemoves(res) {
+		t.Fatalf("first apply: FirstApply=%v CanOptIn=%v", res.FirstApply, CanOptInDeferredRemoves(res))
+	}
+
+	// A failed/partial first apply writes lock.json without applied_at:
+	// still the first apply.
+	if err := FinalizeApply(FinalizeOptions{StateDir: stateDir, SucceededFileTargets: []string{filepath.Join(root, "home", ".x")}}, plan.Plan{}, errors.New("brew failed")); err != nil && err.Error() != "brew failed" {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(paths.LockFile(stateDir)); err != nil {
+		t.Fatalf("partial apply wrote no lock.json: %v", err)
+	}
+	res, err = PlanFor(ctx, PlanOptions{ConfigPath: configPath, Runner: runner, StateDir: stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.DeferredRemoves) != 1 || !res.FirstApply {
+		t.Fatalf("after partial first apply: deferred %v FirstApply=%v", res.DeferredRemoves, res.FirstApply)
+	}
+
+	// After a successful apply, removes stay held back until the opt-in,
+	// but may now be offered interactively.
 	if err := state.PersistApplyState(stateDir, config.Manifest{}, plan.Plan{}, time.Now(), nil, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -159,8 +181,49 @@ func TestPlanFor_FirstApplyDefersPackageRemoves(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if names := plan.ActionNames(res.Plan, plan.ActionFormulaRemove); len(names) != 0 || len(res.DeferredRemoves) != 1 {
+		t.Fatalf("after first apply without opt-in: removes %v deferred %v", names, res.DeferredRemoves)
+	}
+	if res.FirstApply || !CanOptInDeferredRemoves(res) {
+		t.Fatalf("after first apply: FirstApply=%v CanOptIn=%v", res.FirstApply, CanOptInDeferredRemoves(res))
+	}
+	in := IncludeDeferredRemoves(res)
+	if names := plan.ActionNames(in.Plan, plan.ActionFormulaRemove); len(names) != 1 || len(in.DeferredRemoves) != 0 {
+		t.Fatalf("IncludeDeferredRemoves: removes %v deferred %v", names, in.DeferredRemoves)
+	}
+	if !strings.Contains(DeferredRemovesPrompt(res.DeferredRemoves), "formula wget") {
+		t.Fatalf("prompt = %q", DeferredRemovesPrompt(res.DeferredRemoves))
+	}
+
+	// The opt-in is saved by finalize and kept by later successful applies.
+	if err := FinalizeApply(FinalizeOptions{StateDir: stateDir, RemovalsConfirmed: true, SkipRetention: true}, plan.Plan{}, nil); err != nil && !IsWarning(err) {
+		t.Fatal(err)
+	}
+	if err := FinalizeApply(FinalizeOptions{StateDir: stateDir, SkipRetention: true}, plan.Plan{}, nil); err != nil && !IsWarning(err) {
+		t.Fatal(err)
+	}
+	lock, err := state.LoadLock(stateDir)
+	if err != nil || !lock.RemovalsConfirmed {
+		t.Fatalf("lock.RemovalsConfirmed = %v (%v), want true", lock.RemovalsConfirmed, err)
+	}
+	res, err = PlanFor(ctx, PlanOptions{ConfigPath: configPath, Runner: runner, StateDir: stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if names := plan.ActionNames(res.Plan, plan.ActionFormulaRemove); len(names) != 1 || len(res.DeferredRemoves) != 0 {
-		t.Fatalf("after first apply: removes %v deferred %v", names, res.DeferredRemoves)
+		t.Fatalf("after opt-in: removes %v deferred %v", names, res.DeferredRemoves)
+	}
+}
+
+func TestFinalizeApply_RemovalsConfirmedSavedOnFailedApply(t *testing.T) {
+	stateDir := t.TempDir()
+	applyErr := errors.New("brew failed")
+	if err := FinalizeApply(FinalizeOptions{StateDir: stateDir, RemovalsConfirmed: true}, plan.Plan{}, applyErr); !errors.Is(err, applyErr) {
+		t.Fatalf("err = %v", err)
+	}
+	lock, err := state.LoadLock(stateDir)
+	if err != nil || !lock.RemovalsConfirmed || lock.AppliedAt != "" {
+		t.Fatalf("lock = %+v (%v), want removals_confirmed without applied_at", lock, err)
 	}
 }
 
@@ -379,6 +442,21 @@ func buildGen(t *testing.T, stateDir, cfgDir string, formulae []string, at time.
 	return res.Manifest.ID
 }
 
+// recordActivation writes a history record as FinalizeApply does for a run
+// that activated (success) or tried to activate generation id.
+func recordActivation(t *testing.T, stateDir, id string, at time.Time, success bool) {
+	t.Helper()
+	var applyErr error
+	if !success {
+		applyErr = errors.New("brew failed")
+	}
+	entry := state.NewHistoryEntry(plan.Plan{}, "", at, applyErr).WithKind(state.HistoryKindApply)
+	entry.GenerationID = id
+	if _, err := state.AppendHistory(stateDir, entry, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestResolveRollbackTarget(t *testing.T) {
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
@@ -394,9 +472,21 @@ func TestResolveRollbackTarget(t *testing.T) {
 	if err := generation.SetCurrent(stateDir, c); err != nil {
 		t.Fatal(err)
 	}
+	// Only a and c were applied successfully; b's apply failed.
+	recordActivation(t, stateDir, a, t0.Add(10*time.Minute), true)
+	recordActivation(t, stateDir, b, t0.Add(70*time.Minute), false)
+	recordActivation(t, stateDir, c, t0.Add(130*time.Minute), true)
 	got, err := ResolveRollbackTarget(stateDir, "")
-	if err != nil || got.ID != b {
-		t.Fatalf("previous of %s = %s (%v), want %s", c, got.ID, err, b)
+	if err != nil || got.ID != a {
+		t.Fatalf("previous activated before %s = %s (%v), want %s (not failed %s)", c, got.ID, err, a, b)
+	}
+	info, err := ResolveRollbackTargetInfo(stateDir, b)
+	if err != nil || info.Manifest.ID != b || !info.NeverActivated {
+		t.Fatalf("explicit failed gen = %s never=%v (%v)", info.Manifest.ID, info.NeverActivated, err)
+	}
+	info, err = ResolveRollbackTargetInfo(stateDir, a)
+	if err != nil || info.Manifest.ID != a || info.NeverActivated {
+		t.Fatalf("explicit = %s never=%v (%v)", info.Manifest.ID, info.NeverActivated, err)
 	}
 	got, err = ResolveRollbackTarget(stateDir, a)
 	if err != nil || got.ID != a {
@@ -408,11 +498,14 @@ func TestResolveRollbackTarget(t *testing.T) {
 	if _, err := ResolveRollbackTarget(stateDir, "../state"); err == nil {
 		t.Fatal("path id: want error")
 	}
+	// After rolling back to a, the default target is c (undo the rollback).
 	if err := generation.SetCurrent(stateDir, a); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ResolveRollbackTarget(stateDir, ""); err == nil {
-		t.Fatal("oldest current: want error")
+	recordActivation(t, stateDir, a, t0.Add(200*time.Minute), true)
+	got, err = ResolveRollbackTarget(stateDir, "")
+	if err != nil || got.ID != c {
+		t.Fatalf("after rollback to a: default = %s (%v), want %s", got.ID, err, c)
 	}
 
 	list, err := ListGenerations(stateDir)
@@ -421,6 +514,21 @@ func TestResolveRollbackTarget(t *testing.T) {
 	}
 	if len(list) != 3 || list[0].ID != c || list[2].ID != a || !list[2].Current || list[0].Current {
 		t.Fatalf("list = %+v", list)
+	}
+	if !list[0].Activated || list[1].Activated || !list[2].Activated {
+		t.Fatalf("activated flags = %v %v %v, want true false true", list[0].Activated, list[1].Activated, list[2].Activated)
+	}
+
+	// Only build-only generations besides the current: no default target.
+	only := filepath.Join(root, "state2")
+	x := buildGen(t, only, cfgDir, []string{"git"}, t0)
+	y := buildGen(t, only, cfgDir, []string{"git", "jq"}, t0.Add(time.Hour))
+	if err := generation.SetCurrent(only, y); err != nil {
+		t.Fatal(err)
+	}
+	recordActivation(t, only, y, t0.Add(2*time.Hour), true)
+	if _, err := ResolveRollbackTarget(only, ""); err == nil {
+		t.Fatalf("build-only %s: want error", x)
 	}
 	if list[0].Formulae != 2 {
 		t.Fatalf("formulae count = %d", list[0].Formulae)
@@ -439,6 +547,8 @@ func TestBuildRollbackPlan_ReconcilesToGenerationPackages(t *testing.T) {
 	if err := generation.SetCurrent(stateDir, cur); err != nil {
 		t.Fatal(err)
 	}
+	recordActivation(t, stateDir, prev, t0.Add(time.Minute), true)
+	recordActivation(t, stateDir, cur, t0.Add(61*time.Minute), true)
 
 	res, err := BuildRollbackPlan(context.Background(), RollbackOptions{
 		ConfigPath: configPath,

@@ -13,6 +13,7 @@ import (
 	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/engine"
 	"github.com/chasebank87/PourOver/internal/generation"
+	"github.com/chasebank87/PourOver/internal/paths"
 	"github.com/chasebank87/PourOver/internal/plan"
 	"github.com/chasebank87/PourOver/internal/state"
 	"github.com/spf13/cobra"
@@ -285,9 +286,18 @@ func TestExecuteApply_StrictRemoves(t *testing.T) {
 		listFormula: []byte("git\nwget\n"),
 		listCask:    []byte("vlc\n"),
 	}
-	// A previous apply exists, so removes are not held back as first-apply.
+	// A previous apply exists and the user opted in to removes, so they are
+	// not held back.
 	stateDir := t.TempDir()
 	if err := state.PersistApplyState(stateDir, config.Manifest{}, plan.Plan{}, time.Now(), nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	optIn, err := state.LoadLock(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	optIn.RemovalsConfirmed = true
+	if err := state.WriteJSONAtomic(paths.LockFile(stateDir), optIn); err != nil {
 		t.Fatal(err)
 	}
 	p, opts := isolatedPlanIn(t, configPath, runner, stateDir)

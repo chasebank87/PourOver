@@ -43,7 +43,7 @@ func ListHistory(stateDir string) ([]HistoryRecord, error) {
 		}
 		out = append(out, HistoryRecord{File: e.Name(), Entry: entry})
 	}
-	// File names are UTC stamps, so name order is time order.
-	sort.Slice(out, func(i, j int) bool { return out[i].File > out[j].File })
+	// Newest first by the time encoded in the file name.
+	sort.SliceStable(out, func(i, j int) bool { return state.HistoryFileLess(out[j].File, out[i].File) })
 	return out, nil
 }

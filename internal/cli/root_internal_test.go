@@ -1,12 +1,16 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/chasebank87/PourOver/internal/cli/commands"
+	"github.com/chasebank87/PourOver/internal/tui"
 )
 
 func TestIsUsageError(t *testing.T) {
@@ -69,5 +73,67 @@ func TestExitCode(t *testing.T) {
 	cancel()
 	if got := exitCode(ctx, fmt.Errorf("apply: %w", context.Canceled)); got != ExitInterrupted {
 		t.Fatalf("interrupted = %d, want %d", got, ExitInterrupted)
+	}
+}
+
+func stubRootTUI(t *testing.T, interactive bool) *[]tui.Options {
+	t.Helper()
+	var got []tui.Options
+	origLaunch, origAuto := launchTUI, autoLaunchTUI
+	launchTUI = func(o tui.Options) error { got = append(got, o); return nil }
+	autoLaunchTUI = func() bool { return interactive }
+	t.Cleanup(func() { launchTUI, autoLaunchTUI = origLaunch, origAuto })
+	return &got
+}
+
+func TestRootConfigFlagOnlyLaunchesTUIWithConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	got := stubRootTUI(t, true)
+	root := NewRootCommand()
+	root.SetArgs([]string{"--config", "~/alt/pourover.lua"})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(home, "alt", "pourover.lua")
+	if len(*got) != 1 || (*got)[0].ConfigPath != want {
+		t.Fatalf("TUI launches = %+v, want one with ConfigPath %q", *got, want)
+	}
+}
+
+func TestRootConfigFlagOnlyNonInteractiveShowsHelp(t *testing.T) {
+	got := stubRootTUI(t, false)
+	root := NewRootCommand()
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetArgs([]string{"--config", "/tmp/x.lua"})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if len(*got) != 0 || !strings.Contains(out.String(), "Usage:") {
+		t.Fatalf("launches=%+v out=%q, want help and no TUI", *got, out.String())
+	}
+}
+
+func TestRootUnknownCommandStillUsageError(t *testing.T) {
+	got := stubRootTUI(t, true)
+	if code := Run([]string{"--config", "/tmp/x.lua", "bogus"}); code != ExitInvalidUsage {
+		t.Fatalf("exit = %d, want %d", code, ExitInvalidUsage)
+	}
+	if len(*got) != 0 {
+		t.Fatalf("TUI launched for an unknown command: %+v", *got)
+	}
+}
+
+func TestCompletionCommandAvailable(t *testing.T) {
+	root := NewRootCommand()
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetArgs([]string{"completion", "zsh"})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "compdef") {
+		t.Fatalf("completion zsh output = %q", out.String())
 	}
 }

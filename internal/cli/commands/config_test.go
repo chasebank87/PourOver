@@ -330,3 +330,19 @@ func TestConfigGitRestoreForce_InvalidCloneKeepsExistingDir(t *testing.T) {
 		t.Fatalf("existing config changed: %q err=%v", data, err)
 	}
 }
+
+func TestMaybeAutoPushConfig_NotARepoWarnsOnce(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "pourover.lua")
+	m := config.Manifest{}
+	m.Backup.Git.Enabled = true
+	m.Backup.Git.AutoPush = true
+	cmd := &cobra.Command{}
+	var stderr bytes.Buffer
+	cmd.SetErr(&stderr)
+	maybeAutoPushConfig(cmd, configPath, m)
+	want := "warning: backup.git.enabled but " + dir + " is not a git repo\n"
+	if stderr.String() != want {
+		t.Fatalf("stderr = %q, want %q", stderr.String(), want)
+	}
+}

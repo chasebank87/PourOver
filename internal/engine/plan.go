@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/discovery"
+	"github.com/chasebank87/PourOver/internal/exec"
 	"github.com/chasebank87/PourOver/internal/generation"
 	"github.com/chasebank87/PourOver/internal/pam"
 	"github.com/chasebank87/PourOver/internal/paths"
@@ -26,10 +26,22 @@ type PlanResult struct {
 	Generation   generation.Manifest
 	// Warnings are non-fatal config findings (unknown keys, likely typos).
 	Warnings []config.Warning
-	// DeferredRemoves are package/tap removes held back because PourOver has
-	// never applied on this machine (no lock.json yet). They are not in Plan,
-	// so apply skips them; PlanOptions.AllowFirstApplyRemoves keeps them.
+	// DeferredRemoves are package/tap/mas removes held back from Plan, so
+	// apply skips them. They are held back until the first fully successful
+	// apply on this machine (FirstApply) and, after that, until the user opts
+	// in once (apply --prune, or an interactive yes recorded in lock.json as
+	// removals_confirmed). PlanOptions.AllowFirstApplyRemoves keeps them.
 	DeferredRemoves []plan.Action
+	// FirstApply is true when no apply has fully succeeded on this machine
+	// yet (lock.json has no applied_at). A failed or partial first apply
+	// leaves it true.
+	FirstApply bool
+	// RemovalsConfirmed mirrors lock.json removals_confirmed: the user opted
+	// in to removing undeclared packages.
+	RemovalsConfirmed bool
+	// NeverActivated is set on rollback plans whose explicitly chosen
+	// generation no successful run ever activated (frontends warn).
+	NeverActivated bool
 	// Preview is true when the generation was built in a temp dir and
 	// discarded: GenerationID names no stored generation, so Plan is for
 	// display only and must not be applied.
@@ -37,7 +49,56 @@ type PlanResult struct {
 }
 
 // FirstApplyRemoveNote explains DeferredRemoves to the user.
-const FirstApplyRemoveNote = "skipped: first apply — run apply again or pass --prune to confirm"
+const FirstApplyRemoveNote = "held back: run with --prune to remove"
+
+// CanOptInDeferredRemoves reports whether a frontend may ask the user,
+// interactively, to remove res.DeferredRemoves now (see
+// IncludeDeferredRemoves). It is false on the first apply (removes stay held
+// back until one apply fully succeeds; only --prune overrides that) and when
+// nothing is held back. Never ask under --yes or without a terminal.
+func CanOptInDeferredRemoves(res PlanResult) bool {
+	return len(res.DeferredRemoves) > 0 && !res.FirstApply
+}
+
+// IncludeDeferredRemoves returns res with DeferredRemoves moved into Plan,
+// for a user who just confirmed them interactively. Apply the result with
+// ApplyOptions.RemovesConfirmed (so the list is not asked again) and finalize
+// with FinalizeOptions.RemovalsConfirmed (so lock.json records the opt-in).
+func IncludeDeferredRemoves(res PlanResult) PlanResult {
+	if len(res.DeferredRemoves) == 0 {
+		return res
+	}
+	actions := make([]plan.Action, 0, len(res.Plan.Actions)+len(res.DeferredRemoves))
+	actions = append(actions, res.Plan.Actions...)
+	actions = append(actions, res.DeferredRemoves...)
+	res.Plan = plan.Plan{Actions: actions}
+	res.DeferredRemoves = nil
+	return res
+}
+
+// DeferredRemovesPrompt is the one-time opt-in question for held-back removes.
+func DeferredRemovesPrompt(deferred []plan.Action) string {
+	names := make([]string, 0, len(deferred))
+	for _, a := range deferred {
+		names = append(names, removeLabel(a))
+	}
+	return exec.FormatListPrompt("Remove installed packages that config does not declare? (asked once: yes is saved, and later applies remove undeclared packages per policy.uninstall_mode)", names)
+}
+
+// removeLabel names a package remove for prompts ("formula wget").
+func removeLabel(a plan.Action) string {
+	switch a.Type {
+	case plan.ActionFormulaRemove:
+		return "formula " + a.Name
+	case plan.ActionCaskRemove:
+		return "cask " + a.Name
+	case plan.ActionTapRemove:
+		return "tap " + a.Name
+	case plan.ActionMasRemove:
+		return fmt.Sprintf("mas %s (%s)", a.Name, a.Value)
+	}
+	return a.Name
+}
 
 // PlanOptions configures PlanFor.
 type PlanOptions struct {
@@ -53,8 +114,9 @@ type PlanOptions struct {
 	// generation is built in a temp dir that is removed before PlanFor
 	// returns, so previews never accumulate generation dirs.
 	Persist bool
-	// AllowFirstApplyRemoves keeps package/tap removes in the plan even when
-	// no lock.json exists yet (see PlanResult.DeferredRemoves).
+	// AllowFirstApplyRemoves (--prune) keeps package/tap/mas removes in the
+	// plan even on the first apply or before the user opted in (see
+	// PlanResult.DeferredRemoves).
 	AllowFirstApplyRemoves bool
 }
 
@@ -220,14 +282,14 @@ func buildPlanGeneration(stateDir, configDir string, m config.Manifest, at time.
 		return generation.Manifest{}, err
 	}
 	id := res.Manifest.ID
-	if cur, err := generation.Current(stateDir); err == nil && cur != "" && generationContentKey(cur) == generationContentKey(id) {
+	if cur, err := generation.Current(stateDir); err == nil && cur != "" && generation.ContentKey(cur) == generation.ContentKey(id) {
 		if man, err := generation.Load(stateDir, cur); err == nil {
 			return man, nil
 		}
 	}
 	dest := generation.Dir(stateDir, id)
 	if _, err := os.Stat(dest); err == nil {
-		// Same second and same content: the stored copy is identical.
+		// Same timestamp and same content: the stored copy is identical.
 		return generation.Load(stateDir, id)
 	}
 	if err := os.MkdirAll(generation.GenerationsDir(stateDir), 0o755); err != nil {
@@ -237,15 +299,6 @@ func buildPlanGeneration(stateDir, configDir string, m config.Manifest, at time.
 		return generation.Manifest{}, fmt.Errorf("store generation %s: %w", id, err)
 	}
 	return res.Manifest, nil
-}
-
-// generationContentKey returns the content-hash part of a generation id
-// ("<UTC stamp>-<hash>").
-func generationContentKey(id string) string {
-	if i := strings.LastIndex(id, "-"); i >= 0 {
-		return id[i+1:]
-	}
-	return id
 }
 
 type generationPlanInput struct {
@@ -335,10 +388,9 @@ func planGeneration(ctx context.Context, in generationPlanInput) (PlanResult, er
 	if err != nil {
 		return PlanResult{}, fmt.Errorf("load lock: %w", err)
 	}
-	firstApply := false
-	if _, err := os.Stat(paths.LockFile(in.stateDir)); os.IsNotExist(err) {
-		firstApply = true
-	}
+	// Only a fully successful apply writes applied_at (state.PersistApplyState);
+	// a partial apply's lock.json carries owned_files alone.
+	firstApply := lock.AppliedAt == ""
 
 	replaceMode := policy.ResolveFileReplace(string(gen.Policy.FileReplace))
 	genStatuses, err := generation.DiscoverFiles(gen.Files, generation.DiscoverOptions{ConfigDir: in.configDir, StateDir: in.stateDir})
@@ -367,14 +419,16 @@ func planGeneration(ctx context.Context, in generationPlanInput) (PlanResult, er
 
 	var deferred []plan.Action
 	mode := policy.ResolveMode(string(gen.Policy.UninstallMode))
-	if firstApply && !in.allowFirstApplyRemoves && mode != config.UninstallModeNonDestructive {
+	if (firstApply || !lock.RemovalsConfirmed) && !in.allowFirstApplyRemoves && mode != config.UninstallModeNonDestructive {
 		merged, deferred = splitPackageRemoves(merged)
 	}
 	return PlanResult{
-		Plan:            merged,
-		GenerationID:    gen.ID,
-		Generation:      gen,
-		DeferredRemoves: deferred,
+		Plan:              merged,
+		GenerationID:      gen.ID,
+		Generation:        gen,
+		DeferredRemoves:   deferred,
+		FirstApply:        firstApply,
+		RemovalsConfirmed: lock.RemovalsConfirmed,
 	}, nil
 }
 
@@ -463,4 +517,16 @@ func readOptionalFile(path string) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	return data, true, nil
+}
+
+// PlanFileDiffs returns unified diffs (live -> new) for res's file write
+// actions, in plan order (see plan.FileDiffs). Stored generations supply the
+// new bytes from their blobs; previews (res.Preview, whose temp generation
+// is gone) read the config sources under configDir instead.
+func PlanFileDiffs(res PlanResult, stateDir, configDir string) []plan.FileDiff {
+	opts := plan.FileDiffOptions{StateDir: stateDir, ConfigDir: configDir}
+	if !res.Preview {
+		opts.GenerationID = res.GenerationID
+	}
+	return plan.FileDiffs(res.Plan, opts)
 }

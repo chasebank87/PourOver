@@ -178,18 +178,25 @@ func TestBuildGenerationFilePlan_ModeDriftEmitsModeOnlyUpdate(t *testing.T) {
 func TestBuildGenerationFilePlanWithHashes_LocalEdits(t *testing.T) {
 	target := "/home/u/.zshrc"
 	edited := genStatus(generation.FileStatusDiffer, generation.FileKindManaged, target, "0644")
-	edited.LiveHash = "user-edit"
 
+	const (
+		editsNote     = "(local edits will be backed up)"
+		untrackedNote = "(existing file will be backed up)"
+	)
 	cases := []struct {
-		name    string
-		applied map[string]string
-		live    string
-		want    bool
+		name          string
+		applied       map[string]string
+		live          string
+		wantEdits     bool
+		wantUntracked bool
+		note          string
 	}{
-		{"edited since last apply", map[string]string{target: "last-applied"}, "user-edit", true},
-		{"untouched since last apply", map[string]string{target: "user-edit"}, "user-edit", false},
-		{"no record (old lock)", nil, "user-edit", false},
-		{"symlink leaf has no live hash", map[string]string{target: "last-applied"}, "", false},
+		{"edited since last apply", map[string]string{target: "last-applied"}, "user-edit", true, false, editsNote},
+		{"untouched since last apply", map[string]string{target: "user-edit"}, "user-edit", false, false, ""},
+		{"no record (old lock / first apply)", nil, "user-edit", false, true, untrackedNote},
+		{"no record for this target", map[string]string{"/other": "x"}, "user-edit", false, true, untrackedNote},
+		{"symlink leaf has no live hash", map[string]string{target: "last-applied"}, "", false, false, ""},
+		{"symlink leaf, no record", nil, "", false, false, ""},
 	}
 	for _, tc := range cases {
 		st := edited
@@ -199,15 +206,41 @@ func TestBuildGenerationFilePlanWithHashes_LocalEdits(t *testing.T) {
 			t.Fatal(err)
 		}
 		a := p.Actions[0]
-		if a.LocalEdits != tc.want || a.Backup != tc.want {
-			t.Fatalf("%s: LocalEdits=%v Backup=%v, want %v", tc.name, a.LocalEdits, a.Backup, tc.want)
+		wantBackup := tc.wantEdits || tc.wantUntracked
+		if a.LocalEdits != tc.wantEdits || a.Untracked != tc.wantUntracked || a.Backup != wantBackup {
+			t.Fatalf("%s: LocalEdits=%v Untracked=%v Backup=%v, want %v/%v/%v",
+				tc.name, a.LocalEdits, a.Untracked, a.Backup, tc.wantEdits, tc.wantUntracked, wantBackup)
 		}
 		if a.Kind != "0644" {
 			t.Fatalf("%s: Kind = %q, want mode", tc.name, a.Kind)
 		}
-		hasNote := strings.Contains(RenderText(p), "(local edits will be backed up)")
-		if hasNote != tc.want {
-			t.Fatalf("%s: render = %q", tc.name, RenderText(p))
+		if want := tc.applied[target]; a.AppliedHash != want {
+			t.Fatalf("%s: AppliedHash = %q, want %q", tc.name, a.AppliedHash, want)
+		}
+		out := RenderText(p)
+		for _, note := range []string{editsNote, untrackedNote} {
+			if strings.Contains(out, note) != (note == tc.note) {
+				t.Fatalf("%s: render = %q, want note %q", tc.name, out, tc.note)
+			}
+		}
+	}
+}
+
+func TestBuildGenerationFilePlanWithHashes_CarriesAppliedHash(t *testing.T) {
+	target := "/home/u/.netrc"
+	applied := map[string]string{target: "desired"}
+	for _, kind := range []generation.FileStatusKind{generation.FileStatusMissing, generation.FileStatusModeDrift} {
+		st := genStatus(kind, generation.FileKindLink, target, "0600")
+		if kind == generation.FileStatusModeDrift {
+			st.LiveHash = "desired"
+		}
+		p, err := BuildGenerationFilePlanWithHashes([]generation.FileStatus{st}, config.FileReplaceError, applied)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := p.Actions[0]
+		if a.AppliedHash != "desired" || a.Backup || a.Untracked || a.LocalEdits {
+			t.Fatalf("%s: action = %+v, want AppliedHash only", kind, a)
 		}
 	}
 }

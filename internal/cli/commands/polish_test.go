@@ -16,6 +16,7 @@ import (
 	"github.com/chasebank87/PourOver/internal/generation"
 	"github.com/chasebank87/PourOver/internal/paths"
 	"github.com/chasebank87/PourOver/internal/plan"
+	"github.com/chasebank87/PourOver/internal/state"
 	"github.com/spf13/cobra"
 )
 
@@ -51,7 +52,7 @@ func TestPrintPlan_TextSummaryAndDeferred(t *testing.T) {
 	got := out.String()
 	for _, want := range []string{
 		"install formula fzf",
-		"would remove formula wget (skipped: first apply — run apply again or pass --prune to confirm)",
+		"Held back (1; not removed; run with --prune to remove):\n  remove formula wget\n",
 		"Plan: 1 to add, 1 to change, 0 to remove.",
 	} {
 		if !strings.Contains(got, want) {
@@ -175,7 +176,7 @@ func TestHistoryAndGenerationsOutput(t *testing.T) {
 	if err := printHistory(&out, recs, false); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(out.String(), "[FAIL] 2026-01-02T00:00:00Z  3 action(s)  brew failed\n") {
+	if !strings.HasPrefix(out.String(), "[FAIL] 2026-01-02T00:00:00Z  apply    3 action(s)  brew failed\n") {
 		t.Fatalf("history text = %q", out.String())
 	}
 	out.Reset()
@@ -193,12 +194,12 @@ func TestHistoryAndGenerationsOutput(t *testing.T) {
 	}
 
 	out.Reset()
-	gens := []engine.GenerationInfo{{ID: "g2", CreatedAt: "t2", Current: true, Formulae: 2}, {ID: "g1", CreatedAt: "t1"}}
+	gens := []engine.GenerationInfo{{ID: "g2", CreatedAt: "t2", Current: true, Activated: true, Formulae: 2}, {ID: "g1", CreatedAt: "t1", Activated: true}, {ID: "g0", CreatedAt: "t0"}}
 	if err := printGenerations(&out, gens, false); err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 || !strings.HasPrefix(lines[0], "* g2") || !strings.HasPrefix(lines[1], "  g1") {
+	if len(lines) != 3 || !strings.HasPrefix(lines[0], "* g2") || !strings.HasPrefix(lines[1], "  g1") || !strings.HasPrefix(lines[2], "- g0") {
 		t.Fatalf("generations text = %q", out.String())
 	}
 	out.Reset()
@@ -235,6 +236,14 @@ func TestRollback_DryRunThenApply(t *testing.T) {
 	if err := generation.SetCurrent(stateDir, cur); err != nil {
 		t.Fatal(err)
 	}
+	for i, id := range []string{prev, cur} {
+		at := t0.Add(time.Duration(i)*time.Hour + time.Minute)
+		entry := state.NewHistoryEntry(plan.Plan{}, "", at, nil)
+		entry.GenerationID = id
+		if _, err := state.AppendHistory(stateDir, entry, at); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	runner := &installRecordingRunner{listFormula: []byte("git\n"), listCask: []byte("")}
 	exec := func(flags rollbackFlags, in string) (string, string, error) {
@@ -252,7 +261,7 @@ func TestRollback_DryRunThenApply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "install formula fzf") || !strings.Contains(errOut, prev) || !strings.Contains(errOut, "package list") {
+	if !strings.Contains(out, "install formula fzf") || !strings.Contains(errOut, prev) || !strings.Contains(errOut, "at their current versions") {
 		t.Fatalf("dry run out=%q err=%q", out, errOut)
 	}
 	if len(runner.installs) != 0 {

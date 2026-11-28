@@ -49,32 +49,42 @@ func runConfigValidate(cmd *cobra.Command, strict bool) error {
 	cmd.SilenceUsage = true
 
 	report := validateConfigFile(configPath, strict)
-	out := cmd.OutOrStdout()
 	if asJSON {
 		data, err := json.MarshalIndent(report, "", "  ")
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(out, string(data))
+		fmt.Fprintln(cmd.OutOrStdout(), string(data))
 	} else {
-		for _, e := range report.Errors {
-			ui.Failf(out, "error: %s", e)
-		}
-		for _, w := range report.Warnings {
-			ui.Warnf(out, "warning: %s", w)
-		}
-		if report.Valid {
-			ui.Successf(out, "☕ %s is valid%s", configPath, warningSuffix(len(report.Warnings)))
-		}
+		printValidateReport(cmd, report)
 	}
 
 	if report.Valid {
 		return nil
 	}
-	if len(report.Errors) == 0 {
-		return fmt.Errorf("config validation failed: %d unknown key(s) (--strict)", len(report.Warnings))
+	// Every problem is already printed (one line each, or in the JSON
+	// document), so exit 1 without a second summary error line.
+	return &ExitCodeError{Code: 1}
+}
+
+// printValidateReport prints one "error: " line per problem and one
+// "warning: " line per unknown key on stderr, then the success line on
+// stdout. With --strict, unknown keys fail validation and print as errors.
+func printValidateReport(cmd *cobra.Command, report configValidateReport) {
+	errOut := cmd.ErrOrStderr()
+	for _, e := range report.Errors {
+		ui.Failf(errOut, "error: %s", e)
 	}
-	return fmt.Errorf("config validation failed: %d error(s)", len(report.Errors))
+	for _, w := range report.Warnings {
+		if report.Strict {
+			ui.Failf(errOut, "error: %s (--strict)", w)
+		} else {
+			ui.Warnf(errOut, "warning: %s", w)
+		}
+	}
+	if report.Valid {
+		ui.Successf(cmd.OutOrStdout(), "☕ %s is valid%s", report.Config, warningSuffix(len(report.Warnings)))
+	}
 }
 
 func validateConfigFile(configPath string, strict bool) configValidateReport {

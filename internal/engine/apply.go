@@ -7,6 +7,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/discovery"
@@ -70,6 +71,14 @@ func Apply(ctx context.Context, runner discovery.Runner, p plan.Plan, opts Apply
 		GenerationID: opts.GenerationID,
 		FileReplace:  opts.FileReplace,
 		Now:          opts.Now,
+		OnBackup: func(b exec.FileBackup) {
+			result.Backups = append(result.Backups, b)
+			if opts.StateDir != "" {
+				if err := RecordFileBackup(opts.StateDir, b, fileClock(opts.Now)); err != nil {
+					warnApply(opts, fmt.Sprintf("warning: record backup of %s: %v", b.Target, err))
+				}
+			}
+		},
 	}
 
 	phases := []struct {
@@ -115,31 +124,33 @@ func Apply(ctx context.Context, runner discovery.Runner, p plan.Plan, opts Apply
 			return err
 		}},
 		{"links", func() (err error) {
-			result.LinkedPaths, err = exec.ApplyFileLinks(p, fileOpts, progress)
+			result.LinkedPaths, err = exec.ApplyFileLinks(ctx, p, fileOpts, progress)
 			return err
 		}},
 		{"managed", func() (err error) {
-			result.ManagedPaths, err = exec.ApplyManagedCopies(p, fileOpts, progress)
+			result.ManagedPaths, err = exec.ApplyManagedCopies(ctx, p, fileOpts, progress)
 			return err
 		}},
 		{"templates", func() (err error) {
-			result.TemplatePaths, err = exec.ApplyTemplateWrites(p, fileOpts, progress)
+			result.TemplatePaths, err = exec.ApplyTemplateWrites(ctx, p, fileOpts, progress)
 			return err
 		}},
 		{"unlink", func() (err error) {
-			result.UnlinkedPaths, err = exec.ApplyFileUnlinks(p, progress)
+			result.UnlinkedPaths, err = exec.ApplyFileUnlinks(ctx, p, progress)
 			return err
 		}},
 		{"prune", func() (err error) {
-			result.PrunedPaths, err = exec.ApplyFilePrunes(p, opts.FilesMode, confirmPrunes(opts), progress, opts.StateDir)
+			result.PrunedPaths, err = exec.ApplyFilePrunes(ctx, p, opts.FilesMode, confirmPrunes(opts), progress, fileOpts)
 			return err
 		}},
 	}
 
 	var errs []error
+	interrupted := false
 	for _, ph := range phases {
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, fmt.Errorf("apply interrupted before %s: %w", ph.name, err))
+			interrupted = true
 			break
 		}
 		if opts.OnPhase != nil && total > 0 {
@@ -148,6 +159,11 @@ func Apply(ctx context.Context, runner discovery.Runner, p plan.Plan, opts Apply
 		if err := counter.track(ph.run); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	// A cancel during the last phase (e.g. Ctrl-C at the prune prompt, which
+	// reads as "no") must not let the run look successful.
+	if err := ctx.Err(); err != nil && !interrupted && !errorsIsCtx(errs, err) {
+		errs = append(errs, fmt.Errorf("apply interrupted: %w", err))
 	}
 
 	result.Linked = len(result.LinkedPaths)
@@ -200,8 +216,28 @@ func countPackageRemoves(p plan.Plan) int {
 	return n
 }
 
+// errorsIsCtx reports whether some error in errs already wraps ctxErr.
+func errorsIsCtx(errs []error, ctxErr error) bool {
+	for _, e := range errs {
+		if errors.Is(e, ctxErr) {
+			return true
+		}
+	}
+	return false
+}
+
+func fileClock(now func() time.Time) time.Time {
+	if now != nil {
+		return now()
+	}
+	return time.Now()
+}
+
 func confirmRemoves(opts ApplyOptions) exec.ConfirmRemoves {
 	return func(names []string) bool {
+		if opts.RemovesConfirmed {
+			return true
+		}
 		if opts.AutoYes {
 			if len(names) > LargeRemoveThreshold {
 				warnApply(opts, fmt.Sprintf("WARNING: --yes is uninstalling %d packages without confirmation", len(names)))

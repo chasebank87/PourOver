@@ -18,7 +18,7 @@ import (
 func NewBackupCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "backup",
-		Short: "Snapshot state and sync to iCloud",
+		Short: "Snapshot state and sync to iCloud (file backups: pourover backups)",
 		Long: `Write a local state snapshot under Application Support and, when
 backup.icloud.enabled is true and iCloud Drive is available, mirror it.`,
 		Args: cobra.NoArgs,
@@ -48,6 +48,12 @@ func runBackup(cmd *cobra.Command, args []string) error {
 	if verbose {
 		ui.Mutedf(cmd.ErrOrStderr(), "state dir %s", stateDir)
 	}
+	// A snapshot must not copy lock.json halfway through another run.
+	lk, err := engine.AcquireRunLock(stateDir)
+	if err != nil {
+		return err
+	}
+	defer lk.Release()
 
 	result, err := engine.Backup(cmd.Context(), engine.BackupOptions{
 		StateDir: stateDir,

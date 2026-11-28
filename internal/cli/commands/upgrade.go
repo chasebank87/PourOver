@@ -14,6 +14,7 @@ import (
 	"github.com/chasebank87/PourOver/internal/plan"
 	"github.com/chasebank87/PourOver/internal/policy"
 	"github.com/chasebank87/PourOver/internal/selfupdate"
+	"github.com/chasebank87/PourOver/internal/state"
 	"github.com/chasebank87/PourOver/internal/ui"
 	"github.com/chasebank87/PourOver/internal/version"
 	"github.com/spf13/cobra"
@@ -53,7 +54,7 @@ Ctrl-C cancels the running brew/mas step, skips the rest, and exits 130.`,
 	cmd.Flags().BoolVar(&autoYes, "yes", false, "skip confirmation prompts during the apply phase")
 	cmd.Flags().BoolVar(&skipSelf, "skip-self-update", false, "do not self-update the pourover binary")
 	cmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "suppress per-action progress output")
-	cmd.Flags().BoolVar(&prune, "prune", false, "on the first apply, also remove installed packages/taps that config does not declare")
+	cmd.Flags().BoolVar(&prune, "prune", false, "also remove installed packages/taps/apps that config does not declare (saved: asked once)")
 	return markJSON(cmd)
 }
 
@@ -99,7 +100,9 @@ func runUpgrade(cmd *cobra.Command, flags upgradeFlags) error {
 	}
 
 	if dryRun {
-		applyRes, err := engine.PreviewPlanResult(cmd.Context(), configPath, runner, discovery.NewExecDefaultsRunner(), nil, stateDir, time.Now())
+		// Same plan options as the real run below (minus Persist), so
+		// --prune previews exactly the removes the upgrade would make.
+		applyRes, err := engine.PlanFor(cmd.Context(), upgradeApplyPlanOptions(configPath, runner, stateDir, flags.prune, false))
 		if err != nil {
 			return err
 		}
@@ -113,12 +116,14 @@ func runUpgrade(cmd *cobra.Command, flags upgradeFlags) error {
 	var progress engine.Progress
 	var brewOut io.Writer = out
 	fancy := ui.Enabled(out, quiet) && len(upgradePlan.Actions) > 0
+	var beforeAuth func()
 	if fancy {
 		session = ui.NewSession(out, "upgrade")
 		session.Start(len(upgradePlan.Actions))
 		session.SetPhase("packages")
 		progress = session.ProgressAdapter()
 		brewOut = session
+		beforeAuth = session.PrepareAuth
 	} else {
 		if p := applyProgress(out, quiet); p != nil {
 			progress = engine.Progress(p)
@@ -134,10 +139,11 @@ func runUpgrade(cmd *cobra.Command, flags upgradeFlags) error {
 		}
 	} else {
 		result, err := engine.UpgradePackages(cmd.Context(), runner, upgradePlan, engine.UpgradeOptions{
-			Quiet:    quiet,
-			Progress: progress,
-			Stdout:   brewOut,
-			Stderr:   brewOut,
+			Quiet:      quiet,
+			Progress:   progress,
+			Stdout:     brewOut,
+			Stderr:     brewOut,
+			BeforeAuth: beforeAuth,
 		})
 		upgradeErr = err
 		if session != nil {
@@ -154,32 +160,44 @@ func runUpgrade(cmd *cobra.Command, flags upgradeFlags) error {
 	if err := cmd.Context().Err(); err != nil {
 		return errors.Join(upgradeErr, err)
 	}
-	applyRes, err := engine.PlanFor(cmd.Context(), engine.PlanOptions{
+	applyRes, err := engine.PlanFor(cmd.Context(), upgradeApplyPlanOptions(configPath, runner, stateDir, flags.prune, true))
+	if err != nil {
+		return errors.Join(upgradeErr, err)
+	}
+	printConfigWarnings(cmd.ErrOrStderr(), applyRes.Warnings)
+	applyRes, optedIn, err := resolveDeferredRemoves(cmd, applyRes, flags.autoYes)
+	if err != nil {
+		return errors.Join(upgradeErr, err)
+	}
+	opts := applyOptions{
+		mode:              policy.ResolveModeFromManifest(applyRes.Manifest),
+		autoYes:           flags.autoYes,
+		quiet:             quiet,
+		configPath:        configPath,
+		configDir:         filepath.Dir(configPath),
+		stateDir:          stateDir,
+		manifest:          applyRes.Manifest,
+		generationID:      applyRes.GenerationID,
+		now:               time.Now,
+		kind:              state.HistoryKindUpgrade,
+		removalsConfirmed: flags.prune || optedIn,
+		removesConfirmed:  optedIn,
+	}
+	return errors.Join(upgradeErr, executeApply(cmd, runner, applyRes.Plan, opts))
+}
+
+// upgradeApplyPlanOptions are the reapply plan options for upgrade; dry runs
+// pass persist=false and otherwise plan exactly like the real run.
+func upgradeApplyPlanOptions(configPath string, runner discovery.Runner, stateDir string, prune, persist bool) engine.PlanOptions {
+	return engine.PlanOptions{
 		ConfigPath:             configPath,
 		Runner:                 runner,
 		DefaultsRunner:         discovery.NewExecDefaultsRunner(),
 		StateDir:               stateDir,
 		At:                     time.Now(),
-		Persist:                true,
-		AllowFirstApplyRemoves: flags.prune,
-	})
-	if err != nil {
-		return errors.Join(upgradeErr, err)
+		Persist:                persist,
+		AllowFirstApplyRemoves: prune,
 	}
-	printConfigWarnings(cmd.ErrOrStderr(), applyRes.Warnings)
-	printDeferredRemoves(cmd.ErrOrStderr(), applyRes.DeferredRemoves)
-	opts := applyOptions{
-		mode:         policy.ResolveModeFromManifest(applyRes.Manifest),
-		autoYes:      flags.autoYes,
-		quiet:        quiet,
-		configPath:   configPath,
-		configDir:    filepath.Dir(configPath),
-		stateDir:     stateDir,
-		manifest:     applyRes.Manifest,
-		generationID: applyRes.GenerationID,
-		now:          time.Now,
-	}
-	return errors.Join(upgradeErr, executeApply(cmd, runner, applyRes.Plan, opts))
 }
 
 // upgradeSelfUpdate runs the self-update step of upgrade. It never fails the

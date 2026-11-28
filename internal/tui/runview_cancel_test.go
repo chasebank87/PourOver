@@ -356,7 +356,7 @@ func TestPlanNoteLines(t *testing.T) {
 	if len(lines) != 3 || !strings.HasPrefix(lines[0], "warning: ") {
 		t.Fatalf("lines = %v", lines)
 	}
-	if !strings.Contains(lines[1], "not removing 1") || !strings.Contains(lines[2], "wget") || !strings.Contains(lines[2], engine.FirstApplyRemoveNote) {
+	if !strings.Contains(lines[1], "Held back (1;") || !strings.Contains(lines[1], "--prune") || !strings.Contains(lines[2], "remove formula wget") {
 		t.Fatalf("deferred lines = %v", lines[1:])
 	}
 }

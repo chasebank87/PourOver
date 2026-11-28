@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/chasebank87/PourOver/internal/config"
@@ -83,7 +84,10 @@ const nothingSelectedMsg = "nothing selected"
 
 type importDoneMsg struct {
 	result engine.ImportResult
-	err    error
+	// pushNote reports the config git auto-push after a real import ("" when
+	// auto-push is off or did nothing).
+	pushNote string
+	err      error
 }
 
 type importCandidatesMsg struct {
@@ -158,8 +162,29 @@ func runImportCmd(ctx context.Context, configDir, configPath string, packages, f
 			FileTargets: fileTargets,
 			FilesAll:    filesAll,
 		})
-		return importDoneMsg{result: result, err: err}
+		if err != nil || dryRun {
+			return importDoneMsg{result: result, err: err}
+		}
+		return importDoneMsg{result: result, pushNote: importAutoPush(configPath)}
 	}
+}
+
+// importAutoPush commits and pushes the config after a successful import
+// when backup.git auto-push is on, like CLI import. It returns the line to
+// show ("" when nothing happened).
+func importAutoPush(configPath string) string {
+	man, err := config.LoadManifest(configPath)
+	if err != nil {
+		return ""
+	}
+	res := autoPushFn(configPath, man, time.Now())
+	switch {
+	case res.Warning != "":
+		return res.Warning
+	case res.Pushed:
+		return "config synced to git remote"
+	}
+	return ""
 }
 
 // startImport marks the view busy and runs a cancellable import.
@@ -222,6 +247,9 @@ func (m ImportModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.err = ""
 		m.status = formatImportResult(msg.result)
+		if msg.pushNote != "" {
+			m.status += "\n" + msg.pushNote
+		}
 		return m, nil
 
 	case tea.KeyMsg:
@@ -369,6 +397,11 @@ func formatImportResult(r engine.ImportResult) string {
 	if r.FilesDone {
 		fmt.Fprintf(&b, "files: %d link(s)", len(r.Links))
 		b.WriteString("\n")
+		for _, line := range r.FileLines {
+			if line.Note != "" {
+				fmt.Fprintf(&b, "%s: %s\n", line.TargetDecl, line.Note)
+			}
+		}
 		if n := len(r.SkippedLinks); n > 0 {
 			fmt.Fprintf(&b, "skipped: %d existing link(s)", n)
 			b.WriteString("\n")

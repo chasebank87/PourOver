@@ -8,11 +8,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/engine"
+	"github.com/chasebank87/PourOver/internal/generation"
 	"github.com/chasebank87/PourOver/internal/paths"
+	"github.com/chasebank87/PourOver/internal/state"
 )
 
 type menuID string
@@ -66,6 +69,7 @@ type HomeModel struct {
 	configPath string
 	driftLine  string
 	doctorLine string
+	stateLine  string   // current generation + last run
 	warnings   []string // config unknown-key warnings
 	stub       string   // non-empty when showing a stub screen
 	// seq numbers summary loads so a stale result never overwrites a newer one.
@@ -95,6 +99,7 @@ type summaryMsg struct {
 	configPath string
 	driftLine  string
 	doctorLine string
+	stateLine  string
 	warnings   []string
 }
 
@@ -130,8 +135,51 @@ func loadHomeSummary(configPath string) summaryMsg {
 		configPath: configPath,
 		driftLine:  driftLine,
 		doctorLine: loadDoctorLine(configPath),
+		stateLine:  loadStateLine(),
 		warnings:   warnings,
 	}
+}
+
+// loadStateLine reads the current generation and the newest history record.
+func loadStateLine() string {
+	stateDir, err := paths.DefaultStateDir()
+	if err != nil {
+		return "state: " + friendlyErr(err)
+	}
+	current, err := generation.Current(stateDir)
+	if err != nil {
+		current = ""
+	}
+	var last *state.HistoryEntry
+	if recs, err := engine.ListHistory(stateDir); err == nil && len(recs) > 0 {
+		last = &recs[0].Entry
+	}
+	return formatStateLine(current, last)
+}
+
+// formatStateLine renders e.g.
+// "generation: 20261128T…-ab12 · last apply: 2026-11-28 10:04 (ok)".
+func formatStateLine(current string, last *state.HistoryEntry) string {
+	gen := current
+	if gen == "" {
+		gen = "none"
+	}
+	if last == nil {
+		return "generation: " + gen + " · last apply: never"
+	}
+	kind := last.Kind
+	if kind == "" {
+		kind = state.HistoryKindApply
+	}
+	when := last.Timestamp
+	if t, err := time.Parse(time.RFC3339Nano, last.Timestamp); err == nil {
+		when = t.Local().Format("2006-01-02 15:04")
+	}
+	result := "ok"
+	if !last.Success {
+		result = "failed"
+	}
+	return fmt.Sprintf("generation: %s · last %s: %s (%s)", gen, kind, when, result)
 }
 
 func loadDriftLine(configPath string) (string, []string) {
@@ -146,11 +194,23 @@ func loadDriftLine(configPath string) (string, []string) {
 	for _, w := range res.Warnings {
 		warnings = append(warnings, w.String())
 	}
-	n := len(res.Plan.Actions)
+	return formatDriftLine(len(res.Plan.Actions), len(res.DeferredRemoves)), warnings
+}
+
+// formatDriftLine renders the drift strip for n planned actions and held
+// removals held back by the removal guard.
+func formatDriftLine(n, heldBack int) string {
+	line := fmt.Sprintf("drift: %d action(s)", n)
 	if n == 0 {
-		return "drift: in sync (0 actions)", warnings
+		line = "drift: in sync (0 actions)"
 	}
-	return fmt.Sprintf("drift: %d action(s)", n), warnings
+	if heldBack > 0 {
+		if n == 0 {
+			line = "drift: in sync"
+		}
+		line += fmt.Sprintf(" · %d removal(s) held back (use CLI apply --prune)", heldBack)
+	}
+	return line
 }
 
 func loadDoctorLine(configPath string) string {
@@ -256,6 +316,7 @@ func (m HomeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.configPath = msg.configPath
 		m.driftLine = msg.driftLine
 		m.doctorLine = msg.doctorLine
+		m.stateLine = msg.stateLine
 		m.warnings = msg.warnings
 		return m, nil
 
@@ -353,6 +414,10 @@ func (m HomeModel) View() string {
 	b.WriteString("\n")
 	b.WriteString(renderHomeStatus(m.doctorLine))
 	b.WriteString("\n")
+	if m.stateLine != "" {
+		b.WriteString(renderStateLine(m.stateLine))
+		b.WriteString("\n")
+	}
 	b.WriteString(renderHomeWarnings(m.warnings))
 	b.WriteString("\n")
 
@@ -395,8 +460,19 @@ func renderHomeWarnings(warnings []string) string {
 	return b.String()
 }
 
+// renderStateLine styles the generation/last-run line (a failed last run
+// stands out).
+func renderStateLine(line string) string {
+	if strings.HasSuffix(line, "(failed)") {
+		return styleWarning.Render(line)
+	}
+	return styleMuted.Render(line)
+}
+
 func renderHomeStatus(line string) string {
 	switch {
+	case strings.Contains(line, "held back"):
+		return styleWarning.Render(line)
 	case strings.Contains(line, "in sync"), strings.Contains(line, "doctor: ok"):
 		return styleSuccess.Render(line)
 	case strings.Contains(line, "action(s)"), strings.Contains(line, "issue"):

@@ -19,6 +19,7 @@ import (
 	"github.com/chasebank87/PourOver/internal/plan"
 	"github.com/chasebank87/PourOver/internal/policy"
 	"github.com/chasebank87/PourOver/internal/selfupdate"
+	"github.com/chasebank87/PourOver/internal/state"
 	"github.com/chasebank87/PourOver/internal/version"
 )
 
@@ -62,6 +63,17 @@ type RunModel struct {
 	logTop      int
 	logScrolled bool
 
+	// review is the apply plan awaiting confirmation (RunApply only). The
+	// engine goroutine holds the run lock and waits on approve, then applies
+	// exactly review.res: the plan the user saw.
+	review *applyReview
+	// approve carries the review answer to the engine goroutine (buffered).
+	approve chan bool
+	// decided: the review was answered; declined: the answer was no (return
+	// home once the run goroutine ends).
+	decided  bool
+	declined bool
+
 	width  int
 	height int
 }
@@ -78,6 +90,7 @@ func NewRunModel(kind RunKind, configPath string, home HomeModel) RunModel {
 		home:       home,
 		confirmer:  confirmer,
 		events:     make(chan tea.Msg, 64),
+		approve:    make(chan bool, 1),
 		ctx:        ctx,
 		cancel:     cancel,
 		phase:      "starting",
@@ -105,6 +118,24 @@ type runDoneMsg struct {
 	summary string
 	err     error
 }
+
+// applyReview is a stored apply plan shown for confirmation.
+type applyReview struct {
+	res      engine.PlanResult
+	diffs    []plan.FileDiff
+	showDiff bool
+	top      int
+	diffTop  int
+}
+
+// applyReviewMsg hands the planned apply to the view for confirmation.
+type applyReviewMsg struct {
+	res   engine.PlanResult
+	diffs []plan.FileDiff
+}
+
+// nothingToApply is the summary of an apply whose plan is empty.
+const nothingToApply = "Nothing to apply."
 
 func (m RunModel) Init() tea.Cmd {
 	return tea.Batch(
@@ -265,27 +296,9 @@ func (env *runEnv) reportPlanNotes(res engine.PlanResult) {
 	}
 }
 
-func planNoteLines(warnings []config.Warning, deferred []plan.Action) []string {
-	var out []string
-	for _, w := range warnings {
-		out = append(out, "warning: "+w.String())
-	}
-	if len(deferred) > 0 {
-		out = append(out, fmt.Sprintf("First apply on this machine: not removing %d undeclared package(s)/tap(s). Run apply again to remove them.", len(deferred)))
-		for _, a := range deferred {
-			line := strings.TrimSuffix(plan.RenderText(plan.Plan{Actions: []plan.Action{a}}), "\n")
-			if line == "" {
-				continue
-			}
-			out = append(out, fmt.Sprintf("  would %s (%s)", line, engine.FirstApplyRemoveNote))
-		}
-	}
-	return out
-}
-
-// applyAndFinalize applies res.Plan, records it, and (unless skipped, failed
-// or cancelled) auto-pushes the config like the CLI does.
-func (env *runEnv) applyAndFinalize(res engine.PlanResult, stateDir string, autoPush bool) (engine.ApplyResult, error) {
+// applyAndFinalize applies res.Plan, records it as a kind run, and (unless
+// skipped, failed or cancelled) auto-pushes the config like the CLI does.
+func (env *runEnv) applyAndFinalize(res engine.PlanResult, stateDir string, autoPush bool, kind state.HistoryKind) (engine.ApplyResult, error) {
 	m := env.m
 	opts := applyOptsFromPlan(
 		m.configPath, res, stateDir, env.progress, m.confirmer, env.brewLog, env.brewLog,
@@ -303,11 +316,40 @@ func (env *runEnv) applyAndFinalize(res engine.PlanResult, stateDir string, auto
 		SucceededFileTargets: result.SucceededFileTargets(),
 		UnlinkedPaths:        result.UnlinkedPaths,
 		Warn:                 env.line,
+		Context:              env.ctx,
+		Kind:                 kind,
 	}, res.Plan, applyErr)
+	if len(result.Backups) > 0 {
+		env.line(backupsRestoreHint)
+	}
 	if finalErr == nil && autoPush && env.ctx.Err() == nil {
 		env.autoPush(res.Manifest)
 	}
 	return result, finalErr
+}
+
+// backupsRestoreHint follows the "backed up …" lines of a run.
+const backupsRestoreHint = "Restore replaced files from Backup/Restore → File backups (or `pourover backups restore <target>`)."
+
+// applyPlanForFn plans the apply (stored generation); applyPlanFn applies
+// and finalizes a reviewed plan. Tests replace both.
+var (
+	applyPlanForFn = func(env *runEnv, stateDir string) (engine.PlanResult, error) {
+		return env.planFor(stateDir)
+	}
+	applyPlanFn = func(env *runEnv, res engine.PlanResult, stateDir string) (engine.ApplyResult, error) {
+		return env.applyAndFinalize(res, stateDir, true, state.HistoryKindApply)
+	}
+)
+
+// awaitApproval blocks until the review is answered (or the run cancelled).
+func (env *runEnv) awaitApproval() bool {
+	select {
+	case yes := <-env.m.approve:
+		return yes && env.ctx.Err() == nil
+	case <-env.ctx.Done():
+		return false
+	}
 }
 
 // autoPushFn is engine.AutoPushConfig; tests replace it.
@@ -323,14 +365,29 @@ func (env *runEnv) autoPush(manifest config.Manifest) {
 	}
 }
 
+// runApplyFlow plans once (storing the generation), shows that plan for
+// review, and applies the same plan after a yes. The run lock is held from
+// planning to finalize, so no other run can change state in between.
 func runApplyFlow(env *runEnv, stateDir string) {
-	res, err := env.planFor(stateDir)
+	env.send(phaseMsg{phase: "planning"})
+	res, err := applyPlanForFn(env, stateDir)
 	if err != nil {
 		env.done("", err)
 		return
 	}
-	env.reportPlanNotes(res)
-	result, err := env.applyAndFinalize(res, stateDir, true)
+	if len(res.Plan.Actions) == 0 {
+		env.reportPlanNotes(res)
+		env.done(nothingToApply, nil)
+		return
+	}
+	diffs := planFileDiffsFn(res, stateDir, filepath.Dir(env.m.configPath))
+	env.send(applyReviewMsg{res: res, diffs: diffs})
+	if !env.awaitApproval() {
+		env.done("", env.ctx.Err())
+		return
+	}
+	env.send(phaseMsg{phase: "apply"})
+	result, err := applyPlanFn(env, res, stateDir)
 	env.done(formatApplySummary(result), err)
 }
 
@@ -349,7 +406,7 @@ func runRollbackFlow(env *runEnv, stateDir string) {
 	env.line(fmt.Sprintf("Rolling back to generation %s (created %s); pourover.lua is not changed.", res.GenerationID, res.Generation.CreatedAt))
 	env.reportPlanNotes(res)
 	// Rollback leaves config as is, so there is nothing to auto-push.
-	result, err := env.applyAndFinalize(res, stateDir, false)
+	result, err := env.applyAndFinalize(res, stateDir, false, state.HistoryKindRollback)
 	env.done(formatApplySummary(result), err)
 }
 
@@ -376,6 +433,17 @@ func upgradeSelfUpdateLines(current string, w io.Writer) []string {
 	return nil
 }
 
+// upgradeOptions streams upgrade output into the run log and hands the
+// terminal to sudo before cask upgrades (the same handoff as apply).
+func (env *runEnv) upgradeOptions() engine.UpgradeOptions {
+	return engine.UpgradeOptions{
+		Progress:   env.progress,
+		Stdout:     env.brewLog,
+		Stderr:     env.brewLog,
+		BeforeAuth: env.beforeAuth,
+	}
+}
+
 func runUpgradeFlow(env *runEnv, stateDir string) {
 	env.send(phaseMsg{phase: "self-update"})
 	for _, l := range upgradeSelfUpdateLines(currentVersion(), env.brewLog) {
@@ -398,11 +466,7 @@ func runUpgradeFlow(env *runEnv, stateDir string) {
 	if len(upPlan.Actions) == 0 {
 		env.line("No package upgrades.")
 	} else {
-		upResult, upErr = engine.UpgradePackages(env.ctx, env.runner, upPlan, engine.UpgradeOptions{
-			Progress: env.progress,
-			Stdout:   env.brewLog,
-			Stderr:   env.brewLog,
-		})
+		upResult, upErr = engine.UpgradePackages(env.ctx, env.runner, upPlan, env.upgradeOptions())
 	}
 	if err := env.ctx.Err(); err != nil {
 		env.done(formatUpgradeSummary(upResult), errors.Join(upErr, err))
@@ -416,7 +480,7 @@ func runUpgradeFlow(env *runEnv, stateDir string) {
 	}
 	env.reportPlanNotes(res)
 	env.send(phaseMsg{phase: "apply"})
-	applyResult, finalErr := env.applyAndFinalize(res, stateDir, true)
+	applyResult, finalErr := env.applyAndFinalize(res, stateDir, true, state.HistoryKindUpgrade)
 	summary := joinSummaries(formatUpgradeSummary(upResult), formatApplySummary(applyResult))
 	env.done(summary, errors.Join(upErr, finalErr))
 }
@@ -507,7 +571,23 @@ func (m RunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.phase = msg.phase
 		return m, waitRunEventCmd(m.events)
 
+	case applyReviewMsg:
+		if m.cancelling {
+			// Cancelled while planning: the engine sees ctx and stops.
+			return m, waitRunEventCmd(m.events)
+		}
+		m.review = &applyReview{res: msg.res, diffs: msg.diffs}
+		m.phase = "review"
+		return m, waitRunEventCmd(m.events)
+
 	case runDoneMsg:
+		if m.declined {
+			// The user said no at the review: nothing ran.
+			if m.cancel != nil {
+				m.cancel()
+			}
+			return backHome(m.home, m.width, m.height)
+		}
 		m.done = true
 		m.phase = "done"
 		m.summary = msg.summary
@@ -536,6 +616,16 @@ func (m RunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		key := msg.String()
+		if m.reviewing() {
+			return m.updateReview(key)
+		}
+		if m.declined {
+			// Waiting for the run goroutine to release the lock.
+			if key == "ctrl+c" {
+				return m, tea.Quit
+			}
+			return m, nil
+		}
 		if key == "ctrl+c" {
 			if m.done || m.cancelling {
 				return m, tea.Quit
@@ -574,6 +664,79 @@ func (m RunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+// reviewing reports whether the apply plan is shown awaiting a yes/no.
+func (m RunModel) reviewing() bool {
+	return m.review != nil && !m.decided && !m.done
+}
+
+// answerReview sends the review answer to the engine goroutine once.
+func (m RunModel) answerReview(yes bool) RunModel {
+	if m.decided {
+		return m
+	}
+	m.decided = true
+	m.declined = !yes
+	if m.approve != nil {
+		m.approve <- yes // buffered; read once by awaitApproval
+	}
+	if yes {
+		m.phase = "apply"
+	}
+	return m
+}
+
+// updateReview handles keys on the apply review: y/enter apply, n/esc back,
+// d toggles file diffs, arrows scroll, q/ctrl+c quit without applying.
+func (m RunModel) updateReview(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "y", "Y", "enter":
+		return m.answerReview(true), nil
+	case "n", "N", "esc":
+		return m.answerReview(false), nil
+	case "q", "ctrl+c":
+		m = m.answerReview(false)
+		if m.cancel != nil {
+			m.cancel()
+		}
+		return m, tea.Quit
+	case "d":
+		r := *m.review
+		r.showDiff = !r.showDiff
+		m.review = &r
+		return m, nil
+	}
+	r := *m.review
+	n, rows := len(m.reviewLines()), m.logRows()
+	if r.showDiff {
+		if top, ok := scrollKey(key, r.diffTop, n, rows); ok {
+			r.diffTop = top
+		}
+	} else if top, ok := scrollKey(key, r.top, n, rows); ok {
+		r.top = top
+	}
+	m.review = &r
+	return m, nil
+}
+
+// reviewLines is the review body: the plan with its notes, or its diffs.
+func (m RunModel) reviewLines() []string {
+	r := m.review
+	if r == nil {
+		return nil
+	}
+	if r.showDiff {
+		return diffLines(r.diffs)
+	}
+	lines := planActionLines(r.res.Plan)
+	if notes := planNoteLines(r.res.Warnings, r.res.DeferredRemoves); len(notes) > 0 {
+		lines = append(lines, "")
+		for _, n := range notes {
+			lines = append(lines, styleWarning.Render(n))
+		}
+	}
+	return lines
 }
 
 func (m RunModel) scrolled(key string) (RunModel, bool) {
@@ -622,6 +785,14 @@ func (m RunModel) header() string {
 	b.WriteString("\n")
 	b.WriteString(styleMuted.Render("phase: " + m.phase))
 	b.WriteString("\n\n")
+	if m.reviewing() {
+		label := fmt.Sprintf("Review — %d action(s)", len(m.review.res.Plan.Actions))
+		if m.review.showDiff {
+			label += " · file diffs"
+		}
+		b.WriteString(styleWarning.Render(label))
+		b.WriteString("\n\n")
+	}
 	return b.String()
 }
 
@@ -630,6 +801,23 @@ func (m RunModel) header() string {
 func (m RunModel) footer() string {
 	var b strings.Builder
 	switch {
+	case m.reviewing():
+		b.WriteString("\n")
+		b.WriteString(styleSummary.Render(planSummaryText(m.review.res.Plan)))
+		b.WriteString("\n")
+		if n := len(m.review.res.DeferredRemoves); n > 0 {
+			b.WriteString(styleWarning.Render(heldBackSummary(n)))
+			b.WriteString("\n")
+		}
+		b.WriteString("\n")
+		b.WriteString(styleSummary.Render("Apply these changes?"))
+		b.WriteString("\n")
+		b.WriteString(styleMuted.Render("y/enter apply · n/esc back · " + diffToggleLabel(m.review.showDiff) + " · ↑/↓ scroll · q quit"))
+		b.WriteString("\n")
+	case m.declined:
+		b.WriteString("\n")
+		b.WriteString(styleMuted.Render("not applied; returning…"))
+		b.WriteString("\n")
 	case m.done:
 		b.WriteString("\n")
 		if m.cancelled {
@@ -671,6 +859,15 @@ func (m RunModel) logRows() int {
 func (m RunModel) View() string {
 	var b strings.Builder
 	b.WriteString(m.header())
+	if m.reviewing() {
+		top := m.review.top
+		if m.review.showDiff {
+			top = m.review.diffTop
+		}
+		b.WriteString(renderWindow(m.reviewLines(), top, m.logRows(), m.width))
+		b.WriteString(m.footer())
+		return b.String()
+	}
 	b.WriteString(renderWindow(m.lines, m.visibleTop(), m.logRows(), m.width))
 	b.WriteString(m.footer())
 	return b.String()

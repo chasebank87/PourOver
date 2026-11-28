@@ -37,6 +37,9 @@ type ImportOptions struct {
 type ImportFileLine struct {
 	TargetDecl string
 	RelSource  string
+	// Note is set when the copy was skipped (e.g. "already in config dir;
+	// skipped"); frontends should show it beside the line.
+	Note string
 }
 
 // ImportResult is a structured summary for frontends to print.
@@ -146,8 +149,8 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 		pkgPath := filepath.Join(opts.ConfigDir, "packages.lua")
 		body := configimport.FormatPackagesLuaFullWithAutoUpdate(taps, formulae, casks, masForFormat, existingAuto)
 		if !opts.DryRun {
-			if err := os.WriteFile(pkgPath, []byte(body), 0o644); err != nil {
-				return ImportResult{}, err
+			if err := config.WriteFileAtomic(pkgPath, []byte(body)); err != nil {
+				return ImportResult{}, fmt.Errorf("write %s: %w", pkgPath, err)
 			}
 		}
 		result.PackagesDone = true
@@ -181,7 +184,7 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 		var skipped []string
 		for _, c := range candidates {
 			if !opts.Force {
-				if _, ok := declared[c.TargetDecl]; ok {
+				if _, ok := declared[configimport.NormalizeTargetDecl(c.TargetDecl)]; ok {
 					skipped = append(skipped, c.TargetDecl)
 					continue
 				}
@@ -189,24 +192,42 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 			selectable = append(selectable, c)
 		}
 
-		chosen, err := selectFileCandidates(opts, selectable)
-		if err != nil {
-			return ImportResult{}, err
-		}
-
 		var imported []config.FileLink
 		var lines []ImportFileLine
+		var declaredTargets []configimport.FileCandidate
+		if len(opts.FileTargets) > 0 && !opts.Force && len(configimport.FilterCandidatesByTargets(selectable, opts.FileTargets)) == 0 {
+			// Every requested target is already declared: report it instead of
+			// failing with "no matching file targets".
+			declaredTargets = configimport.FilterCandidatesByTargets(candidates, opts.FileTargets)
+		}
+		var chosen []configimport.FileCandidate
+		if len(declaredTargets) > 0 {
+			for _, c := range declaredTargets {
+				lines = append(lines, ImportFileLine{TargetDecl: c.TargetDecl, RelSource: c.RelSource, Note: "already declared; skipped"})
+			}
+		} else {
+			chosen, err = selectFileCandidates(opts, selectable)
+			if err != nil {
+				return ImportResult{}, err
+			}
+		}
+
 		for _, c := range chosen {
-			lines = append(lines, ImportFileLine{TargetDecl: c.TargetDecl, RelSource: c.RelSource})
+			line := ImportFileLine{TargetDecl: c.TargetDecl, RelSource: c.RelSource}
 			if opts.DryRun {
+				lines = append(lines, line)
 				imported = append(imported, config.FileLink{Source: c.RelSource, Target: c.TargetDecl})
 				continue
 			}
-			link, err := configimport.ImportFile(opts.ConfigDir, c)
+			outcome, err := configimport.ImportFile(opts.ConfigDir, c)
 			if err != nil {
 				return ImportResult{}, fmt.Errorf("import %s: %w", c.TargetPath, err)
 			}
-			imported = append(imported, link)
+			line.Note = outcome.Note
+			lines = append(lines, line)
+			if outcome.Declared() {
+				imported = append(imported, outcome.Link)
+			}
 		}
 		var added []config.FileLink
 		if opts.Force {
@@ -266,19 +287,24 @@ func selectFileCandidates(opts ImportOptions, selectable []configimport.FileCand
 
 // mergeForceSelectedLinks updates or inserts imported links while keeping other
 // existing declarations (used when --force applies to a subset).
+// Targets are compared after NormalizeTargetDecl.
 func mergeForceSelectedLinks(existing, imported []config.FileLink) (all, added []config.FileLink) {
 	byTarget := make(map[string]config.FileLink, len(existing))
 	order := make([]string, 0, len(existing)+len(imported))
 	for _, l := range existing {
-		byTarget[l.Target] = l
-		order = append(order, l.Target)
+		key := configimport.NormalizeTargetDecl(l.Target)
+		if _, ok := byTarget[key]; !ok {
+			order = append(order, key)
+		}
+		byTarget[key] = l
 	}
 	for _, l := range imported {
-		if _, ok := byTarget[l.Target]; !ok {
-			order = append(order, l.Target)
+		key := configimport.NormalizeTargetDecl(l.Target)
+		if _, ok := byTarget[key]; !ok {
+			order = append(order, key)
 			added = append(added, l)
 		}
-		byTarget[l.Target] = l
+		byTarget[key] = l
 	}
 	all = make([]config.FileLink, 0, len(order))
 	for _, t := range order {

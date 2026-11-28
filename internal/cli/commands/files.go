@@ -56,6 +56,12 @@ func runFilesUnmanage(cmd *cobra.Command, targets []string) error {
 	if err != nil {
 		return err
 	}
+	// Unmanage rewrites pourover.lua and lock.json: not during another run.
+	lk, err := engine.AcquireRunLock(stateDir)
+	if err != nil {
+		return err
+	}
+	defer lk.Release()
 	result, err := engine.UnmanageFiles(engine.UnmanageFilesOptions{
 		ConfigPath: configPath,
 		StateDir:   stateDir,

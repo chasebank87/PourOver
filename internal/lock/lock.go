@@ -1,6 +1,7 @@
 // Package lock serializes PourOver runs that mutate the system or state dir
-// (apply, upgrade, build, restore, import, rollback) with an exclusive,
-// non-blocking flock on a file in the state directory.
+// (apply, upgrade, build, restore, import, rollback, files unmanage, config
+// git restore, backup, backups restore/prune) with an exclusive, non-blocking
+// flock on a file in the state directory.
 package lock
 
 import (

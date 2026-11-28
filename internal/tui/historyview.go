@@ -345,6 +345,8 @@ func (m HistoryModel) footer() string {
 	case m.planning:
 		b.WriteString(styleMuted.Render("planning rollback… · esc cancel"))
 	case m.preview != nil:
+		b.WriteString(styleSummary.Render(planSummaryText(m.preview.plan)))
+		b.WriteString("\n")
 		b.WriteString(styleSummary.Render(fmt.Sprintf("Roll back to generation %s? (%d action(s))", m.preview.id, len(m.preview.plan.Actions))))
 		b.WriteString("\n")
 		b.WriteString(styleMuted.Render("Packages are reconciled to that generation's list; pourover.lua is not changed."))

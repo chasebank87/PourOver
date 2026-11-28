@@ -27,6 +27,10 @@ type Lock struct {
 	// content PourOver last wrote there. Plan compares it to the live file to
 	// spot local edits. Locks written before this field load with nil.
 	AppliedHashes map[string]string `json:"applied_hashes,omitempty"`
+	// RemovalsConfirmed records that the user opted in once (apply --prune or
+	// an interactive yes) to removing undeclared packages/taps/apps. Until
+	// then plan holds those removes back. PersistApplyState keeps it.
+	RemovalsConfirmed bool `json:"removals_confirmed,omitempty"`
 }
 
 // ManifestHash returns a stable SHA-256 hex digest of the manifest JSON.
@@ -64,15 +68,20 @@ func LoadLock(stateDir string) (Lock, error) {
 //
 // Call it after a fully successful apply: applied_hashes keeps the previous
 // lock's entries and records the current on-disk hash of every file write
-// target in p, all limited to owned.
+// target in p, all limited to owned. When generationID names a stored
+// generation, owned declared targets that are already in sync with it (no
+// write was needed) are recorded too (see RecordInSyncHashes), so later local
+// edits to them are detected.
 func PersistApplyState(stateDir string, manifest config.Manifest, p plan.Plan, appliedAt time.Time, owned []string, generationID string) error {
 	hash, err := ManifestHash(manifest)
 	if err != nil {
 		return err
 	}
 	var prevHashes map[string]string
+	removalsConfirmed := false
 	if prev, err := LoadLock(stateDir); err == nil {
 		prevHashes = prev.AppliedHashes
+		removalsConfirmed = prev.RemovalsConfirmed
 	}
 	lock := Lock{
 		ManifestHash:  hash,
@@ -80,6 +89,11 @@ func PersistApplyState(stateDir string, manifest config.Manifest, p plan.Plan, a
 		GenerationID:  generationID,
 		OwnedFiles:    owned,
 		AppliedHashes: RecordAppliedHashes(prevHashes, FileWriteTargets(p), owned),
+
+		RemovalsConfirmed: removalsConfirmed,
+	}
+	if generationID != "" {
+		lock = RecordInSyncHashes(lock, generationStatuses(stateDir, generationID))
 	}
 	if err := WriteJSONAtomic(paths.LockFile(stateDir), lock); err != nil {
 		return fmt.Errorf("write lock.json: %w", err)
@@ -141,6 +155,73 @@ func RecordAppliedHashes(prev map[string]string, written []string, owned []strin
 	}
 	if len(out) == 0 {
 		return nil
+	}
+	return out
+}
+
+// RecordInSyncHashes returns lock with applied_hashes set for every owned
+// declared target whose live bytes already match the generation (statuses of
+// kind same or mode_drift with a live hash equal to the entry hash). Apply
+// writes nothing to such targets, so without this they would keep no record
+// (e.g. owned files from a lock written before applied_hashes) and a later
+// edit could not be told apart from PourOver's own content. Targets outside
+// lock.OwnedFiles are skipped: RecordAppliedHashes keeps only owned keys.
+// lock.AppliedHashes is not mutated; the returned lock holds a copy.
+func RecordInSyncHashes(lock Lock, statuses []generation.FileStatus) Lock {
+	owned := make(map[string]struct{}, len(lock.OwnedFiles))
+	for _, path := range lock.OwnedFiles {
+		if path != "" {
+			owned[filepath.Clean(path)] = struct{}{}
+		}
+	}
+	out := make(map[string]string, len(lock.AppliedHashes)+len(statuses))
+	for k, v := range lock.AppliedHashes {
+		out[k] = v
+	}
+	for _, st := range statuses {
+		if st.Kind != generation.FileStatusSame && st.Kind != generation.FileStatusModeDrift {
+			continue
+		}
+		if st.LiveHash == "" || st.LiveHash != st.Entry.Hash {
+			continue
+		}
+		path := st.TargetPath
+		if path == "" {
+			path = st.Entry.Target
+		}
+		if path == "" {
+			continue
+		}
+		path = filepath.Clean(path)
+		if _, ok := owned[path]; !ok {
+			continue
+		}
+		out[path] = st.LiveHash
+	}
+	if len(out) == 0 {
+		lock.AppliedHashes = nil
+	} else {
+		lock.AppliedHashes = out
+	}
+	return lock
+}
+
+// generationStatuses discovers the live status of each file entry of stored
+// generation id. Entries that cannot be inspected are skipped; a missing
+// generation yields nil.
+func generationStatuses(stateDir, id string) []generation.FileStatus {
+	man, err := generation.Load(stateDir, id)
+	if err != nil {
+		return nil
+	}
+	opts := generation.DiscoverOptions{StateDir: stateDir}
+	out := make([]generation.FileStatus, 0, len(man.Files))
+	for _, e := range man.Files {
+		st, err := generation.DiscoverFiles([]generation.FileEntry{e}, opts)
+		if err != nil || len(st) != 1 {
+			continue
+		}
+		out = append(out, st[0])
 	}
 	return out
 }

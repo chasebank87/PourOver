@@ -153,27 +153,31 @@ func MergeMasApps(existing, discovered []config.MasApp) (merged, added []config.
 
 // MergeFileLinks keeps existing links in order, then appends imported links
 // whose Target is not already declared (new targets sorted by Target).
+// Targets are compared after NormalizeTargetDecl, so "/Users/me/.zshrc" and
+// "~/.zshrc" are the same target.
 func MergeFileLinks(existing, imported []config.FileLink) (merged, added []config.FileLink) {
 	seen := make(map[string]struct{}, len(existing)+len(imported))
 	for _, link := range existing {
-		if link.Target == "" {
+		key := NormalizeTargetDecl(link.Target)
+		if key == "" {
 			continue
 		}
-		if _, ok := seen[link.Target]; ok {
+		if _, ok := seen[key]; ok {
 			continue
 		}
-		seen[link.Target] = struct{}{}
+		seen[key] = struct{}{}
 		merged = append(merged, link)
 	}
 	var newOnes []config.FileLink
 	for _, link := range imported {
-		if link.Target == "" {
+		key := NormalizeTargetDecl(link.Target)
+		if key == "" {
 			continue
 		}
-		if _, ok := seen[link.Target]; ok {
+		if _, ok := seen[key]; ok {
 			continue
 		}
-		seen[link.Target] = struct{}{}
+		seen[key] = struct{}{}
 		newOnes = append(newOnes, link)
 	}
 	sort.Slice(newOnes, func(i, j int) bool {
@@ -184,12 +188,13 @@ func MergeFileLinks(existing, imported []config.FileLink) (merged, added []confi
 	return merged, added
 }
 
-// LinkTargets returns the set of link targets for quick membership checks.
+// LinkTargets returns the set of link targets for quick membership checks,
+// keyed by NormalizeTargetDecl (look candidates up the same way).
 func LinkTargets(links []config.FileLink) map[string]struct{} {
 	out := make(map[string]struct{}, len(links))
 	for _, link := range links {
-		if link.Target != "" {
-			out[link.Target] = struct{}{}
+		if key := NormalizeTargetDecl(link.Target); key != "" {
+			out[key] = struct{}{}
 		}
 	}
 	return out

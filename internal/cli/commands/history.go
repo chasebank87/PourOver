@@ -83,7 +83,14 @@ func printHistory(out io.Writer, records []engine.HistoryRecord, asJSON bool) er
 		if !e.Success {
 			status = "FAIL"
 		}
-		line := fmt.Sprintf("[%s] %s  %d action(s)", status, e.Timestamp, e.ActionCount)
+		kind := string(e.Kind)
+		if kind == "" {
+			kind = string(state.HistoryKindApply)
+		}
+		line := fmt.Sprintf("[%s] %s  %-8s %d action(s)", status, e.Timestamp, kind, e.ActionCount)
+		if e.GenerationID != "" {
+			line += "  gen " + e.GenerationID
+		}
 		if e.Error != "" {
 			line += "  " + e.Error
 		}
@@ -102,7 +109,7 @@ func NewGenerationsCmd() *cobra.Command {
 	}
 	cmd.AddCommand(markJSON(&cobra.Command{
 		Use:   "list",
-		Short: "List stored generations (newest first; * marks the current one)",
+		Short: "List stored generations (newest first; * marks the current one, - one never applied)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			stateDir, err := paths.DefaultStateDir()
@@ -140,8 +147,11 @@ func printGenerations(out io.Writer, gens []engine.GenerationInfo, asJSON bool) 
 	}
 	for _, g := range gens {
 		mark := " "
-		if g.Current {
+		switch {
+		case g.Current:
 			mark = "*"
+		case !g.Activated:
+			mark = "-"
 		}
 		fmt.Fprintf(out, "%s %s  %s  %d formulae, %d casks, %d mas, %d files\n",
 			mark, g.ID, g.CreatedAt, g.Formulae, g.Casks, g.Mas, g.Files)
@@ -154,15 +164,21 @@ func NewRollbackCmd() *cobra.Command {
 	var flags rollbackFlags
 	cmd := &cobra.Command{
 		Use:   "rollback [generation-id]",
-		Short: "Re-activate a stored generation (default: the previous one)",
+		Short: "Re-activate a stored generation (default: the previously applied one)",
 		Long: `Rollback re-applies a stored generation's frozen packages, macOS settings
 and file contents through the normal apply path: the plan is shown, then you
 confirm (unless --yes). Use --dry-run to only show the plan.
 
-Packages are reconciled to that generation's package list, so packages added
-since then may be removed (following policy.uninstall_mode). pourover.lua is
-not changed: the next pourover apply returns to your current config.
-See pourover generations list for ids.`,
+Without an id, the target is the most recent generation that was applied
+successfully before the current one (never a build-only or failed one). An
+explicit id may name any stored generation.
+
+Packages are reconciled to that generation's package list at their current
+versions (no downgrades), so packages added since then may be removed
+(following policy.uninstall_mode and the removal opt-in, see apply --help).
+macOS defaults declared there are written again; defaults it does not declare
+keep their current values. pourover.lua is not changed: the next pourover
+apply returns to your current config. See pourover generations list for ids.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 1 {
@@ -174,7 +190,7 @@ See pourover generations list for ids.`,
 	cmd.Flags().BoolVar(&flags.dryRun, "dry-run", false, "show the rollback plan without changing anything")
 	cmd.Flags().BoolVar(&flags.autoYes, "yes", false, "skip confirmation prompts")
 	cmd.Flags().BoolVarP(&flags.quiet, "quiet", "q", false, "suppress per-action progress output")
-	cmd.Flags().BoolVar(&flags.prune, "prune", false, "on the first apply, also remove installed packages/taps the generation does not declare")
+	cmd.Flags().BoolVar(&flags.prune, "prune", false, "also remove installed packages/taps/apps the generation does not declare (saved: asked once)")
 	return markJSON(cmd)
 }
 
@@ -226,28 +242,54 @@ func rollbackWith(cmd *cobra.Command, runner discovery.Runner, configPath, state
 	}
 	errOut := cmd.ErrOrStderr()
 	ui.Mutedf(errOut, "Rolling back to generation %s (created %s).", res.GenerationID, res.Generation.CreatedAt)
-	ui.Mutedf(errOut, "Packages are reconciled to that generation's package list; pourover.lua is not changed, so the next pourover apply returns to your current config.")
+	if res.NeverActivated {
+		ui.Warnf(errOut, "warning: generation %s was never applied successfully (built only, or its apply failed).", res.GenerationID)
+	}
 	if err := printPlan(cmd, planView{Plan: res.Plan, Deferred: res.DeferredRemoves}, asJSON); err != nil {
 		return err
 	}
 	if flags.dryRun {
+		if !asJSON {
+			ui.Mutedf(errOut, "%s", engine.RollbackLimitsNote)
+		}
 		return nil
+	}
+	// The plan above already listed held-back removes; only offer the
+	// one-time opt-in here (no second list).
+	optedIn := false
+	if len(res.DeferredRemoves) > 0 && !flags.autoYes && engine.CanOptInDeferredRemoves(res) && stdinInteractive(cmd) {
+		if exec.ConfirmYesContext(cmd.Context(), exec.SharedReader(cmd.InOrStdin()), errOut, engine.DeferredRemovesPrompt(res.DeferredRemoves)) {
+			res = engine.IncludeDeferredRemoves(res)
+			optedIn = true
+		} else if err := cmd.Context().Err(); err != nil {
+			return err
+		}
+	}
+	if len(res.Plan.Actions) > 0 {
+		ui.Mutedf(errOut, "%s", engine.RollbackLimitsNote)
 	}
 	if len(res.Plan.Actions) > 0 && !flags.autoYes {
 		if !exec.ConfirmYesContext(cmd.Context(), exec.SharedReader(cmd.InOrStdin()), errOut, fmt.Sprintf("Roll back to generation %s?", res.GenerationID)) {
+			if err := cmd.Context().Err(); err != nil {
+				return err
+			}
 			return fmt.Errorf("rollback cancelled")
 		}
 	}
 	return executeApply(cmd, runner, res.Plan, applyOptions{
-		mode:         policy.ResolveModeFromManifest(res.Manifest),
-		autoYes:      flags.autoYes,
-		quiet:        flags.quiet,
-		configPath:   configPath,
-		configDir:    filepath.Dir(configPath),
-		stateDir:     stateDir,
-		manifest:     res.Manifest,
-		generationID: res.GenerationID,
-		now:          time.Now,
-		skipAutoPush: true,
+		mode:              policy.ResolveModeFromManifest(res.Manifest),
+		autoYes:           flags.autoYes,
+		quiet:             flags.quiet,
+		configPath:        configPath,
+		configDir:         filepath.Dir(configPath),
+		stateDir:          stateDir,
+		manifest:          res.Manifest,
+		generationID:      res.GenerationID,
+		now:               time.Now,
+		skipAutoPush:      true,
+		kind:              state.HistoryKindRollback,
+		removalsConfirmed: flags.prune || optedIn,
+		removesConfirmed:  optedIn,
+		planShown:         true,
 	})
 }

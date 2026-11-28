@@ -63,15 +63,7 @@ func Doctor(in DoctorInputs) (DoctorReport, error) {
 		manifest = cfg.manifest
 	}
 
-	if in.PouroverOK {
-		checks = append(checks, DoctorCheck{Name: "pourover", OK: true, Detail: "on PATH"})
-	} else {
-		detail := in.PouroverErr
-		if detail == "" {
-			detail = "pourover not on PATH"
-		}
-		checks = append(checks, DoctorCheck{Name: "pourover", OK: false, Detail: detail})
-	}
+	checks = append(checks, pouroverDoctorCheck(in.PouroverOK, in.PouroverErr))
 
 	if in.BrewOK {
 		checks = append(checks, DoctorCheck{Name: "brew", OK: true, Detail: "available"})
@@ -136,6 +128,32 @@ func Doctor(in DoctorInputs) (DoctorReport, error) {
 	checks = append(checks, gitDoctorCheck(in.ConfigPath, manifest)...)
 
 	return DoctorReport{Checks: checks}, nil
+}
+
+// doctorExecutable reports the running binary's path; tests replace it.
+var doctorExecutable = os.Executable
+
+// pouroverDoctorCheck reports whether pourover is on PATH. Doctor runs inside
+// the pourover binary, so a missing PATH entry is only a warning: the binary
+// works, it just is not reachable by name from a new shell.
+func pouroverDoctorCheck(onPath bool, errDetail string) DoctorCheck {
+	if onPath {
+		return DoctorCheck{Name: "pourover", OK: true, Detail: "on PATH"}
+	}
+	detail := errDetail
+	if detail == "" {
+		detail = "pourover not found on PATH"
+	}
+	if exe, err := doctorExecutable(); err == nil && exe != "" {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		dir := filepath.Dir(exe)
+		detail = fmt.Sprintf("%s; running from %s; add its directory to PATH: export PATH=\"%s:$PATH\"", detail, exe, dir)
+	} else {
+		detail += "; add the directory containing pourover to PATH"
+	}
+	return DoctorCheck{Name: "pourover", OK: true, Warn: true, Detail: detail}
 }
 
 // doctorConfig is the single parse of the config for one doctor run.

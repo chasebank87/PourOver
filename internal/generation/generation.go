@@ -64,6 +64,93 @@ type BuildResult struct {
 	Dir      string
 }
 
+// idStampLayout is the time part of a generation id: UTC with nanoseconds
+// (fixed width, so ids of one format sort lexicographically in time order).
+// legacyIDStampLayout is the second-precision form of older ids.
+const (
+	idStampLayout       = "20060102T150405.000000000Z"
+	legacyIDStampLayout = "20060102T150405Z"
+)
+
+// NewID returns the generation id for content hash key created at at:
+// "<UTC stamp with nanoseconds>-<key>", e.g. 20261128T183353.123456789Z-1a2b3c4d5e6f.
+func NewID(at time.Time, key string) string {
+	return at.UTC().Format(idStampLayout) + "-" + key
+}
+
+// ParseID splits a generation id into its creation time and content key.
+// Both current ids and older second-precision ids (20261128T183353Z-<key>)
+// parse. ok is false for anything else.
+func ParseID(id string) (at time.Time, key string, ok bool) {
+	i := strings.Index(id, "-")
+	if i <= 0 || i == len(id)-1 {
+		return time.Time{}, "", false
+	}
+	stamp, key := id[:i], id[i+1:]
+	for _, layout := range []string{idStampLayout, legacyIDStampLayout} {
+		if t, err := time.Parse(layout, stamp); err == nil {
+			return t, key, true
+		}
+	}
+	return time.Time{}, "", false
+}
+
+// ContentKey returns the content-hash part of a generation id. Two
+// generations with the same key hold the same packages, policy, macOS
+// settings and files. Ids that do not parse return the id itself.
+func ContentKey(id string) string {
+	if _, key, ok := ParseID(id); ok {
+		return key
+	}
+	return id
+}
+
+// IDLess orders generation ids by creation time (oldest first), also across
+// old second-precision and new nanosecond ids (an old id counts as the start
+// of its second). Ties and ids that do not parse fall back to string order;
+// unparsable ids sort first.
+func IDLess(a, b string) bool {
+	ta, _, oka := ParseID(a)
+	tb, _, okb := ParseID(b)
+	switch {
+	case oka && okb && !ta.Equal(tb):
+		return ta.Before(tb)
+	case oka != okb:
+		return okb
+	default:
+		return a < b
+	}
+}
+
+// SortIDs sorts generation ids oldest first (see IDLess).
+func SortIDs(ids []string) {
+	sort.SliceStable(ids, func(i, j int) bool { return IDLess(ids[i], ids[j]) })
+}
+
+// ListIDs returns the ids of stored generations that hold a manifest, oldest
+// first (see SortIDs). A missing generations dir is an empty list.
+func ListIDs(stateDir string) ([]string, error) {
+	ents, err := os.ReadDir(GenerationsDir(stateDir))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var ids []string
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(Dir(stateDir, e.Name()), manifestFileName)); err != nil {
+			continue
+		}
+		ids = append(ids, e.Name())
+	}
+	SortIDs(ids)
+	return ids, nil
+}
+
 // GenerationsDir returns stateDir/generations.
 func GenerationsDir(stateDir string) string {
 	return filepath.Join(stateDir, generationsDirName)
@@ -119,7 +206,7 @@ func Build(stateDir, configDir string, m config.Manifest, at time.Time) (BuildRe
 		return BuildResult{}, err
 	}
 
-	id := at.UTC().Format("20060102T150405Z") + "-" + shortHash(entries, m)
+	id := NewID(at, shortHash(entries, m))
 	man := Manifest{
 		ID:        id,
 		CreatedAt: at.UTC().Format(time.RFC3339),
@@ -447,7 +534,8 @@ func Current(stateDir string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
-// Prune deletes old generations, keeping the newest keepCount (and always current).
+// Prune deletes old generations, keeping the newest keepCount by creation
+// time (and always current).
 func Prune(stateDir string, keepCount int) error {
 	if keepCount < 1 {
 		keepCount = DefaultKeep
@@ -466,7 +554,7 @@ func Prune(stateDir string, keepCount int) error {
 			ids = append(ids, e.Name())
 		}
 	}
-	sort.Strings(ids)
+	SortIDs(ids)
 	if len(ids) <= keepCount {
 		return nil
 	}

@@ -24,12 +24,19 @@ func BuildGenerationFilePlan(statuses []generation.FileStatus, replaceMode confi
 
 // BuildGenerationFilePlanWithHashes is BuildGenerationFilePlan plus local-edit
 // protection. appliedHashes maps absolute targets to the SHA-256 PourOver last
-// wrote there (lock.json applied_hashes). When a planned update would
-// overwrite a live file whose hash differs from its recorded hash, the action
-// is marked LocalEdits (and Backup) so apply backs the live file up first,
-// whatever the file_replace policy. Targets without a recorded hash are never
-// flagged. ModeDrift statuses become update actions with ModeOnly set; Kind
-// always carries the entry mode, also on backup-replace actions.
+// wrote there (lock.json applied_hashes). A planned update that would replace
+// an existing regular file whose content is not what PourOver last wrote is
+// marked Backup so apply backs the live file up first, whatever the
+// file_replace policy:
+//
+//   - recorded hash differs from the live hash: LocalEdits
+//     ("local edits will be backed up");
+//   - no recorded hash: Untracked ("existing file will be backed up").
+//
+// Every file write action carries the recorded hash (AppliedHash) so apply
+// can repeat the check right before it replaces the file. ModeDrift statuses
+// become update actions with ModeOnly set; Kind always carries the entry
+// mode, also on backup-replace actions.
 func BuildGenerationFilePlanWithHashes(statuses []generation.FileStatus, replaceMode config.FileReplaceMode, appliedHashes map[string]string) (Plan, error) {
 	var actions []Action
 	for _, st := range statuses {
@@ -37,21 +44,25 @@ func BuildGenerationFilePlanWithHashes(statuses []generation.FileStatus, replace
 		case generation.FileStatusSame:
 			continue
 		case generation.FileStatusModeDrift:
-			a := genFileAction(st)
+			a := genFileAction(st, appliedHashes)
 			a.ModeOnly = true
 			actions = append(actions, a)
 		case generation.FileStatusMissing:
-			actions = append(actions, genFileAction(st))
+			actions = append(actions, genFileAction(st, appliedHashes))
 		case generation.FileStatusDiffer:
-			a := genFileAction(st)
-			if hasLocalEdits(st, appliedHashes) {
+			a := genFileAction(st, appliedHashes)
+			switch liveEditState(st, appliedHashes) {
+			case liveEdited:
 				a.LocalEdits = true
+				a.Backup = true
+			case liveUntracked:
+				a.Untracked = true
 				a.Backup = true
 			}
 			actions = append(actions, a)
 		case generation.FileStatusBlocked:
 			if replaceMode == config.FileReplaceBackup {
-				a := genFileAction(st)
+				a := genFileAction(st, appliedHashes)
 				a.Backup = true
 				actions = append(actions, a)
 				continue
@@ -73,26 +84,55 @@ func BuildGenerationFilePlanWithHashes(statuses []generation.FileStatus, replace
 	return Plan{Actions: actions}, nil
 }
 
-// hasLocalEdits reports whether the live regular file at st differs from the
-// content PourOver last wrote there.
-func hasLocalEdits(st generation.FileStatus, appliedHashes map[string]string) bool {
-	if st.LiveHash == "" || len(appliedHashes) == 0 {
-		return false
+// liveState classifies a live regular file against what PourOver last wrote.
+type liveState int
+
+const (
+	liveNone      liveState = iota // no live regular file, or it matches the recorded hash
+	liveEdited                     // recorded hash differs from the live file
+	liveUntracked                  // live regular file but no recorded hash
+)
+
+// liveEditState reports whether the live regular file at st (one that differs
+// from the new content) is something other than what PourOver last wrote.
+// Symlinks and paths behind legacy directory links have no LiveHash and are
+// never flagged.
+func liveEditState(st generation.FileStatus, appliedHashes map[string]string) liveState {
+	if st.LiveHash == "" || st.LiveHash == st.Entry.Hash {
+		return liveNone
 	}
-	recorded := appliedHashes[filepath.Clean(st.TargetPath)]
-	if recorded == "" {
-		recorded = appliedHashes[filepath.Clean(st.Entry.Target)]
+	switch recorded := recordedHash(st, appliedHashes); {
+	case recorded == "":
+		return liveUntracked
+	case recorded != st.LiveHash:
+		return liveEdited
+	default:
+		return liveNone
 	}
-	return recorded != "" && recorded != st.LiveHash
 }
 
-func genFileAction(st generation.FileStatus) Action {
+// recordedHash returns the applied hash recorded for st's target, or "".
+func recordedHash(st generation.FileStatus, appliedHashes map[string]string) string {
+	if len(appliedHashes) == 0 {
+		return ""
+	}
+	if h := appliedHashes[filepath.Clean(st.TargetPath)]; h != "" {
+		return h
+	}
+	if st.Entry.Target == "" {
+		return ""
+	}
+	return appliedHashes[filepath.Clean(st.Entry.Target)]
+}
+
+func genFileAction(st generation.FileStatus, appliedHashes map[string]string) Action {
 	e := st.Entry
 	a := Action{
-		Name:   e.Target,
-		Source: e.Source,
-		Value:  e.Hash,
-		Kind:   e.Mode,
+		Name:        e.Target,
+		Source:      e.Source,
+		Value:       e.Hash,
+		Kind:        e.Mode,
+		AppliedHash: recordedHash(st, appliedHashes),
 	}
 	switch e.Kind {
 	case generation.FileKindManaged:

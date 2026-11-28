@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -30,6 +31,20 @@ type FinalizeOptions struct {
 	// iCloud mirror failure). When nil, FinalizeApply returns them as a
 	// *WarningError instead, so they are not lost.
 	Warn func(msg string)
+	// Context is the run's context. When it is cancelled the run is recorded
+	// as interrupted (history success=false, generation not marked current,
+	// lock.json not marked applied) even if applyErr is nil. Optional.
+	Context context.Context
+	// Kind is the command that ran, for the history record (empty → apply).
+	Kind state.HistoryKind
+	// RemovalsConfirmed records the user's one-time opt-in to removing
+	// undeclared packages (apply --prune, or a yes to the
+	// DeferredRemovesPrompt) in lock.json. It is saved even when the apply
+	// fails: it is the user's decision, not an apply outcome.
+	RemovalsConfirmed bool
+	// SkipRetention skips the automatic cleanup of old snapshots, history
+	// records and file backups after a successful apply (see ApplyRetention).
+	SkipRetention bool
 }
 
 // WarningError wraps a non-fatal finalize problem (snapshot/iCloud mirror
@@ -61,8 +76,13 @@ func FinalizeApply(opts FinalizeOptions, p plan.Plan, applyErr error) error {
 		now = opts.Now
 	}
 	at := now()
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil && (applyErr == nil || !errors.Is(applyErr, err)) {
+			applyErr = errors.Join(applyErr, fmt.Errorf("apply interrupted: %w", err))
+		}
+	}
 
-	histErr := appendApplyHistory(opts.StateDir, opts.Manifest, p, at, applyErr)
+	histErr := appendApplyHistory(opts, p, at, applyErr)
 	if histErr != nil && applyErr == nil {
 		return histErr
 	}
@@ -80,26 +100,42 @@ func FinalizeApply(opts FinalizeOptions, p plan.Plan, applyErr error) error {
 	if err := persistApplyState(opts.StateDir, opts.ConfigDir, opts.Manifest, p, opts.PrunedPaths, opts.SucceededFileTargets, opts.UnlinkedPaths, opts.GenerationID, at); err != nil {
 		return err
 	}
-	// Snapshot/mirror is a backup convenience: a failure there does not undo
-	// a successful apply, so it is a warning (like config git auto-push).
+	// Snapshot/mirror and retention are conveniences: a failure there does
+	// not undo a successful apply, so it is a warning (like config git
+	// auto-push).
+	var warns []error
 	if _, err := backup.SnapshotAndMirror(opts.StateDir, opts.Manifest, at); err != nil {
-		werr := fmt.Errorf("snapshot/mirror: %w", err)
-		if opts.Warn != nil {
-			opts.Warn("warning: " + werr.Error())
-			return nil
-		}
-		return &WarningError{Err: werr}
+		warns = append(warns, fmt.Errorf("snapshot/mirror: %w", err))
 	}
-	return nil
+	if !opts.SkipRetention {
+		if _, err := ApplyRetention(opts.StateDir, at); err != nil {
+			warns = append(warns, fmt.Errorf("cleanup of old backups: %w", err))
+		}
+	}
+	if len(warns) == 0 {
+		return nil
+	}
+	if opts.Warn != nil {
+		for _, w := range warns {
+			opts.Warn("warning: " + w.Error())
+		}
+		return nil
+	}
+	return &WarningError{Err: errors.Join(warns...)}
 }
 
-func appendApplyHistory(stateDir string, manifest config.Manifest, p plan.Plan, at time.Time, applyErr error) error {
-	hash, err := state.ManifestHash(manifest)
+func appendApplyHistory(opts FinalizeOptions, p plan.Plan, at time.Time, applyErr error) error {
+	hash, err := state.ManifestHash(opts.Manifest)
 	if err != nil {
 		return fmt.Errorf("history manifest hash: %w", err)
 	}
-	entry := state.NewHistoryEntry(p, hash, at, applyErr)
-	if _, err := state.AppendHistory(stateDir, entry, at); err != nil {
+	kind := opts.Kind
+	if kind == "" {
+		kind = state.HistoryKindApply
+	}
+	entry := state.NewHistoryEntry(p, hash, at, applyErr).WithKind(kind)
+	entry.GenerationID = opts.GenerationID
+	if _, err := state.AppendHistory(opts.StateDir, entry, at); err != nil {
 		return fmt.Errorf("persist history: %w", err)
 	}
 	return nil
@@ -118,11 +154,13 @@ func mergeOwnedFiles(opts FinalizeOptions) error {
 	// Record what this (possibly partial) apply wrote, so the next plan does
 	// not mistake our own writes for local edits.
 	hashes := state.RecordAppliedHashes(prev.AppliedHashes, opts.SucceededFileTargets, owned)
-	if sameStringSlice(prev.OwnedFiles, owned) && maps.Equal(prev.AppliedHashes, hashes) {
+	confirmed := prev.RemovalsConfirmed || opts.RemovalsConfirmed
+	if sameStringSlice(prev.OwnedFiles, owned) && maps.Equal(prev.AppliedHashes, hashes) && confirmed == prev.RemovalsConfirmed {
 		return nil
 	}
 	prev.OwnedFiles = owned
 	prev.AppliedHashes = hashes
+	prev.RemovalsConfirmed = confirmed
 	if err := state.WriteJSONAtomic(paths.LockFile(opts.StateDir), prev); err != nil {
 		return fmt.Errorf("write lock owned_files: %w", err)
 	}
@@ -166,7 +204,7 @@ func persistApplyState(stateDir, configDir string, manifest config.Manifest, p p
 		if err := generation.SetCurrent(stateDir, generationID); err != nil {
 			return fmt.Errorf("set current generation: %w", err)
 		}
-		_ = generation.Prune(stateDir, generation.DefaultKeep)
+		_ = generation.Prune(stateDir, RetainGenerations)
 	}
 	return nil
 }

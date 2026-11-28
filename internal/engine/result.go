@@ -1,6 +1,9 @@
 package engine
 
-import "github.com/chasebank87/PourOver/internal/plan"
+import (
+	"github.com/chasebank87/PourOver/internal/exec"
+	"github.com/chasebank87/PourOver/internal/plan"
+)
 
 // ApplyResult summarizes the outcome of a reconcile apply run.
 type ApplyResult struct {
@@ -12,6 +15,11 @@ type ApplyResult struct {
 	TemplatePaths                                                                                                []string // absolute paths successfully template-written
 	UnlinkedPaths                                                                                                []string // absolute paths successfully unlinked
 	Renames, Skipped, Failures                                                                                   int
+	// Backups lists every file backup made during apply (replaced files,
+	// directories moved aside, pruned files), in order. Each one was also
+	// reported as a "backed up <target> -> <path>" progress line and
+	// recorded in the backups index (see ListFileBackups).
+	Backups []exec.FileBackup
 }
 
 // SucceededFileTargets returns absolute paths written by link/managed/template phases.

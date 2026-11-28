@@ -122,7 +122,7 @@ func (m ConfigModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case configStatusMsg:
 		m.loading = false
 		if msg.err != nil {
-			m.err = msg.err.Error()
+			m.err = friendlyErr(msg.err)
 			return m, nil
 		}
 		m.err = ""
@@ -132,7 +132,7 @@ func (m ConfigModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case configActionDoneMsg:
 		m.busy = false
 		if msg.err != nil {
-			m.err = msg.err.Error()
+			m.err = friendlyErr(msg.err)
 			m.statusLine = ""
 			return m, nil
 		}

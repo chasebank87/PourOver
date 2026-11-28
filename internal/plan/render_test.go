@@ -3,6 +3,7 @@ package plan
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -98,4 +99,29 @@ func readGolden(t *testing.T, name string) string {
 
 func diffLines(got, want string) string {
 	return "got:\n" + got + "\nwant:\n" + want
+}
+
+func TestRenderText_AbbreviatesHomeJSONKeepsAbsolute(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	p := Plan{Actions: []Action{
+		{Type: ActionLinkCreate, Name: filepath.Join(home, ".config", "nvim"), Source: filepath.Join(home, ".pourover", "config", "nvim")},
+		{Type: ActionManagedCopy, Name: filepath.Join(home, ".zshrc"), Source: "config/zshrc"},
+		{Type: ActionFileUnlink, Name: filepath.Join(home, ".old")},
+		{Type: ActionFilePrune, Name: "/etc/other"},
+	}}
+	want := "create file ~/.config/nvim <- ~/.pourover/config/nvim\n" +
+		"managed copy ~/.zshrc <- config/zshrc\n" +
+		"unlink ~/.old\n" +
+		"prune file /etc/other\n"
+	if got := RenderText(p); got != want {
+		t.Fatalf("RenderText() = %q, want %q", got, want)
+	}
+	data, err := RenderJSON(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), filepath.Join(home, ".zshrc")) || strings.Contains(string(data), "~/") {
+		t.Fatalf("JSON must keep absolute paths:\n%s", data)
+	}
 }

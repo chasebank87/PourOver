@@ -1,6 +1,8 @@
 package exec
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,7 +43,7 @@ func TestApplyFileLinks_CreateAndUpdate(t *testing.T) {
 		{Type: plan.ActionLinkUpdate, Name: updateTgt, Source: "b"},
 	}}
 
-	paths, err := ApplyFileLinks(p, FileApplyOptions{ConfigDir: configDir}, nil)
+	paths, err := ApplyFileLinks(context.Background(), p, FileApplyOptions{ConfigDir: configDir}, nil)
 	if err != nil {
 		t.Fatalf("ApplyFileLinks: %v", err)
 	}
@@ -82,7 +84,7 @@ func TestApplyFileLinks_OverwritesRegularFile(t *testing.T) {
 	p := plan.Plan{Actions: []plan.Action{
 		{Type: plan.ActionLinkCreate, Name: tgt, Source: "a"},
 	}}
-	if _, err := ApplyFileLinks(p, FileApplyOptions{ConfigDir: configDir}, nil); err != nil {
+	if _, err := ApplyFileLinks(context.Background(), p, FileApplyOptions{ConfigDir: configDir}, nil); err != nil {
 		t.Fatalf("ApplyFileLinks: %v", err)
 	}
 	got, err := os.ReadFile(tgt)
@@ -109,7 +111,7 @@ func TestApplyFileLinks_ContinuesAfterFailure(t *testing.T) {
 		{Type: plan.ActionLinkCreate, Name: dirBlocked, Source: "ok"},
 		{Type: plan.ActionLinkCreate, Name: okTgt, Source: "ok"},
 	}}
-	paths, err := ApplyFileLinks(p, FileApplyOptions{ConfigDir: configDir}, nil)
+	paths, err := ApplyFileLinks(context.Background(), p, FileApplyOptions{ConfigDir: configDir}, nil)
 	if err == nil {
 		t.Fatal("expected error for directory target")
 	}
@@ -153,7 +155,7 @@ func TestApplyManagedCopies_CreatesAndOverwrites(t *testing.T) {
 		{Type: plan.ActionManagedCopy, Name: overwriteTgt, Source: "config/b.conf"},
 	}}
 
-	paths, err := ApplyManagedCopies(p, FileApplyOptions{ConfigDir: configDir}, nil)
+	paths, err := ApplyManagedCopies(context.Background(), p, FileApplyOptions{ConfigDir: configDir}, nil)
 	if err != nil {
 		t.Fatalf("ApplyManagedCopies: %v", err)
 	}
@@ -198,7 +200,7 @@ func TestApplyManagedCopies_ReplacesSymlinkWithFile(t *testing.T) {
 	p := plan.Plan{Actions: []plan.Action{
 		{Type: plan.ActionManagedCopy, Name: tgt, Source: "src.txt"},
 	}}
-	paths, err := ApplyManagedCopies(p, FileApplyOptions{ConfigDir: configDir}, nil)
+	paths, err := ApplyManagedCopies(context.Background(), p, FileApplyOptions{ConfigDir: configDir}, nil)
 	if err != nil {
 		t.Fatalf("ApplyManagedCopies: %v", err)
 	}
@@ -242,7 +244,7 @@ func TestApplyManagedCopies_ContinuesAfterFailure(t *testing.T) {
 		{Type: plan.ActionManagedCopy, Name: dirTgt, Source: "ok.txt"},
 		{Type: plan.ActionManagedCopy, Name: okTgt, Source: "ok.txt"},
 	}}
-	paths, err := ApplyManagedCopies(p, FileApplyOptions{ConfigDir: configDir}, nil)
+	paths, err := ApplyManagedCopies(context.Background(), p, FileApplyOptions{ConfigDir: configDir}, nil)
 	if err == nil {
 		t.Fatal("expected error for directory target")
 	}
@@ -274,7 +276,7 @@ func TestApplyFileUnlinks_RemovesSymlinkAndFile(t *testing.T) {
 		{Type: plan.ActionFileUnlink, Name: linkPath},
 		{Type: plan.ActionFormulaInstall, Name: "fzf"},
 	}}
-	paths, err := ApplyFileUnlinks(p, nil)
+	paths, err := ApplyFileUnlinks(context.Background(), p, nil)
 	if err != nil {
 		t.Fatalf("ApplyFileUnlinks: %v", err)
 	}
@@ -307,7 +309,7 @@ func TestApplyFileUnlinks_RefusesDirectory(t *testing.T) {
 		{Type: plan.ActionFileUnlink, Name: dirPath},
 		{Type: plan.ActionFileUnlink, Name: okFile},
 	}}
-	paths, err := ApplyFileUnlinks(p, nil)
+	paths, err := ApplyFileUnlinks(context.Background(), p, nil)
 	if err == nil {
 		t.Fatal("expected error refusing directory unlink")
 	}
@@ -345,7 +347,7 @@ func TestApplyFileLinks_ReplaceBacksUpThenWrites(t *testing.T) {
 	p := plan.Plan{Actions: []plan.Action{
 		{Type: plan.ActionLinkReplace, Name: tgt, Source: "zshrc"},
 	}}
-	paths, err := ApplyFileLinks(p, FileApplyOptions{
+	paths, err := ApplyFileLinks(context.Background(), p, FileApplyOptions{
 		ConfigDir: configDir,
 		StateDir:  stateDir,
 		Now:       func() time.Time { return at },
@@ -401,7 +403,7 @@ func TestApplyFileLinks_MaterializesDirectorySymlinkRoot(t *testing.T) {
 	p := plan.Plan{Actions: []plan.Action{
 		{Type: plan.ActionLinkUpdate, Name: target, Source: "nvim/init.lua"},
 	}}
-	paths, err := ApplyFileLinks(p, FileApplyOptions{ConfigDir: configDir}, nil)
+	paths, err := ApplyFileLinks(context.Background(), p, FileApplyOptions{ConfigDir: configDir}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -452,7 +454,7 @@ func TestApplyManagedCopies_BackupUnexpectedDirectory(t *testing.T) {
 	p := plan.Plan{Actions: []plan.Action{
 		{Type: plan.ActionManagedCopy, Name: tgt, Source: "foo.conf", Kind: "backup"},
 	}}
-	paths, err := ApplyManagedCopies(p, FileApplyOptions{
+	paths, err := ApplyManagedCopies(context.Background(), p, FileApplyOptions{
 		ConfigDir:   configDir,
 		StateDir:    stateDir,
 		FileReplace: config.FileReplaceBackup,
@@ -513,7 +515,7 @@ func TestApplyFilePrunes_ByMode(t *testing.T) {
 			}
 			return false
 		}
-		removed, err := ApplyFilePrunes(p, config.FilesModeSafe, confirm, nil, "")
+		removed, err := ApplyFilePrunes(context.Background(), p, config.FilesModeSafe, confirm, nil, FileApplyOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -538,7 +540,7 @@ func TestApplyFilePrunes_ByMode(t *testing.T) {
 			gotPaths = append([]string(nil), paths...)
 			return true
 		}
-		removed, err := ApplyFilePrunes(p, config.FilesModeSafe, confirm, nil, "")
+		removed, err := ApplyFilePrunes(context.Background(), p, config.FilesModeSafe, confirm, nil, FileApplyOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -563,7 +565,7 @@ func TestApplyFilePrunes_ByMode(t *testing.T) {
 			prompted = true
 			return false
 		}
-		removed, err := ApplyFilePrunes(p, config.FilesModeStrict, confirm, nil, "")
+		removed, err := ApplyFilePrunes(context.Background(), p, config.FilesModeStrict, confirm, nil, FileApplyOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -585,7 +587,7 @@ func TestApplyFilePrunes_ByMode(t *testing.T) {
 			prompted = true
 			return true
 		}
-		removed, err := ApplyFilePrunes(p, config.FilesModeNonDestructive, confirm, nil, "")
+		removed, err := ApplyFilePrunes(context.Background(), p, config.FilesModeNonDestructive, confirm, nil, FileApplyOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -607,7 +609,7 @@ func TestApplyFilePrunes_ByMode(t *testing.T) {
 			prompted = true
 			return true
 		}
-		removed, err := ApplyFilePrunes(onlyInstall, config.FilesModeSafe, confirm, nil, "")
+		removed, err := ApplyFilePrunes(context.Background(), onlyInstall, config.FilesModeSafe, confirm, nil, FileApplyOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -648,7 +650,7 @@ func TestApplyTemplateWrites_CreatesAndUpdates(t *testing.T) {
 		{Type: plan.ActionTemplateWrite, Name: createTgt, Source: "host.tmpl", Value: "--- ignore me\n"},
 		{Type: plan.ActionTemplateWrite, Name: updateTgt, Source: "host.tmpl", Value: "diff junk"},
 	}}
-	paths, err := ApplyTemplateWrites(p, FileApplyOptions{ConfigDir: configDir}, nil)
+	paths, err := ApplyTemplateWrites(context.Background(), p, FileApplyOptions{ConfigDir: configDir}, nil)
 	if err != nil {
 		t.Fatalf("ApplyTemplateWrites: %v", err)
 	}
@@ -677,7 +679,7 @@ func TestApplyTemplateWrites_IgnoresActionValueDiff(t *testing.T) {
 	p := plan.Plan{Actions: []plan.Action{
 		{Type: plan.ActionTemplateWrite, Name: tgt, Source: "plain.tmpl", Value: "this-is-a-diff-not-content"},
 	}}
-	if _, err := ApplyTemplateWrites(p, FileApplyOptions{ConfigDir: configDir}, nil); err != nil {
+	if _, err := ApplyTemplateWrites(context.Background(), p, FileApplyOptions{ConfigDir: configDir}, nil); err != nil {
 		t.Fatalf("ApplyTemplateWrites: %v", err)
 	}
 	got, err := os.ReadFile(tgt)
@@ -706,7 +708,7 @@ func TestApplyTemplateWrites_ContinuesAfterFailure(t *testing.T) {
 		{Type: plan.ActionTemplateWrite, Name: dirTgt, Source: "ok.tmpl"},
 		{Type: plan.ActionTemplateWrite, Name: okTgt, Source: "ok.tmpl"},
 	}}
-	paths, err := ApplyTemplateWrites(p, FileApplyOptions{ConfigDir: configDir}, nil)
+	paths, err := ApplyTemplateWrites(context.Background(), p, FileApplyOptions{ConfigDir: configDir}, nil)
 	if err == nil {
 		t.Fatal("expected error for directory target")
 	}
@@ -742,7 +744,7 @@ func TestApplyTemplateWrites_BackupUnexpectedDirectory(t *testing.T) {
 	p := plan.Plan{Actions: []plan.Action{
 		{Type: plan.ActionTemplateWrite, Name: tgt, Source: "foo.tmpl", Kind: "backup"},
 	}}
-	paths, err := ApplyTemplateWrites(p, FileApplyOptions{
+	paths, err := ApplyTemplateWrites(context.Background(), p, FileApplyOptions{
 		ConfigDir:   configDir,
 		StateDir:    stateDir,
 		FileReplace: config.FileReplaceBackup,
@@ -802,7 +804,7 @@ func TestApplyFileLinks_FollowsUserSymlinkedDir(t *testing.T) {
 	p := plan.Plan{Actions: []plan.Action{
 		{Type: plan.ActionLinkUpdate, Name: target, Source: "nvim/init.lua"},
 	}}
-	if _, err := ApplyFileLinks(p, FileApplyOptions{ConfigDir: configDir, StateDir: filepath.Join(root, "state")}, nil); err != nil {
+	if _, err := ApplyFileLinks(context.Background(), p, FileApplyOptions{ConfigDir: configDir, StateDir: filepath.Join(root, "state")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Lstat(link)
@@ -997,7 +999,7 @@ func TestApplyManagedCopies_BackupReplaceKeepsTargetAndMode(t *testing.T) {
 	p := plan.Plan{Actions: []plan.Action{
 		{Type: plan.ActionManagedCopy, Name: target, Value: hash, Kind: "0600", Backup: true},
 	}}
-	if _, err := ApplyManagedCopies(p, FileApplyOptions{
+	if _, err := ApplyManagedCopies(context.Background(), p, FileApplyOptions{
 		StateDir:     stateDir,
 		GenerationID: genID,
 		FileReplace:  config.FileReplaceBackup,
@@ -1034,7 +1036,7 @@ func TestApplyFileLinks_LocalEditsBackedUpRegardlessOfPolicy(t *testing.T) {
 	p := plan.Plan{Actions: []plan.Action{
 		{Type: plan.ActionLinkUpdate, Name: target, Value: hash, Kind: "0644", Backup: true, LocalEdits: true},
 	}}
-	if _, err := ApplyFileLinks(p, FileApplyOptions{
+	if _, err := ApplyFileLinks(context.Background(), p, FileApplyOptions{
 		StateDir:     stateDir,
 		GenerationID: genID,
 		FileReplace:  config.FileReplaceError,
@@ -1067,7 +1069,7 @@ func TestApplyManagedCopies_ModeOnlyChmodsInPlace(t *testing.T) {
 	p := plan.Plan{Actions: []plan.Action{
 		{Type: plan.ActionManagedCopy, Name: target, Value: hash, Kind: "0600", ModeOnly: true},
 	}}
-	if _, err := ApplyManagedCopies(p, FileApplyOptions{
+	if _, err := ApplyManagedCopies(context.Background(), p, FileApplyOptions{
 		StateDir:     stateDir,
 		GenerationID: genID,
 		FileReplace:  config.FileReplaceBackup,
@@ -1097,7 +1099,7 @@ func TestApplyTemplateWrites_InheritsSourceMode(t *testing.T) {
 	p := plan.Plan{Actions: []plan.Action{
 		{Type: plan.ActionTemplateWrite, Name: target, Source: "secret.tmpl"},
 	}}
-	if _, err := ApplyTemplateWrites(p, FileApplyOptions{ConfigDir: configDir}, nil); err != nil {
+	if _, err := ApplyTemplateWrites(context.Background(), p, FileApplyOptions{ConfigDir: configDir}, nil); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(target)
@@ -1117,7 +1119,7 @@ func TestApplyFilePrunes_BacksUpRegularFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := plan.Plan{Actions: []plan.Action{{Type: plan.ActionFilePrune, Name: target}}}
-	removed, err := ApplyFilePrunes(p, config.FilesModeStrict, nil, nil, stateDir)
+	removed, err := ApplyFilePrunes(context.Background(), p, config.FilesModeStrict, nil, nil, FileApplyOptions{StateDir: stateDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1139,5 +1141,251 @@ func TestApplyFilePrunes_BacksUpRegularFiles(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(found[0]); string(b) != "local edits" {
 		t.Fatalf("backup content = %q", b)
+	}
+}
+
+func TestBackupCopy_NeverSharesInode(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	target := filepath.Join(root, "home", ".zshrc")
+	writeFileMode(t, target, "old\n", 0o644)
+	dest, err := BackupCopy(stateDir, target, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ti, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bi, err := os.Stat(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(ti, bi) {
+		t.Fatal("backup shares an inode with the live file")
+	}
+	// An in-place write to the live file must not reach the backup.
+	if err := os.WriteFile(target, []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dest); string(got) != "old\n" {
+		t.Fatalf("backup = %q, want old", got)
+	}
+}
+
+// genBlob stores data as a blob of generation genID and returns its hash.
+func genBlob(t *testing.T, stateDir, genID, data string) string {
+	t.Helper()
+	hash := generation.HashBytes([]byte(data))
+	writeFileMode(t, generation.BlobPath(stateDir, genID, hash), data, 0o644)
+	return hash
+}
+
+// backupRecorder collects progress lines and OnBackup events.
+type backupRecorder struct {
+	lines   []string
+	backups []FileBackup
+}
+
+func (r *backupRecorder) progress(line string)  { r.lines = append(r.lines, line) }
+func (r *backupRecorder) onBackup(b FileBackup) { r.backups = append(r.backups, b) }
+
+func (r *backupRecorder) backupLines() []string {
+	var out []string
+	for _, l := range r.lines {
+		if strings.HasPrefix(l, BackupProgressPrefix) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func TestApplyFiles_WriteTimeBackupRules(t *testing.T) {
+	at := time.Date(2026, 11, 28, 18, 33, 53, 0, time.UTC)
+	cases := []struct {
+		name        string
+		live        string // "" = missing
+		appliedHash func(newHash, liveHash string) string
+		modeOnly    bool
+		wantBackup  bool
+	}{
+		// First apply over an existing ~/.zshrc: no record, plan not flagged.
+		{"existing file, no recorded hash", "user zshrc\n", func(_, _ string) string { return "" }, false, true},
+		// Live file is exactly what PourOver last wrote: safe to replace.
+		{"live matches recorded hash", "pourover v1\n", func(_, live string) string { return live }, false, false},
+		// Planned when live matched the record; edited before the write (TOCTOU).
+		{"edited after planning", "edited after plan\n", func(_, _ string) string { return generation.HashBytes([]byte("pourover v1\n")) }, false, true},
+		// Mode-only action whose bytes changed after planning.
+		{"mode-only, bytes changed", "edited after plan\n", func(n, _ string) string { return n }, true, true},
+		{"missing target", "", func(_, _ string) string { return "" }, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			stateDir := filepath.Join(root, "state")
+			hash := genBlob(t, stateDir, "g1", "pourover v2\n")
+			target := filepath.Join(root, "home", ".zshrc")
+			liveHash := ""
+			if tc.live != "" {
+				writeFileMode(t, target, tc.live, 0o644)
+				liveHash = generation.HashBytes([]byte(tc.live))
+			}
+			p := plan.Plan{Actions: []plan.Action{{
+				Type: plan.ActionLinkUpdate, Name: target, Value: hash, Kind: "0600",
+				ModeOnly: tc.modeOnly, AppliedHash: tc.appliedHash(hash, liveHash),
+			}}}
+			var rec backupRecorder
+			written, err := ApplyFileLinks(context.Background(), p, FileApplyOptions{
+				StateDir: stateDir, GenerationID: "g1", FileReplace: config.FileReplaceError,
+				Now: func() time.Time { return at }, OnBackup: rec.onBackup,
+			}, rec.progress)
+			if err != nil || len(written) != 1 {
+				t.Fatalf("written=%v err=%v", written, err)
+			}
+			if got, _ := os.ReadFile(target); string(got) != "pourover v2\n" {
+				t.Fatalf("target = %q", got)
+			}
+			bpath := wantBackupPath(stateDir, at, target)
+			got, err := os.ReadFile(bpath)
+			if tc.wantBackup {
+				if err != nil || string(got) != tc.live {
+					t.Fatalf("backup = %q err=%v, want %q", got, err, tc.live)
+				}
+				wantLine := fmt.Sprintf("backed up %s -> %s", target, bpath)
+				if lines := rec.backupLines(); len(lines) != 1 || lines[0] != wantLine {
+					t.Fatalf("backup lines = %q, want %q", lines, wantLine)
+				}
+				if len(rec.backups) != 1 || rec.backups[0] != (FileBackup{Target: target, Path: bpath}) {
+					t.Fatalf("OnBackup = %+v", rec.backups)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("unexpected backup %s = %q", bpath, got)
+			}
+			if len(rec.backupLines()) != 0 || len(rec.backups) != 0 {
+				t.Fatalf("unexpected backup reports: %q %+v", rec.lines, rec.backups)
+			}
+		})
+	}
+}
+
+func TestApplyFiles_NoStateDirSkipsImplicitBackup(t *testing.T) {
+	root := t.TempDir()
+	configDir := filepath.Join(root, "cfg")
+	writeFileMode(t, filepath.Join(configDir, "zshrc"), "new\n", 0o644)
+	target := filepath.Join(root, "home", ".zshrc")
+	writeFileMode(t, target, "user\n", 0o644)
+	p := plan.Plan{Actions: []plan.Action{{Type: plan.ActionManagedCopy, Name: target, Source: "zshrc"}}}
+	if _, err := ApplyManagedCopies(context.Background(), p, FileApplyOptions{ConfigDir: configDir}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "new\n" {
+		t.Fatalf("target = %q", got)
+	}
+}
+
+func TestApplyFiles_StopWhenCancelled(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	hash := genBlob(t, stateDir, "g1", "x\n")
+	a := filepath.Join(root, "home", "a")
+	b := filepath.Join(root, "home", "b")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	opts := FileApplyOptions{StateDir: stateDir, GenerationID: "g1"}
+	// Cancel after the first action is reported: the second must not run.
+	progress := func(line string) {
+		if strings.HasPrefix(line, "create file") {
+			cancel()
+		}
+	}
+	links := plan.Plan{Actions: []plan.Action{
+		{Type: plan.ActionLinkCreate, Name: a, Value: hash},
+		{Type: plan.ActionLinkCreate, Name: b, Value: hash},
+	}}
+	written, err := ApplyFileLinks(ctx, links, opts, progress)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if len(written) != 1 || written[0] != a {
+		t.Fatalf("written = %v, want only %s", written, a)
+	}
+	if _, err := os.Lstat(b); !os.IsNotExist(err) {
+		t.Fatalf("second target written after cancel: %v", err)
+	}
+
+	// Already-cancelled ctx: every phase stops before its first item.
+	for name, run := range map[string]func() ([]string, error){
+		"managed": func() ([]string, error) {
+			return ApplyManagedCopies(ctx, plan.Plan{Actions: []plan.Action{{Type: plan.ActionManagedCopy, Name: b, Value: hash}}}, opts, nil)
+		},
+		"template": func() ([]string, error) {
+			return ApplyTemplateWrites(ctx, plan.Plan{Actions: []plan.Action{{Type: plan.ActionTemplateWrite, Name: b, Value: hash}}}, opts, nil)
+		},
+		"unlink": func() ([]string, error) {
+			return ApplyFileUnlinks(ctx, plan.Plan{Actions: []plan.Action{{Type: plan.ActionFileUnlink, Name: a}}}, nil)
+		},
+		"prune": func() ([]string, error) {
+			return ApplyFilePrunes(ctx, plan.Plan{Actions: []plan.Action{{Type: plan.ActionFilePrune, Name: a}}}, config.FilesModeStrict, nil, nil, opts)
+		},
+	} {
+		got, err := run()
+		if !errors.Is(err, context.Canceled) || len(got) != 0 {
+			t.Fatalf("%s: got=%v err=%v, want nothing and context.Canceled", name, got, err)
+		}
+	}
+	if _, err := os.Lstat(a); err != nil {
+		t.Fatalf("cancelled unlink/prune touched %s: %v", a, err)
+	}
+	if _, err := os.Lstat(b); !os.IsNotExist(err) {
+		t.Fatalf("cancelled write created %s", b)
+	}
+}
+
+func TestApplyFilePrunes_ReportsBackup(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	target := filepath.Join(root, "home", ".old")
+	writeFileMode(t, target, "keep me\n", 0o644)
+	at := time.Date(2026, 11, 28, 1, 2, 3, 4, time.UTC)
+	var rec backupRecorder
+	p := plan.Plan{Actions: []plan.Action{{Type: plan.ActionFilePrune, Name: target}}}
+	if _, err := ApplyFilePrunes(context.Background(), p, config.FilesModeStrict, nil, rec.progress, FileApplyOptions{
+		StateDir: stateDir, Now: func() time.Time { return at }, OnBackup: rec.onBackup,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bpath := wantBackupPath(stateDir, at, target)
+	if got, err := os.ReadFile(bpath); err != nil || string(got) != "keep me\n" {
+		t.Fatalf("backup = %q err=%v", got, err)
+	}
+	if lines := rec.backupLines(); len(lines) != 1 || lines[0] != "backed up "+target+" -> "+bpath {
+		t.Fatalf("lines = %q", rec.lines)
+	}
+	if len(rec.backups) != 1 || rec.backups[0].Path != bpath {
+		t.Fatalf("OnBackup = %+v", rec.backups)
+	}
+}
+
+func TestApplyManagedCopies_ReportsDirectoryBackup(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	hash := genBlob(t, stateDir, "g1", "x\n")
+	target := filepath.Join(root, "home", "dir")
+	writeFileMode(t, filepath.Join(target, "inner"), "inner\n", 0o644)
+	var rec backupRecorder
+	p := plan.Plan{Actions: []plan.Action{{Type: plan.ActionManagedCopy, Name: target, Value: hash, Backup: true}}}
+	if _, err := ApplyManagedCopies(context.Background(), p, FileApplyOptions{
+		StateDir: stateDir, GenerationID: "g1", OnBackup: rec.onBackup,
+	}, rec.progress); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.backups) != 1 || rec.backups[0].Target != target {
+		t.Fatalf("OnBackup = %+v", rec.backups)
+	}
+	if got, err := os.ReadFile(filepath.Join(rec.backups[0].Path, "inner")); err != nil || string(got) != "inner\n" {
+		t.Fatalf("dir backup inner = %q err=%v", got, err)
 	}
 }
