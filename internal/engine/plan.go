@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -365,7 +366,7 @@ func buildPlanGeneration(stateDir, configDir string, m config.Manifest, at time.
 	// Reuse a stored copy only when it still holds every blob the fresh
 	// build references; else store the fresh generation, so apply never
 	// activates a generation with missing frozen content.
-	if cur, err := generation.Current(stateDir); err == nil && cur != "" && generation.ContentKey(cur) == generation.ContentKey(id) && hasFreshBlobs(stateDir, cur, tmp, res.Manifest) {
+	if cur, err := generation.Current(stateDir); err == nil && cur != "" && generation.ContentKey(cur) == generation.ContentKey(id) && hasFreshBlobs(stateDir, cur, res.Manifest) {
 		if man, err := generation.Load(stateDir, cur); err == nil {
 			return man, nil
 		}
@@ -373,7 +374,7 @@ func buildPlanGeneration(stateDir, configDir string, m config.Manifest, at time.
 	dest := generation.Dir(stateDir, id)
 	if _, err := os.Stat(dest); err == nil {
 		// Same timestamp and same content: the stored copy is identical.
-		if hasFreshBlobs(stateDir, id, tmp, res.Manifest) {
+		if hasFreshBlobs(stateDir, id, res.Manifest) {
 			if man, err := generation.Load(stateDir, id); err == nil {
 				return man, nil
 			}
@@ -391,16 +392,58 @@ func buildPlanGeneration(stateDir, configDir string, m config.Manifest, at time.
 	return res.Manifest, nil
 }
 
-// blobVerifyMaxBytes is the largest blob whose content hasFreshBlobs
-// hashes; larger blobs are checked by type and size only.
-const blobVerifyMaxBytes = 1 << 20
-
 // hasFreshBlobs reports whether stored generation id holds every blob that
-// fresh (built under freshStateDir) references, each a regular file of the
-// fresh blob's size and, when small, with the expected hash.
-func hasFreshBlobs(stateDir, id, freshStateDir string, fresh generation.Manifest) bool {
+// fresh references, each a regular file whose content hashes to its name.
+func hasFreshBlobs(stateDir, id string, fresh generation.Manifest) bool {
+	return generationBlobError(stateDir, id, fresh.Files, "") == nil
+}
+
+// blobState is what checkBlob found.
+type blobState int
+
+const (
+	blobGood    blobState = iota
+	blobMissing           // absent, not a regular file, or unreadable
+	blobDamaged           // a regular file whose content does not hash to its name
+)
+
+// checkBlob checks the blob at path the way apply reads it (symlinks
+// followed): a regular file whose SHA-256 is hash. The whole file is hashed,
+// streamed: a truncated or altered blob must fail before any package or
+// defaults action runs, not halfway through an apply.
+func checkBlob(path, hash string) blobState {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return blobMissing
+	}
+	got, err := generation.HashFile(path)
+	if err != nil {
+		return blobMissing
+	}
+	if got != hash {
+		return blobDamaged
+	}
+	return blobGood
+}
+
+// Hints for the incomplete/damaged generation error: a historical
+// generation (rollback, doctor's default rollback target) cannot be rebuilt,
+// so the user picks another one; the current config's generation is rebuilt.
+const (
+	blobHintHistorical = "pick another generation: pourover generations list"
+	blobHintCurrent    = "run pourover build"
+	// blobHintApply is for Apply's own preflight, which does not know
+	// whether its plan came from rollback or the current config.
+	blobHintApply = "pick another generation or run pourover build"
+)
+
+// generationBlobError checks the blob of every entry in files (each hash
+// once) in stored generation id and returns the error for the first that is
+// missing or damaged (see incompleteGenerationError), or nil when all are
+// good. hint is the parenthesized advice.
+func generationBlobError(stateDir, id string, files []generation.FileEntry, hint string) error {
 	checked := map[string]struct{}{}
-	for _, f := range fresh.Files {
+	for _, f := range files {
 		if f.Hash == "" {
 			continue
 		}
@@ -408,56 +451,19 @@ func hasFreshBlobs(stateDir, id, freshStateDir string, fresh generation.Manifest
 			continue
 		}
 		checked[f.Hash] = struct{}{}
-		want, err := os.Stat(generation.BlobPath(freshStateDir, fresh.ID, f.Hash))
-		if err != nil {
-			return false
-		}
-		if !blobOK(generation.BlobPath(stateDir, id, f.Hash), f.Hash, want.Size()) {
-			return false
+		switch checkBlob(generation.BlobPath(stateDir, id, f.Hash), f.Hash) {
+		case blobMissing:
+			return incompleteGenerationError(id, f.Target, false, hint)
+		case blobDamaged:
+			return incompleteGenerationError(id, f.Target, true, hint)
 		}
 	}
-	return true
+	return nil
 }
 
-// blobOK reports whether the blob at path can be applied: a regular file
-// (symlinks followed, as apply opens it). With size >= 0 it must also have
-// that size and, when at most blobVerifyMaxBytes, hash to hash.
-func blobOK(path, hash string, size int64) bool {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return false
-	}
-	if size < 0 {
-		return true
-	}
-	if info.Size() != size {
-		return false
-	}
-	if size > blobVerifyMaxBytes {
-		return true
-	}
-	got, err := generation.HashFile(path)
-	return err == nil && got == hash
-}
-
-// missingGenerationBlob returns the target of the first entry in files
-// whose blob is missing from stored generation id (or is not a regular
-// file), or "" when every blob is there.
-func missingGenerationBlob(stateDir, id string, files []generation.FileEntry) string {
-	for _, f := range files {
-		if f.Hash == "" {
-			continue
-		}
-		if !blobOK(generation.BlobPath(stateDir, id, f.Hash), f.Hash, -1) {
-			return f.Target
-		}
-	}
-	return ""
-}
-
-// missingPlanBlob is missingGenerationBlob for the file writes in p (the
-// only blobs an apply of p reads).
-func missingPlanBlob(stateDir, id string, p plan.Plan) string {
+// planBlobError is generationBlobError for the file writes in p (the only
+// blobs an apply of p reads).
+func planBlobError(stateDir, id string, p plan.Plan, hint string) error {
 	var files []generation.FileEntry
 	for _, a := range p.Actions {
 		switch a.Type {
@@ -465,13 +471,20 @@ func missingPlanBlob(stateDir, id string, p plan.Plan) string {
 			files = append(files, generation.FileEntry{Target: a.Name, Hash: a.Value})
 		}
 	}
-	return missingGenerationBlob(stateDir, id, files)
+	return generationBlobError(stateDir, id, files, hint)
 }
 
-// incompleteGenerationError reports a stored generation missing the frozen
-// content for target.
-func incompleteGenerationError(id, target string) error {
-	return fmt.Errorf("generation %s is incomplete: missing frozen content for %s (run pourover build or pick another generation)", id, tildePath(target))
+// incompleteGenerationError reports a stored generation whose frozen content
+// for target is missing or (damaged) does not match its hash.
+func incompleteGenerationError(id, target string, damaged bool, hint string) error {
+	msg := fmt.Sprintf("generation %s is incomplete: missing frozen content for %s", id, tildePath(target))
+	if damaged {
+		msg = fmt.Sprintf("generation %s is damaged: frozen content for %s does not match its hash", id, tildePath(target))
+	}
+	if hint != "" {
+		msg += " (" + hint + ")"
+	}
+	return errors.New(msg)
 }
 
 // tildePath shows path under $HOME as ~/...
@@ -494,7 +507,10 @@ type generationPlanInput struct {
 	gen generation.Manifest
 	// stored is true when gen is a stored generation (not a discarded
 	// preview build): its file blobs must exist for the plan to apply.
-	stored                 bool
+	stored bool
+	// historical is true for a generation other than the current config's
+	// (rollback): it cannot be rebuilt, which the blob error's hint says.
+	historical             bool
 	configDir              string
 	stateDir               string
 	runner                 discovery.Runner
@@ -513,6 +529,36 @@ func planGeneration(ctx context.Context, in generationPlanInput) (PlanResult, er
 		defaultsRunner = discovery.NewExecDefaultsRunner()
 	}
 	masRunner := in.masRunner
+
+	lock, err := state.LoadLock(in.stateDir)
+	if err != nil {
+		return PlanResult{}, fmt.Errorf("load lock: %w", err)
+	}
+	// Only a fully successful apply writes applied_at (state.PersistApplyState);
+	// a partial apply's lock.json carries owned_files alone.
+	firstApply := lock.AppliedAt == ""
+
+	// Files are planned first: a stored generation whose frozen content the
+	// file writes need is missing or damaged fails here, before any package,
+	// mas or defaults discovery runs (and so long before any action).
+	replaceMode := policy.ResolveFileReplace(string(gen.Policy.FileReplace))
+	genStatuses, err := generation.DiscoverFiles(gen.Files, generation.DiscoverOptions{ConfigDir: in.configDir, StateDir: in.stateDir})
+	if err != nil {
+		return PlanResult{}, fmt.Errorf("discover generation files: %w", err)
+	}
+	filePlan, err := plan.BuildGenerationFilePlanWithHashes(genStatuses, replaceMode, lock.AppliedHashes)
+	if err != nil {
+		return PlanResult{}, err
+	}
+	if in.stored {
+		hint := blobHintCurrent
+		if in.historical {
+			hint = blobHintHistorical
+		}
+		if err := planBlobError(in.stateDir, gen.ID, filePlan, hint); err != nil {
+			return PlanResult{}, err
+		}
+	}
 
 	brewState, err := discovery.DiscoverBrew(ctx, runner)
 	if err != nil {
@@ -575,29 +621,6 @@ func planGeneration(ctx context.Context, in generationPlanInput) (PlanResult, er
 		return PlanResult{}, fmt.Errorf("discover macos defaults: %w", err)
 	}
 	defaultsPlan := plan.BuildDefaultsPlan(statuses)
-
-	lock, err := state.LoadLock(in.stateDir)
-	if err != nil {
-		return PlanResult{}, fmt.Errorf("load lock: %w", err)
-	}
-	// Only a fully successful apply writes applied_at (state.PersistApplyState);
-	// a partial apply's lock.json carries owned_files alone.
-	firstApply := lock.AppliedAt == ""
-
-	replaceMode := policy.ResolveFileReplace(string(gen.Policy.FileReplace))
-	genStatuses, err := generation.DiscoverFiles(gen.Files, generation.DiscoverOptions{ConfigDir: in.configDir, StateDir: in.stateDir})
-	if err != nil {
-		return PlanResult{}, fmt.Errorf("discover generation files: %w", err)
-	}
-	filePlan, err := plan.BuildGenerationFilePlanWithHashes(genStatuses, replaceMode, lock.AppliedHashes)
-	if err != nil {
-		return PlanResult{}, err
-	}
-	if in.stored {
-		if target := missingPlanBlob(in.stateDir, gen.ID, filePlan); target != "" {
-			return PlanResult{}, incompleteGenerationError(gen.ID, target)
-		}
-	}
 
 	unlinkStatuses, err := discovery.DiscoverUnlinkPaths(gen.Unlink, in.configDir)
 	if err != nil {

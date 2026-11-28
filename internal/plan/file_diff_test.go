@@ -258,3 +258,105 @@ func TestBuildGenerationFilePlan_BlockedErrorShowsTildeAndHint(t *testing.T) {
 		t.Fatalf("err = %q, want %q", err, want)
 	}
 }
+
+// files_mode=strict, the only change is ~/Foo -> ~/foo: on a case-insensitive
+// volume that is the same file, so it must not be pruned (and backed up away)
+// as an undeclared owned path.
+func TestBuildFilePrunePlan_CaseRespelledTargetNotPruned(t *testing.T) {
+	dir := t.TempDir()
+	owned := filepath.Join(dir, "Foo")
+	if err := os.WriteFile(owned, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	declared := filepath.Join(dir, "foo")
+	for _, mode := range []config.FilesMode{config.FilesModeSafe, config.FilesModeStrict} {
+		p := BuildFilePrunePlan([]string{owned}, []string{declared}, mode)
+		if names := ActionNames(p, ActionFilePrune); len(names) != 0 {
+			t.Fatalf("mode %s: prune names = %v, want none (case-respelled declared target)", mode, names)
+		}
+	}
+	// Nested directory respelled.
+	nested := filepath.Join(dir, "App", "a")
+	if err := os.MkdirAll(filepath.Dir(nested), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nested, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := BuildFilePrunePlan([]string{nested}, []string{filepath.Join(dir, "app", "a")}, config.FilesModeStrict)
+	if names := ActionNames(p, ActionFilePrune); len(names) != 0 {
+		t.Fatalf("prune names = %v, want none (nested case respelling)", names)
+	}
+}
+
+// An owned path that is the same file as a declared target reached through a
+// symlinked parent (~/real/x owned, ~/link/x declared, ~/link -> ~/real) must
+// not be pruned; an unrelated owned file still is.
+func TestBuildFilePrunePlan_SameFileViaSymlinkedParentNotPruned(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	ownedX := filepath.Join(real, "x")
+	extra := filepath.Join(real, "extra")
+	for _, path := range []string{ownedX, extra} {
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	p := BuildFilePrunePlan([]string{ownedX, extra}, []string{filepath.Join(link, "x")}, config.FilesModeStrict)
+	if names := ActionNames(p, ActionFilePrune); len(names) != 1 || names[0] != extra {
+		t.Fatalf("prune names = %v, want [%s]", names, extra)
+	}
+
+	// And the reverse: owned through the link, now declared at the real path.
+	p = BuildFilePrunePlan([]string{filepath.Join(link, "x")}, []string{ownedX}, config.FilesModeStrict)
+	if names := ActionNames(p, ActionFilePrune); len(names) != 0 {
+		t.Fatalf("prune names = %v, want none (owned via symlinked parent)", names)
+	}
+}
+
+// After ~/Foo is respelled ~/foo, the lock still records the hash under
+// ~/Foo. A later content change must reuse that record: the live file is
+// PourOver's own write, not an untracked file to back up.
+func TestBuildGenerationFilePlanWithHashes_CaseRespelledTargetReusesHash(t *testing.T) {
+	st := genStatus(generation.FileStatusDiffer, generation.FileKindLink, "/home/u/foo", "0644")
+	st.LiveHash = "last-applied"
+
+	p, err := BuildGenerationFilePlanWithHashes([]generation.FileStatus{st}, config.FileReplaceError,
+		map[string]string{"/home/u/Foo": "last-applied"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := p.Actions[0]
+	if a.AppliedHash != "last-applied" || a.Backup || a.Untracked || a.LocalEdits {
+		t.Fatalf("action = %+v, want AppliedHash from the case-insensitive record and no backup", a)
+	}
+
+	// An exact record wins over a case-folded one.
+	p, err = BuildGenerationFilePlanWithHashes([]generation.FileStatus{st}, config.FileReplaceError,
+		map[string]string{"/home/u/Foo": "old", "/home/u/foo": "last-applied"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := p.Actions[0]; a.AppliedHash != "last-applied" || a.Backup {
+		t.Fatalf("action = %+v, want the exact record", a)
+	}
+
+	// Disagreeing case-folded records are ambiguous: treat as untracked.
+	st.TargetPath, st.Entry.Target = "/home/u/fOO", "/home/u/fOO"
+	p, err = BuildGenerationFilePlanWithHashes([]generation.FileStatus{st}, config.FileReplaceError,
+		map[string]string{"/home/u/Foo": "old", "/home/u/foo": "last-applied"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := p.Actions[0]; a.AppliedHash != "" || !a.Untracked || !a.Backup {
+		t.Fatalf("action = %+v, want untracked backup for an ambiguous record", a)
+	}
+}

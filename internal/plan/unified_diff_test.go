@@ -426,13 +426,33 @@ func TestFileDiffs_StoredGenerationDoesNotFallBackToConfigSource(t *testing.T) {
 	if len(diffs) != 1 || !strings.Contains(diffs[0].Diff, "+frozen\n") {
 		t.Fatalf("blob = %+v, want frozen diff", diffs)
 	}
-	// Oversized blob: bounded read, skipped.
-	if err := os.WriteFile(blobPath, []byte(strings.Repeat("z\n", 100)), 0o644); err != nil {
+	// Damaged blob (truncated, or other bytes): never shown as the result.
+	for _, body := range []string{"", "tampered\n"} {
+		if err := os.WriteFile(blobPath, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		diffs = FileDiffs(p, FileDiffOptions{StateDir: stateDir, GenerationID: "g1", ConfigDir: configDir})
+		if len(diffs) != 1 || diffs[0].Note != DiffNoteFrozenDamaged || strings.Contains(diffs[0].Diff, "tampered") {
+			t.Fatalf("damaged blob %q = %+v, want %q", body, diffs, DiffNoteFrozenDamaged)
+		}
+	}
+	// Oversized blob: bounded read, skipped (damaged when it does not match).
+	big := []byte(strings.Repeat("z\n", 100))
+	bigPlan := Plan{Actions: []Action{{Type: ActionLinkUpdate, Name: target, Source: "rc", Value: generation.HashBytes(big)}}}
+	bigPath := generation.BlobPath(stateDir, "g1", bigPlan.Actions[0].Value)
+	if err := os.WriteFile(bigPath, big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diffs = FileDiffs(bigPlan, FileDiffOptions{StateDir: stateDir, GenerationID: "g1", ConfigDir: configDir, MaxBytes: 50})
+	if len(diffs) != 1 || diffs[0].Note != DiffNoteSkipped {
+		t.Fatalf("oversized blob = %+v, want %q", diffs, DiffNoteSkipped)
+	}
+	if err := os.WriteFile(blobPath, big, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	diffs = FileDiffs(p, FileDiffOptions{StateDir: stateDir, GenerationID: "g1", ConfigDir: configDir, MaxBytes: 50})
-	if len(diffs) != 1 || diffs[0].Note != DiffNoteSkipped {
-		t.Fatalf("oversized blob = %+v, want %q", diffs, DiffNoteSkipped)
+	if len(diffs) != 1 || diffs[0].Note != DiffNoteFrozenDamaged {
+		t.Fatalf("oversized damaged blob = %+v, want %q", diffs, DiffNoteFrozenDamaged)
 	}
 	// FIFO in place of the blob: returns promptly, frozen content unavailable.
 	if err := os.Remove(blobPath); err != nil {

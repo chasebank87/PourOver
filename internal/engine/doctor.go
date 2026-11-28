@@ -262,8 +262,8 @@ func activationsDoctorCheck(stateDir string) []DoctorCheck {
 }
 
 // rollbackDoctorCheck warns when the default rollback target (see
-// ResolveRollbackTarget) is missing frozen file content, so pourover
-// rollback would fail. Nothing is reported when there is no target or it is
+// ResolveRollbackTarget) is missing frozen file content or holds content
+// that does not match its hash, so pourover rollback could fail. Nothing is reported when there is no target or it is
 // complete.
 func rollbackDoctorCheck(stateDir string) []DoctorCheck {
 	if stateDir == "" {
@@ -276,15 +276,15 @@ func rollbackDoctorCheck(stateDir string) []DoctorCheck {
 	if err != nil {
 		return nil
 	}
-	missing := missingGenerationBlob(stateDir, gen.ID, gen.Files)
-	if missing == "" {
+	blobErr := generationBlobError(stateDir, gen.ID, gen.Files, blobHintHistorical)
+	if blobErr == nil {
 		return nil
 	}
 	return []DoctorCheck{{
 		Name:   "rollback",
 		OK:     true,
 		Warn:   true,
-		Detail: "default rollback target: " + incompleteGenerationError(gen.ID, missing).Error(),
+		Detail: "default rollback target: " + blobErr.Error(),
 	}}
 }
 

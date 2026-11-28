@@ -40,6 +40,15 @@ func Apply(ctx context.Context, runner discovery.Runner, p plan.Plan, opts Apply
 	if len(p.Actions) == 0 {
 		return result, nil
 	}
+	// Planning checked these blobs, but one can be damaged or removed while
+	// the plan waits for confirmation. Check again before any package or
+	// defaults action runs, so a bad blob stops apply before it changes
+	// anything rather than at the file phase.
+	if opts.StateDir != "" && opts.GenerationID != "" {
+		if err := planBlobError(opts.StateDir, opts.GenerationID, p, blobHintApply); err != nil {
+			return result, err
+		}
+	}
 
 	configDir := opts.ConfigDir
 	if configDir == "" && opts.ConfigPath != "" {

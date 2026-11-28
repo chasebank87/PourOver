@@ -101,7 +101,7 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 	}
 
 	if verbose {
-		ui.Mutedf(cmd.ErrOrStderr(), "import into %s", cfgDir)
+		ui.Mutedf(cmd.ErrOrStderr(), "import into %s", paths.DisplayHome(cfgDir))
 	}
 	if !flags.dryRun {
 		release, err := acquireDefaultRunLock()
@@ -190,23 +190,23 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 	return nil
 }
 
-// importDest describes where an import writes path: "-> ~/x" or, in a dry
-// run, "; would write ~/x".
+// importDest describes where an import writes path, to append directly
+// after the summary: " -> ~/x" or, in a dry run, "; would write ~/x".
 func importDest(dryRun bool, path string) string {
 	if dryRun {
 		return "; would write " + paths.DisplayHome(path)
 	}
-	return "-> " + paths.DisplayHome(path)
+	return " -> " + paths.DisplayHome(path)
 }
 
 func printImportResult(out, errOut io.Writer, verbose bool, result engine.ImportResult) {
 	if result.PackagesDone {
 		dest := importDest(result.DryRun, result.PackagesPath)
 		if result.ForceReplace {
-			fmt.Fprintf(out, "packages: replace with %s %s\n",
+			fmt.Fprintf(out, "packages: replace with %s%s\n",
 				packageCounts("", len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas)), dest)
 		} else {
-			fmt.Fprintf(out, "packages: %s (total %s) %s\n",
+			fmt.Fprintf(out, "packages: %s (total %s)%s\n",
 				packageCounts("+", len(result.AddedTaps), len(result.AddedFormulae), len(result.AddedCasks), len(result.AddedMas)),
 				packageCounts("", len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas)), dest)
 			for _, name := range result.AddedTaps {
@@ -228,6 +228,9 @@ func printImportResult(out, errOut io.Writer, verbose bool, result engine.Import
 			for _, target := range result.SkippedLinks {
 				fmt.Fprintf(errOut, "skip existing link %s\n", target)
 			}
+		}
+		for _, st := range result.SkippedTargets {
+			fmt.Fprintf(out, "skipped %s (%s)\n", st.Target, st.Reason)
 		}
 		for _, line := range result.FileLines {
 			if line.Note != "" {
@@ -313,7 +316,7 @@ func runImportMacOS(cmd *cobra.Command, flags importMacOSFlags, runner discovery
 	}
 
 	if verbose {
-		fmt.Fprintf(cmd.ErrOrStderr(), "import macos into %s\n", cfgDir)
+		fmt.Fprintf(cmd.ErrOrStderr(), "import macos into %s\n", paths.DisplayHome(cfgDir))
 	}
 	if !flags.dryRun {
 		release, err := acquireDefaultRunLock()

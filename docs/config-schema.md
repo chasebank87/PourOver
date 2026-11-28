@@ -135,7 +135,9 @@ You can also put `auto_update` in `packages.lua`. Package import preserves it.
 | `templates` | array of tables | **supported** | Render text/template source → target (`source`, `target`) |
 | `unlink` | array of strings | **supported** | Target paths to remove when safe (`~` ok) |
 
-Two declarations under `links`, `managed` and `templates` may not have the same target, and one target may not sit inside another (for example a directory link to `~/.config/nvim` and a managed file at `~/.config/nvim/init.lua`). Validation reports this as an error naming both entries, because the result would depend on apply order. `~`, `$HOME` and absolute home paths are compared as the same path.
+Every `target` (and every `unlink` path) must be absolute or start with `~` (`~` or `~/…`). PourOver does no shell expansion, so `$HOME/.x` and relative paths such as `rel/a` fail validation with `target "…" must be absolute or start with ~`.
+
+Two declarations under `links`, `managed` and `templates` may not have the same target, and one target may not sit inside another (for example a directory link to `~/.config/nvim` and a managed file at `~/.config/nvim/init.lua`). Validation reports this as an error naming both entries, because the result would depend on apply order. `~/…` and the matching absolute home path are compared as the same path. Targets are compared ignoring case, because macOS volumes are case-insensitive by default (`~/Foo` and `~/foo` are one file). When a target's parent directory is a symlink, the target is also compared by where that symlink points, so `~/link/x` and `~/real/x` overlap when `~/link` points to `~/real`.
 
 Import, generation, and activation **skip** Finder junk, bytecode, and volatile caches: `.DS_Store`, AppleDouble `._*`, `__pycache__`, `.pyc` / `.pyo`, `.git` / `.svn`, `Thumbs.db`, `desktop.ini`, `statsig-cache.json`, `*.log`, and directories named `Cache`, `CachedData`, `Code Cache`, `GPUCache`, `logs`, `Crashpad`. Those names are never copied into a generation or planned as file actions; if they appear in `owned_files` they are dropped without prune.
 
@@ -256,6 +258,8 @@ Controls pruning of **PourOver-owned** file targets that are no longer declared 
 - **non_destructive** — never emit prune actions
 
 A pruned regular file is moved into `state/backups/files/<stamp>/...` rather than deleted, so local edits can be recovered. Symlinks are removed.
+
+An owned path that is still declared under another spelling is not pruned. That covers a case-only change (`~/Foo` renamed to `~/foo` in config, one file on a case-insensitive volume) and a path that reaches a declared target through a symlinked parent directory. After a case-only rename, PourOver reuses the hash it recorded under the old spelling, so the file is not treated as edited and is not backed up.
 
 ```lua
 policy = {

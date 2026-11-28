@@ -47,6 +47,13 @@ type ImportFileLine struct {
 	Note string
 }
 
+// SkippedTarget is a requested file target that matched no import
+// candidate, with why (e.g. "inside ~/.config/x", "path does not exist").
+type SkippedTarget struct {
+	Target string
+	Reason string
+}
+
 // ImportResult is a structured summary for frontends to print.
 type ImportResult struct {
 	DryRun     bool
@@ -68,8 +75,10 @@ type ImportResult struct {
 	FilesDone    bool
 	FileLines    []ImportFileLine
 	SkippedLinks []string // target decls skipped because already declared (merge mode)
-	Links        []config.FileLink
-	AddedLinks   []config.FileLink
+	// SkippedTargets are requested FileTargets that matched no candidate.
+	SkippedTargets []SkippedTarget
+	Links          []config.FileLink
+	AddedLinks     []config.FileLink
 	// ImportedLinks are the links this import declared (new or updated).
 	ImportedLinks []config.FileLink
 	// ReplacedLinks is set when the whole link set was replaced by the
@@ -196,6 +205,7 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 			return ImportResult{}, err
 		}
 		declared := configimport.LinkTargets(existingLinks)
+		skippedTargets := explainUnmatchedTargets(home, opts.FileTargets, candidates)
 
 		var selectable []configimport.FileCandidate
 		var skipped []string
@@ -226,6 +236,13 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 		} else {
 			chosen, err = selectFileCandidates(opts, selectable)
 			if err != nil {
+				if len(opts.FileTargets) > 0 && len(skippedTargets) > 0 {
+					reasons := make([]string, 0, len(skippedTargets))
+					for _, st := range skippedTargets {
+						reasons = append(reasons, st.Target+": "+st.Reason)
+					}
+					return ImportResult{}, fmt.Errorf("%w (%s)", err, strings.Join(reasons, "; "))
+				}
 				return ImportResult{}, err
 			}
 		}
@@ -292,6 +309,7 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 		result.FilesDone = true
 		result.FileLines = lines
 		result.SkippedLinks = skipped
+		result.SkippedTargets = skippedTargets
 		result.Links = links
 		result.AddedLinks = added
 		result.ImportedLinks = imported
@@ -392,6 +410,51 @@ func selectFileCandidates(opts ImportOptions, selectable []configimport.FileCand
 		return nil, nil
 	}
 	return nil, fmt.Errorf("file import requires --target, --files-all, or an interactive selection")
+}
+
+// explainUnmatchedTargets says why each requested target that matches no
+// existing candidate was left out: it lies inside another requested target,
+// the path does not exist, or it is not an import candidate (only home
+// dotfiles and ~/.config/<app> entries are).
+func explainUnmatchedTargets(home string, targets []string, candidates []configimport.FileCandidate) []SkippedTarget {
+	if len(targets) == 0 {
+		return nil
+	}
+	matched := configimport.FilterCandidatesByTargets(candidates, targets)
+	seen := map[string]bool{}
+	var out []SkippedTarget
+	for _, t := range targets {
+		t = strings.TrimSpace(t)
+		norm := configimport.NormalizeTargetDecl(t)
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		if len(configimport.FilterCandidatesByTargets(candidates, []string{t})) > 0 {
+			continue
+		}
+		reason := ""
+		for _, c := range matched {
+			if outer := configimport.NormalizeTargetDecl(c.TargetDecl); strings.HasPrefix(norm, outer+"/") {
+				reason = "inside " + c.TargetDecl
+				break
+			}
+		}
+		if reason == "" {
+			reason = "not an import candidate"
+			abs := filepath.FromSlash(norm)
+			if norm == "~" || strings.HasPrefix(norm, "~/") {
+				abs = filepath.Join(home, filepath.FromSlash(strings.TrimPrefix(norm, "~")))
+			}
+			if filepath.IsAbs(abs) {
+				if _, err := os.Lstat(abs); os.IsNotExist(err) {
+					reason = "path does not exist"
+				}
+			}
+		}
+		out = append(out, SkippedTarget{Target: norm, Reason: reason})
+	}
+	return out
 }
 
 // mergeForceSelectedLinks updates or inserts imported links while keeping other

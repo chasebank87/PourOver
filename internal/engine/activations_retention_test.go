@@ -222,7 +222,7 @@ func TestFinalizeApply_HealsCorruptActivations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(warns) != 2 || !strings.Contains(warns[0], "activations.json") || !strings.Contains(warns[0], "moved it to "+state.ActivationsFile(stateDir)+".corrupt-") || !strings.HasSuffix(warns[0], "and rebuilt it from history") {
+	if len(warns) != 2 || !strings.Contains(warns[0], "activations.json") || !strings.Contains(warns[0], "moved it to "+paths.DisplayHome(state.ActivationsFile(stateDir))+".corrupt-") || !strings.HasSuffix(warns[0], "and rebuilt it from history") {
 		t.Fatalf("warnings = %q, want a move-aside warning", warns)
 	}
 	if warns[1] != "warning: skipped generation prune: activation log was rebuilt this run" {

@@ -150,7 +150,7 @@ func TestFinalizeApply_CorruptActivationsWarningOnFailedCommit(t *testing.T) {
 		t.Fatalf("err = %v, want a real error", err)
 	}
 	dst := state.ActivationsFile(stateDir) + ".corrupt-" + at.UTC().Format("20060102T150405.000000000Z")
-	if len(warns) != 1 || !strings.HasSuffix(warns[0], "; moved aside to "+dst+"; it will be rebuilt on the next successful apply") || strings.Contains(warns[0], "rebuilt it from history") {
+	if len(warns) != 1 || !strings.HasSuffix(warns[0], "; moved aside to "+paths.DisplayHome(dst)+"; it will be rebuilt on the next successful apply") || strings.Contains(warns[0], "rebuilt it from history") {
 		t.Fatalf("warnings = %q, want a moved-aside warning without a rebuild claim", warns)
 	}
 	if _, exists, _ := state.LoadActivations(stateDir); exists {
@@ -322,7 +322,7 @@ func TestBuildRollbackPlan_IncompleteGeneration(t *testing.T) {
 	}
 
 	_, err = BuildRollbackPlan(context.Background(), RollbackOptions{ConfigPath: configPath, StateDir: stateDir, Runner: &stubBrewRunner{}})
-	want := "generation " + a.Manifest.ID + " is incomplete: missing frozen content for ~/.config/foo.conf (run pourover build or pick another generation)"
+	want := "generation " + a.Manifest.ID + " is incomplete: missing frozen content for ~/.config/foo.conf (pick another generation: pourover generations list)"
 	if err == nil || err.Error() != want {
 		t.Fatalf("err = %v, want %q", err, want)
 	}

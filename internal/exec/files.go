@@ -13,6 +13,7 @@ import (
 
 	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/generation"
+	"github.com/chasebank87/PourOver/internal/paths"
 	"github.com/chasebank87/PourOver/internal/plan"
 	tmpl "github.com/chasebank87/PourOver/internal/template"
 )
@@ -663,11 +664,12 @@ func writeManagedPayload(targetPath string, payload filePayload, mode os.FileMod
 	if mode == 0 {
 		mode = 0o644
 	}
+	disp := paths.DisplayHome(targetPath) // error messages show $HOME as ~
 
 	if o.ModeOnly {
 		done, err := chmodIfSameHash(targetPath, payload.hash, mode, o)
 		if err != nil {
-			return fmt.Errorf("%s %s: %w", op, targetPath, err)
+			return fmt.Errorf("%s %s: %w", op, disp, err)
 		}
 		if done {
 			return nil
@@ -682,12 +684,12 @@ func writeManagedPayload(targetPath string, payload filePayload, mode os.FileMod
 	}
 
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-		return fmt.Errorf("%s %s: parent dir: %w", op, targetPath, err)
+		return fmt.Errorf("%s %s: parent dir: %w", op, disp, err)
 	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(targetPath), ".pourover-managed-*")
 	if err != nil {
-		return fmt.Errorf("%s %s: create temp: %w", op, targetPath, err)
+		return fmt.Errorf("%s %s: create temp: %w", op, disp, err)
 	}
 	tmpName := tmp.Name()
 	cleanup := true
@@ -699,26 +701,31 @@ func writeManagedPayload(targetPath string, payload filePayload, mode os.FileMod
 
 	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("%s %s: chmod temp: %w", op, targetPath, err)
+		return fmt.Errorf("%s %s: chmod temp: %w", op, disp, err)
 	}
 	if err := payload.writeTo(tmp); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("%s %s: write temp: %w", op, targetPath, err)
+		if payload.blob != nil && errors.Is(err, generation.ErrHashMismatch) {
+			// generation.CopyVerified: the stored blob no longer matches its
+			// hash. Name the fix instead of printing two raw hashes.
+			return fmt.Errorf("%s: frozen content for %s is damaged (hash mismatch); pick another generation or run pourover build", op, disp)
+		}
+		return fmt.Errorf("%s %s: write temp: %w", op, disp, err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("%s %s: close temp: %w", op, targetPath, err)
+		return fmt.Errorf("%s %s: close temp: %w", op, disp, err)
 	}
 
 	if info, err := os.Lstat(targetPath); err == nil {
 		if err := prepareTarget(targetPath, info, payload.hash, o); err != nil {
-			return fmt.Errorf("%s %s: %w", op, targetPath, err)
+			return fmt.Errorf("%s %s: %w", op, disp, err)
 		}
 	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("%s %s: %w", op, targetPath, err)
+		return fmt.Errorf("%s %s: %w", op, disp, err)
 	}
 
 	if err := os.Rename(tmpName, targetPath); err != nil {
-		return fmt.Errorf("%s %s: rename: %w", op, targetPath, err)
+		return fmt.Errorf("%s %s: rename: %w", op, disp, err)
 	}
 	cleanup = false
 	return nil

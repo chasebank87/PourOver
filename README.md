@@ -163,9 +163,9 @@ After every successful apply, upgrade or rollback, PourOver removes old state:
 
 ### Rollback
 
-`pourover rollback` with no id re-applies the most recent generation that a successful apply, upgrade or rollback activated before the current one. Build-only generations and generations whose apply failed are skipped. An explicit id can name any stored generation; rollback warns when that generation was never applied successfully. `generations list` marks those with `-`. When a stored file of the target generation is missing (an incomplete generation), rollback fails while planning, before it changes anything.
+`pourover rollback` with no id re-applies the most recent generation that a successful apply, upgrade or rollback activated before the current one. Build-only generations and generations whose apply failed are skipped. An explicit id can name any stored generation; rollback warns when that generation was never applied successfully. `generations list` marks those with `-`. When a stored file of the target generation is missing, or its content no longer matches the hash recorded at build time, rollback fails while planning, before it runs Homebrew or changes anything. The error names the file and suggests `pourover generations list` to pick another generation. `pourover doctor` warns when the default rollback target is damaged this way.
 
-Each successful run records the generation it activated in `activations.json` in the state directory. Rollback and `generations list` read that file, so history retention never loses a rollback target, and generation retention keeps activated generations ahead of build-only ones. State written by older versions has no `activations.json`: PourOver then works out the activations from history records and `lock.json`, and the next successful run writes them into `activations.json`. If `activations.json` cannot be parsed, the next successful run renames it to `activations.json.corrupt-<UTC timestamp>`, rebuilds it the same way and prints a warning. That run skips generation pruning. `pourover doctor` warns about an unreadable or corrupt `activations.json` too.
+Each successful run records the generation it activated in `activations.json` in the state directory. Rollback and `generations list` read that file, so history retention never loses a rollback target, and generation retention keeps activated generations ahead of build-only ones. State written by older versions has no `activations.json`: PourOver then works out the activations from history records and `lock.json`, and the next successful run writes them into `activations.json`. If `activations.json` cannot be parsed, the next successful run renames it to `activations.json.corrupt-<UTC timestamp>`, rebuilds it the same way and prints a warning. That run skips generation pruning; if it fails before saving the rebuilt file, the next successful run finishes the repair and skips pruning too. Retention keeps confirmed activations first. Generations that the rebuild can only guess were activated get the retention slots left over. `pourover doctor` warns about an unreadable or corrupt `activations.json` too.
 
 A rollback reconciles packages to that generation's list at their current versions; it does not downgrade. The removal guard applies as it does for apply. macOS defaults declared in that generation are written again, but defaults it does not declare keep their current values. `pourover.lua` is not changed, so the next `pourover apply` returns to your current config.
 
@@ -175,7 +175,7 @@ A rollback reconciles packages to that generation's list at their current versio
 |------|---------|---------|
 | `--packages` | on | Merge installed brew taps/formulae/casks and App Store apps (`mas list`) into `packages.lua` |
 | `--files` | on | Merge common home/`~/.config` paths into `files.links` |
-| `--target <path>` | none | Import only this file target (repeatable, e.g. `--target ~/.config/nvim`) |
+| `--target <path>` | none | Import only this file target (repeatable, e.g. `--target ~/.config/nvim`). A target that matches no candidate prints `skipped <target> (<reason>)`, where the reason is `path does not exist`, `inside ~/.config/<app>` or `not an import candidate` |
 | `--files-all` | off | Import every discovered file candidate without the picker |
 | `--dry-run` | off | Preview only |
 | `--force` | off | Replace packages with the discovered set; with `--files-all`, also replace all links (default is add-only merge) |
@@ -184,7 +184,7 @@ On a TTY, file import opens a picker: home dotfiles are pre-selected and `~/.con
 
 Import is all or nothing. It stages every file copy and checks the patched `pourover.lua` before it writes anything; if a step fails, the steps already done are undone and the config directory is left as it was.
 
-Import also refuses, before writing anything, when one config copy would overwrite a source another declaration uses: two imported targets whose sources are the same path or nested (for example `~/.zshrc` -> `config/home/zshrc` and `~/.config/home` -> `config/home`), or a copied source that equals, contains or sits inside the source of an existing declaration for a different target. Symlinks are followed: a source that is a symlink to another source, to a path inside it, or to a directory that contains it conflicts with it too. `--force` does not override this; it can still replace a declaration's own source. The error names both paths; import only one of the overlapping targets.
+Import also refuses, before writing anything, when one config copy would overwrite a source another declaration uses: two imported targets whose sources are the same path or nested (for example `~/.zshrc` -> `config/home/zshrc` and `~/.config/home` -> `config/home`), or a copied source that equals, contains or sits inside the source of an existing declaration for a different target. Symlinks are followed hop by hop: a source that is a symlink to another source, to a path inside it, or to a directory that contains it conflicts with it too, and so does a copy that would replace any symlink along another source's chain (for example `alias -> config/home/zshrc -> vault/zshrc`, where importing `~/.zshrc` would replace `config/home/zshrc`). `--force` does not override this; it can still replace a declaration's own source. The error names both paths; import only one of the overlapping targets.
 
 Import also refuses a target that is the same as, inside, or contains a target that config already declares (other than the same link, which `--force` may replace). Unmanage the existing link first with `pourover files unmanage`, or remove the existing `files.managed` or `files.templates` entry.
 
@@ -304,7 +304,7 @@ Regular files that differ from what PourOver last wrote are backed up under ever
 - **strict** — prune without prompting
 - **non_destructive** — never plan or apply prune
 
-Use `files.unlink` for explicit removals. Old locks with empty `owned_files` never invent prune candidates.
+Use `files.unlink` for explicit removals. Old locks with empty `owned_files` never invent prune candidates. Renaming a target only by case (`~/Foo` to `~/foo`) does not prune or back up the file.
 
 Packages listed under `formulae` or `casks` count as declared for either type. Prefer GUI apps in `casks`. App Store apps are `packages.mas` by ID, not casks.
 

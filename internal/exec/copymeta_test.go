@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chasebank87/PourOver/internal/paths"
 	"golang.org/x/sys/unix"
 )
 
@@ -145,7 +146,7 @@ func TestCopyTreeSupported_RejectsSocket(t *testing.T) {
 		t.Skipf("bind: %v", err)
 	}
 	err = CopyTreeSupported(dir)
-	if err == nil || !strings.Contains(err.Error(), filepath.Join(dir, "sock")) || !strings.Contains(err.Error(), "unsupported file type") {
+	if err == nil || !strings.Contains(err.Error(), paths.DisplayHome(filepath.Join(dir, "sock"))) || !strings.Contains(err.Error(), "unsupported file type") {
 		t.Fatalf("CopyTreeSupported(socket dir) = %v", err)
 	}
 	if err := CopyTree(filepath.Join(dir, "sock"), filepath.Join(dir, "copy")); err == nil {

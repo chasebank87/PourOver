@@ -132,23 +132,6 @@ func TestGenerations_NoSubcommandRunsList(t *testing.T) {
 	}
 }
 
-func TestWithHomeTilde_OnlyRewritesGivenPaths(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	stateDir := filepath.Join(home, "Library", "Application Support", "PourOver", "state")
-	got := withHomeTilde(stateDir+"/activations.json: bad (move it aside)", stateDir, filepath.Join(home, "cfg", "pourover.lua"))
-	if got != "~/Library/Application Support/PourOver/state/activations.json: bad (move it aside)" {
-		t.Fatalf("got %q", got)
-	}
-	hint := `export PATH="` + home + `/bin:$PATH"`
-	if got := withHomeTilde(hint, stateDir); got != hint {
-		t.Fatalf("export hint rewritten: %q", got)
-	}
-	if got := withHomeTilde("/elsewhere/x", "/elsewhere/x"); got != "/elsewhere/x" {
-		t.Fatalf("path outside HOME rewritten: %q", got)
-	}
-}
-
 // stubDoctorPath puts brew and pourover stubs that exit 0 first on PATH.
 func stubDoctorPath(t *testing.T) {
 	t.Helper()

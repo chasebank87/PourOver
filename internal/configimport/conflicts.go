@@ -43,16 +43,20 @@ func ExistingSources(f config.Files) []DeclaredSource {
 //     the source of the same link target (--force) is allowed.
 //
 // Paths are compared lexically after resolving against cfgDir (and ~ against
-// home), case-insensitively since macOS volumes usually are, and again after
-// resolving symlinks: an existing source that is a symlink to (or into, or
-// containing) the copy's destination shares those bytes, so it conflicts
-// too. The destination's own leaf is not followed,
-// since installing a copy replaces a symlink there rather than writing
-// through it.
+// home), case-insensitively since macOS volumes usually are, and again along
+// the full symlink chain of every source that is read rather than replaced:
+// an existing source (or an uncopied source in this import) that reaches the
+// copy's destination through any symlink hop shares those bytes, so it
+// conflicts too. That covers the final target (equal, containing or inside)
+// and every symlink followed on the way (equal or contained), since
+// replacing an intermediate symlink changes what the source reads. The
+// destination's own leaf is not followed, since installing a copy replaces a
+// symlink there rather than writing through it.
 func CheckSourceConflicts(cfgDir, home string, imports []ImportOutcome, existing []DeclaredSource) error {
 	type entry struct {
 		abs      string
 		resolved string // abs with symlinked ancestors resolved (leaf kept)
+		chain    readChain
 		source   string
 		target   string
 		copies   bool
@@ -63,23 +67,36 @@ func CheckSourceConflicts(cfgDir, home string, imports []ImportOutcome, existing
 			continue
 		}
 		abs := resolveDeclSource(cfgDir, home, o.Link.Source)
-		ins = append(ins, entry{
+		e := entry{
 			abs:      abs,
 			resolved: resolveDestPath(abs),
 			source:   o.Link.Source,
 			target:   o.Link.Target,
 			copies:   o.Copies(),
-		})
+		}
+		if !e.copies {
+			// Declared without a copy: the source keeps being read as it
+			// is, through any symlink at its leaf.
+			e.chain = sourceChain(abs)
+		}
+		ins = append(ins, e)
 	}
 
 	var conflicts []string
 	for i := range ins {
 		for j := i + 1; j < len(ins); j++ {
 			a, b := ins[i], ins[j]
-			if !a.copies && !b.copies {
-				continue
+			var rel string
+			switch {
+			case a.copies && b.copies:
+				rel = overlapRelation(a.abs, b.abs, a.resolved, b.resolved)
+			case a.copies:
+				rel = chainRelation(a.abs, a.resolved, b.chain)
+			case b.copies:
+				a, b = b, a
+				rel = chainRelation(a.abs, a.resolved, b.chain)
 			}
-			if rel := overlapRelation(a.abs, b.abs, a.resolved, b.resolved); rel != "" {
+			if rel != "" {
 				conflicts = append(conflicts, fmt.Sprintf("%s (for %s) %s %s (for %s), both in this import",
 					a.source, a.target, rel, b.source, b.target))
 			}
@@ -95,7 +112,7 @@ func CheckSourceConflicts(cfgDir, home string, imports []ImportOutcome, existing
 				continue // the same declaration: replacing its own source is allowed
 			}
 			eAbs := resolveDeclSource(cfgDir, home, e.Source)
-			if rel := overlapRelation(a.abs, eAbs, a.resolved, resolveSourcePath(eAbs)); rel != "" {
+			if rel := chainRelation(a.abs, a.resolved, sourceChain(eAbs)); rel != "" {
 				conflicts = append(conflicts, fmt.Sprintf("%s (for %s) %s %s (source of %s %s)",
 					a.source, a.target, rel, e.Source, e.Kind, e.Target))
 			}
@@ -202,38 +219,106 @@ func overlapRelation(a, b, aResolved, bResolved string) string {
 // the last element as is: installing a copy at p renames over p itself, so a
 // symlink at p is replaced, not written through.
 func resolveDestPath(p string) string {
-	return filepath.Join(resolveSourcePath(filepath.Dir(p)), filepath.Base(p))
+	return filepath.Join(sourceChain(filepath.Dir(p)).final, filepath.Base(p))
 }
 
-// resolveSourcePath resolves every symlink in p, as reading p would. Missing
-// trailing elements are kept as written, and a dangling symlink is followed
-// to its (missing) target, so a source that will exist once something is
-// written there still resolves to where those bytes would land.
-func resolveSourcePath(p string) string {
+// maxSymlinkHops bounds a symlink chain walk, like the kernel's ELOOP limit.
+const maxSymlinkHops = 40
+
+// readChain is every path reading a source goes through.
+type readChain struct {
+	lexical string   // the source as declared (absolute, cleaned)
+	links   []string // each symlink followed, with its parent dirs resolved
+	final   string   // where the bytes are read from
+}
+
+// sourceChain walks p one component at a time as reading it would, Lstat-ing
+// and Readlink-ing each symlink (relative targets resolve against the link's
+// directory) for at most maxSymlinkHops hops. Every symlink on the way is
+// recorded, including ones in parent directories and in link targets. Missing
+// trailing elements are kept as written, and a dangling symlink is followed to
+// its (missing) target, so a source that will exist once something is written
+// there still resolves to where those bytes would land.
+func sourceChain(p string) readChain {
 	p = filepath.Clean(p)
-	for hops := 0; hops < 40; hops++ {
-		if r, err := filepath.EvalSymlinks(p); err == nil {
-			return r
+	c := readChain{lexical: p}
+	if !filepath.IsAbs(p) {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
 		}
-		dir := filepath.Dir(p)
-		if dir == p {
-			return p
-		}
-		q := filepath.Join(resolveSourcePath(dir), filepath.Base(p))
-		fi, err := os.Lstat(q)
-		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
-			return q
-		}
-		target, err := os.Readlink(q)
-		if err != nil {
-			return q
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(q), target)
-		}
-		p = filepath.Clean(target)
 	}
-	return p
+	sep := string(filepath.Separator)
+	dest := sep
+	if !filepath.IsAbs(p) {
+		dest = "."
+	}
+	rest := strings.Split(p, sep)
+	hops := 0
+	for len(rest) > 0 {
+		name := rest[0]
+		rest = rest[1:]
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			dest = filepath.Dir(dest)
+			continue
+		}
+		next := filepath.Join(dest, name)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			// Missing (or unreadable): keep the rest as written.
+			dest = filepath.Join(append([]string{next}, rest...)...)
+			break
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			dest = next
+			continue
+		}
+		target, err := os.Readlink(next)
+		if err != nil || hops >= maxSymlinkHops {
+			dest = filepath.Join(append([]string{next}, rest...)...)
+			break
+		}
+		hops++
+		c.links = append(c.links, next)
+		if filepath.IsAbs(target) {
+			dest = sep
+		}
+		rest = append(strings.Split(target, sep), rest...)
+	}
+	c.final = filepath.Clean(dest)
+	return c
+}
+
+// chainRelation reports how a copy installed at abs (resolved: abs with its
+// parent dirs resolved) overlaps a source read through chain, or "" when it
+// does not. Being inside an intermediate symlink is not an overlap: a write
+// there goes through the link, and where it lands is compared with the final
+// target instead.
+func chainRelation(abs, resolved string, chain readChain) string {
+	if rel := pathRelation(abs, chain.lexical); rel != "" {
+		return rel
+	}
+	for _, l := range chain.links {
+		for _, d := range []string{abs, resolved} {
+			switch pathRelation(d, l) {
+			case "is the same path as":
+				return "is a symlink in the chain of"
+			case "contains":
+				return "contains a symlink in the chain of"
+			}
+		}
+	}
+	switch pathRelation(resolved, chain.final) {
+	case "is the same path as":
+		return "resolves to the same path as"
+	case "contains":
+		return "resolves to a path containing"
+	case "is inside":
+		return "resolves to a path inside"
+	}
+	return ""
 }
 
 // pathRelation describes how a relates to b ("is the same path as",

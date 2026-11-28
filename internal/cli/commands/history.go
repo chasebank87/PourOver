@@ -177,7 +177,7 @@ func printGenerations(out io.Writer, gens []engine.GenerationInfo, asJSON bool) 
 }
 
 // generationsLegend explains the generations list markers.
-const generationsLegend = "* current  - never applied"
+const generationsLegend = "(* = current, - = never applied)"
 
 // NewRollbackCmd returns the rollback subcommand.
 func NewRollbackCmd() *cobra.Command {

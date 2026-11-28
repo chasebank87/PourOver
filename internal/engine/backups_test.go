@@ -318,8 +318,9 @@ func TestRestoreFileBackup_DoubleFailureKeepsPreviousCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = RestoreFileBackup(stateDir, b, at.Add(time.Hour))
-	if err == nil || old == "" || !strings.Contains(err.Error(), old) {
-		t.Fatalf("err = %v, want it to name %s", err, old)
+	// Messages show $HOME as ~ (TMPDIR may sit under $HOME).
+	if err == nil || old == "" || !strings.Contains(err.Error(), paths.DisplayHome(old)) {
+		t.Fatalf("err = %v, want it to name %s", err, paths.DisplayHome(old))
 	}
 	if got, err := os.ReadFile(filepath.Join(old, "b")); err != nil || string(got) != "live" {
 		t.Fatalf("previous copy at %s: %q (%v)", old, got, err)

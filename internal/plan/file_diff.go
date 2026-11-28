@@ -38,20 +38,21 @@ func BuildGenerationFilePlan(statuses []generation.FileStatus, replaceMode confi
 // become update actions with ModeOnly set; Kind always carries the entry
 // mode, also on backup-replace actions.
 func BuildGenerationFilePlanWithHashes(statuses []generation.FileStatus, replaceMode config.FileReplaceMode, appliedHashes map[string]string) (Plan, error) {
+	idx := newAppliedIndex(appliedHashes)
 	var actions []Action
 	for _, st := range statuses {
 		switch st.Kind {
 		case generation.FileStatusSame:
 			continue
 		case generation.FileStatusModeDrift:
-			a := genFileAction(st, appliedHashes)
+			a := genFileAction(st, idx)
 			a.ModeOnly = true
 			actions = append(actions, a)
 		case generation.FileStatusMissing:
-			actions = append(actions, genFileAction(st, appliedHashes))
+			actions = append(actions, genFileAction(st, idx))
 		case generation.FileStatusDiffer:
-			a := genFileAction(st, appliedHashes)
-			switch liveEditState(st, appliedHashes) {
+			a := genFileAction(st, idx)
+			switch liveEditState(st, idx) {
 			case liveEdited:
 				a.LocalEdits = true
 				a.Backup = true
@@ -62,7 +63,7 @@ func BuildGenerationFilePlanWithHashes(statuses []generation.FileStatus, replace
 			actions = append(actions, a)
 		case generation.FileStatusBlocked:
 			if replaceMode == config.FileReplaceBackup {
-				a := genFileAction(st, appliedHashes)
+				a := genFileAction(st, idx)
 				a.Backup = true
 				actions = append(actions, a)
 				continue
@@ -97,11 +98,11 @@ const (
 // from the new content) is something other than what PourOver last wrote.
 // Symlinks and paths behind legacy directory links have no LiveHash and are
 // never flagged.
-func liveEditState(st generation.FileStatus, appliedHashes map[string]string) liveState {
+func liveEditState(st generation.FileStatus, idx appliedIndex) liveState {
 	if st.LiveHash == "" || st.LiveHash == st.Entry.Hash {
 		return liveNone
 	}
-	switch recorded := recordedHash(st, appliedHashes); {
+	switch recorded := recordedHash(st, idx); {
 	case recorded == "":
 		return liveUntracked
 	case recorded != st.LiveHash:
@@ -111,28 +112,70 @@ func liveEditState(st generation.FileStatus, appliedHashes map[string]string) li
 	}
 }
 
-// recordedHash returns the applied hash recorded for st's target, or "".
-func recordedHash(st generation.FileStatus, appliedHashes map[string]string) string {
-	if len(appliedHashes) == 0 {
-		return ""
-	}
-	if h := appliedHashes[filepath.Clean(st.TargetPath)]; h != "" {
-		return h
-	}
-	if st.Entry.Target == "" {
-		return ""
-	}
-	return appliedHashes[filepath.Clean(st.Entry.Target)]
+// appliedIndex looks up lock.json applied_hashes by target. Lookups fall
+// back to a case-insensitive match: macOS volumes are case-insensitive by
+// default, so a target respelled from ~/Foo to ~/foo is the same file
+// PourOver recorded as ~/Foo.
+type appliedIndex struct {
+	exact  map[string]string
+	folded map[string]string // lowercased clean key -> hash; "" when keys disagree
 }
 
-func genFileAction(st generation.FileStatus, appliedHashes map[string]string) Action {
+func newAppliedIndex(appliedHashes map[string]string) appliedIndex {
+	idx := appliedIndex{exact: appliedHashes}
+	if len(appliedHashes) == 0 {
+		return idx
+	}
+	idx.folded = make(map[string]string, len(appliedHashes))
+	for k, h := range appliedHashes {
+		if k == "" || h == "" {
+			continue
+		}
+		lk := strings.ToLower(filepath.Clean(k))
+		if prev, ok := idx.folded[lk]; ok && prev != h {
+			h = "" // ambiguous: ~/Foo and ~/foo recorded with different hashes
+		}
+		idx.folded[lk] = h
+	}
+	return idx
+}
+
+// recordedHash returns the applied hash recorded for st's target, or "".
+// An exact key wins; otherwise a key equal ignoring case is used, unless
+// several such keys disagree (then "" is returned and a live file is backed
+// up as untracked).
+func recordedHash(st generation.FileStatus, idx appliedIndex) string {
+	if len(idx.exact) == 0 {
+		return ""
+	}
+	var candidates []string
+	if st.TargetPath != "" {
+		candidates = append(candidates, filepath.Clean(st.TargetPath))
+	}
+	if st.Entry.Target != "" {
+		candidates = append(candidates, filepath.Clean(st.Entry.Target))
+	}
+	for _, c := range candidates {
+		if h := idx.exact[c]; h != "" {
+			return h
+		}
+	}
+	for _, c := range candidates {
+		if h := idx.folded[strings.ToLower(c)]; h != "" {
+			return h
+		}
+	}
+	return ""
+}
+
+func genFileAction(st generation.FileStatus, idx appliedIndex) Action {
 	e := st.Entry
 	a := Action{
 		Name:        e.Target,
 		Source:      e.Source,
 		Value:       e.Hash,
 		Kind:        e.Mode,
-		AppliedHash: recordedHash(st, appliedHashes),
+		AppliedHash: recordedHash(st, idx),
 	}
 	switch e.Kind {
 	case generation.FileKindManaged:
@@ -178,6 +221,13 @@ func BuildUnlinkPlan(statuses []discovery.UnlinkStatus) (Plan, error) {
 // Paths are expanded/normalized to absolute for comparison. Only candidates that
 // still exist on disk are emitted. non_destructive yields an empty plan.
 // Never prunes paths outside owned.
+//
+// An owned path that is still declared under another spelling is never
+// pruned, since removing it would remove the declared file: one equal to a
+// declared target ignoring case (macOS volumes are case-insensitive by
+// default), or one that os.SameFile reports as the same file as an existing
+// declared target (for example ~/real/x when ~/link/x is declared and
+// ~/link -> ~/real).
 func BuildFilePrunePlan(owned []string, declaredTargets []string, mode config.FilesMode) Plan {
 	switch mode {
 	case config.FilesModeNonDestructive:
@@ -192,12 +242,37 @@ func BuildFilePrunePlan(owned []string, declaredTargets []string, mode config.Fi
 	}
 
 	declared := make(map[string]struct{}, len(declaredTargets))
+	declaredFolded := make(map[string]struct{}, len(declaredTargets))
 	for _, target := range declaredTargets {
 		abs, err := normalizeFilePath(target)
 		if err != nil || abs == "" {
 			continue
 		}
 		declared[abs] = struct{}{}
+		declaredFolded[strings.ToLower(abs)] = struct{}{}
+	}
+
+	// Lstat of each existing declared target, built on first use: only
+	// prune candidates need it. Lstat resolves symlinked parents, so a
+	// declared path reached through a directory symlink matches its
+	// destination; the last component is not followed.
+	var declaredInfos []os.FileInfo
+	declaredInfosBuilt := false
+	sameAsDeclared := func(info os.FileInfo) bool {
+		if !declaredInfosBuilt {
+			declaredInfosBuilt = true
+			for abs := range declared {
+				if di, err := os.Lstat(abs); err == nil {
+					declaredInfos = append(declaredInfos, di)
+				}
+			}
+		}
+		for _, di := range declaredInfos {
+			if os.SameFile(info, di) {
+				return true
+			}
+		}
+		return false
 	}
 
 	var actions []Action
@@ -212,7 +287,14 @@ func BuildFilePrunePlan(owned []string, declaredTargets []string, mode config.Fi
 		if _, ok := declared[abs]; ok {
 			continue
 		}
-		if _, err := os.Lstat(abs); err != nil {
+		if _, ok := declaredFolded[strings.ToLower(abs)]; ok {
+			continue
+		}
+		info, err := os.Lstat(abs)
+		if err != nil {
+			continue
+		}
+		if sameAsDeclared(info) {
 			continue
 		}
 		actions = append(actions, Action{Type: ActionFilePrune, Name: abs})

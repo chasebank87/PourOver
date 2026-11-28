@@ -33,6 +33,9 @@ const (
 	// blob is missing or unreadable. The current config source is not used
 	// instead, since it may differ from what the generation froze.
 	DiffNoteFrozenUnavailable = "(frozen content unavailable; diff skipped)"
+	// DiffNoteFrozenDamaged: the stored generation's blob does not hash to
+	// the frozen content's hash, so it is not shown as the intended result.
+	DiffNoteFrozenDamaged = "(frozen content damaged; diff skipped)"
 )
 
 // Header label suffixes: the live side is what is on disk now, the pourover
@@ -47,7 +50,8 @@ const (
 // GenerationID, Value = blob hash). Only without a GenerationID (a preview
 // built from the current config) is the declared source under ConfigDir read
 // (templates are rendered, like apply without a generation); a stored
-// generation whose blob is missing gets DiffNoteFrozenUnavailable instead.
+// generation whose blob is missing gets DiffNoteFrozenUnavailable instead,
+// and one whose blob does not match its hash gets DiffNoteFrozenDamaged.
 type FileDiffOptions struct {
 	StateDir     string
 	GenerationID string
@@ -151,8 +155,11 @@ func fileDiff(a Action, opts FileDiffOptions) FileDiff {
 		return note(liveLabel, fmt.Sprintf("(read live file: %v; diff skipped)", err))
 	}
 
-	next, ok := newFileContent(a, opts)
-	if !ok {
+	next, err := newFileContent(a, opts)
+	if errors.Is(err, errFrozenDamaged) {
+		return note(oldLabel, DiffNoteFrozenDamaged)
+	}
+	if err != nil {
 		if opts.GenerationID != "" {
 			return note(oldLabel, DiffNoteFrozenUnavailable)
 		}
@@ -192,59 +199,80 @@ func readRegularFile(path string, limit int) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, int64(limit)+1))
 }
 
+// errNoContent means no source supplied the new bytes; errFrozenDamaged
+// means the generation blob exists but does not match its hash.
+var (
+	errNoContent     = errors.New("new content unavailable")
+	errFrozenDamaged = errors.New("frozen content damaged")
+)
+
 // newFileContent returns the bytes apply would write for a. With a
 // GenerationID only the frozen blob counts: falling back to the current
 // config source would show a payload the generation never froze (e.g. a
-// rollback to an older generation).
-func newFileContent(a Action, opts FileDiffOptions) ([]byte, bool) {
+// rollback to an older generation). A blob that does not hash to a.Value
+// returns errFrozenDamaged, so a damaged payload is never shown as the
+// intended result.
+func newFileContent(a Action, opts FileDiffOptions) ([]byte, error) {
 	if opts.Content != nil {
 		if data, err := opts.Content(a); err == nil {
-			return data, true
+			return data, nil
 		}
 	}
 	if opts.GenerationID != "" {
 		if opts.StateDir == "" || a.Value == "" {
-			return nil, false
+			return nil, errNoContent
 		}
 		// Bounded and non-blocking like the live read: a FIFO or huge
 		// file in the state dir must not hang or bloat the diff.
-		data, err := readRegularFile(generation.BlobPath(opts.StateDir, opts.GenerationID, a.Value), opts.MaxBytes)
+		path := generation.BlobPath(opts.StateDir, opts.GenerationID, a.Value)
+		data, err := readRegularFile(path, opts.MaxBytes)
 		if err != nil {
-			return nil, false
+			return nil, errNoContent
 		}
-		return data, true
+		sum := generation.HashBytes(data)
+		if len(data) > opts.MaxBytes {
+			// Over the cap: the caller skips it, but a damaged blob still
+			// says so. Hash the whole file, streamed.
+			if sum, err = generation.HashFile(path); err != nil {
+				return nil, errNoContent
+			}
+		}
+		if sum != a.Value {
+			return nil, errFrozenDamaged
+		}
+		return data, nil
 	}
 	if opts.ConfigDir == "" || a.Source == "" {
-		return nil, false
+		return nil, errNoContent
 	}
 	src, err := expandHomePath(a.Source)
 	if err != nil {
-		return nil, false
+		return nil, errNoContent
 	}
 	if !filepath.IsAbs(src) {
 		src = filepath.Join(opts.ConfigDir, src)
 	}
 	src = filepath.Clean(src)
 	if info, err := os.Stat(src); err != nil || !info.Mode().IsRegular() {
-		return nil, false
+		return nil, errNoContent
 	}
 	data, err := readRegularFile(src, opts.MaxBytes)
 	if err != nil {
-		return nil, false
+		return nil, errNoContent
 	}
 	// Over the cap (len > MaxBytes): returned as is, so the caller skips it.
 	if a.Type != ActionTemplateWrite || len(data) > opts.MaxBytes {
-		return data, true
+		return data, nil
 	}
 	ctx, err := tmpl.DefaultContext()
 	if err != nil {
-		return nil, false
+		return nil, errNoContent
 	}
 	rendered, err := tmpl.Render(string(data), ctx)
 	if err != nil {
-		return nil, false
+		return nil, errNoContent
 	}
-	return []byte(rendered), true
+	return []byte(rendered), nil
 }
 
 // isBinary reports whether data looks like a binary file: a NUL byte in the

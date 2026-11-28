@@ -565,9 +565,14 @@ func openRegular(path string) (*os.File, error) {
 	return f, nil
 }
 
+// ErrHashMismatch is wrapped by CopyVerified (and so CopyBlob and ReadBlob)
+// when the copied bytes do not match the expected hash.
+var ErrHashMismatch = errors.New("blob content hash mismatch")
+
 // CopyVerified streams r into w, hashing while copying, and returns the
 // number of bytes copied. When the SHA-256 of the bytes is not hash it is an
-// error; w has then received the wrong bytes and must be discarded.
+// error wrapping ErrHashMismatch; w has then received the wrong bytes and
+// must be discarded.
 func CopyVerified(w io.Writer, r io.Reader, hash string) (int64, error) {
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(w, h), r)
@@ -575,7 +580,7 @@ func CopyVerified(w io.Writer, r io.Reader, hash string) (int64, error) {
 		return n, err
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != hash {
-		return n, fmt.Errorf("blob content hash mismatch: want %s, got %s", hash, got)
+		return n, fmt.Errorf("%w: want %s, got %s", ErrHashMismatch, hash, got)
 	}
 	return n, nil
 }
@@ -645,11 +650,13 @@ type PruneOptions struct {
 	// KeepUnactivated is how many of the newest never-activated generations
 	// to keep (< 1 → DefaultKeepUnactivated).
 	KeepUnactivated int
-	// ActivationOrder optionally lists activated ids, most recently
-	// activated first (duplicates allowed). When set, the activated
-	// generations kept are the first KeepActivated distinct stored ones in
-	// this order (the ones rollback picks from), not the newest by creation
-	// time. Ids not in Activated are ignored.
+	// ActivationOrder optionally lists activated ids in keep priority
+	// order, usually most recently activated first (duplicates allowed; the
+	// engine lists confirmed activations before recovered ones). When set,
+	// the activated generations kept are the first KeepActivated distinct
+	// stored ones in this order (the ones rollback picks from), not the
+	// newest by creation time; activated ids past those slots are deleted.
+	// Ids not in Activated are ignored.
 	ActivationOrder []string
 }
 

@@ -237,11 +237,15 @@ func legacyActivations(stateDir string, recs []HistoryRecord, seen map[string]st
 }
 
 // pruneActivations returns what generation pruning needs: the set of
-// activated ids and the ids most recently activated first (see
-// ListActivations), plus the generations a rebuild of a corrupt
-// activations.json recorded as Recovered (they may have been activated), at
-// their creation time. An error means the activated set is not known
-// (history or activations.json unreadable), and callers must not prune.
+// activated ids and the order in which they claim the KeepActivated slots
+// (see generation.PruneOptions.ActivationOrder). Confirmed activations (see
+// ListActivations) come first, most recently activated first; after them
+// the generations a rebuild of a corrupt activations.json recorded as
+// Recovered (they may have been activated), newest created first. Recovered
+// generations so only fill slots that confirmed ones leave free and never
+// push a confirmed rollback target out. An error means the activated set is
+// not known (history or activations.json unreadable), and callers must not
+// prune.
 func pruneActivations(stateDir string) (map[string]struct{}, []string, error) {
 	stored, _, err := state.LoadActivations(stateDir)
 	if err != nil {
@@ -255,11 +259,7 @@ func pruneActivations(stateDir string) (map[string]struct{}, []string, error) {
 		id string
 		t  time.Time
 	}
-	all := make([]timedID, 0, len(acts)+len(stored))
-	for _, a := range acts {
-		t, _ := time.Parse(time.RFC3339Nano, a.At)
-		all = append(all, timedID{a.GenerationID, t})
-	}
+	var recovered []timedID
 	for _, r := range stored {
 		if !r.Recovered {
 			continue
@@ -268,14 +268,18 @@ func pruneActivations(stateDir string) (map[string]struct{}, []string, error) {
 		if err != nil {
 			continue
 		}
-		all = append(all, timedID{r.GenerationID, t})
+		recovered = append(recovered, timedID{r.GenerationID, t})
 	}
-	sort.SliceStable(all, func(i, j int) bool { return all[i].t.After(all[j].t) })
-	set := make(map[string]struct{}, len(all))
-	order := make([]string, 0, len(all))
-	for _, a := range all {
-		set[a.id] = struct{}{}
-		order = append(order, a.id)
+	sort.SliceStable(recovered, func(i, j int) bool { return recovered[i].t.After(recovered[j].t) })
+	set := make(map[string]struct{}, len(acts)+len(recovered))
+	order := make([]string, 0, len(acts)+len(recovered))
+	for _, a := range acts { // already most recent first
+		set[a.GenerationID] = struct{}{}
+		order = append(order, a.GenerationID)
+	}
+	for _, r := range recovered {
+		set[r.id] = struct{}{}
+		order = append(order, r.id)
 	}
 	return set, order, nil
 }
@@ -396,6 +400,7 @@ func BuildRollbackPlan(ctx context.Context, opts RollbackOptions) (PlanResult, e
 	res, err := planGeneration(ctx, generationPlanInput{
 		gen:                    gen,
 		stored:                 true,
+		historical:             true,
 		configDir:              configDir,
 		stateDir:               stateDir,
 		runner:                 opts.Runner,
