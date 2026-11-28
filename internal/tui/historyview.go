@@ -48,6 +48,9 @@ type HistoryModel struct {
 	loading bool
 	width   int
 	height  int
+	// loadErr is a failed history load; it survives tab switches (err is
+	// also used for transient messages that a tab switch clears).
+	loadErr string
 }
 
 // NewHistoryModel constructs a history list view, returning to home on esc.
@@ -61,6 +64,7 @@ func NewHistoryModel(home HomeModel) HistoryModel {
 	stateDir, err := paths.DefaultStateDir()
 	if err != nil {
 		m.err = err.Error()
+		m.loadErr = m.err
 		return m
 	}
 	m.stateDir = stateDir
@@ -116,11 +120,13 @@ func (m HistoryModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.loading = false
 		if msg.err != nil {
 			m.err = msg.err.Error()
+			m.loadErr = m.err
 			m.entries = nil
 			m.gens = nil
 			return m, nil
 		}
 		m.err = ""
+		m.loadErr = ""
 		m.entries = msg.entries
 		m.gens = msg.gens
 		m.genErr = ""
@@ -164,7 +170,7 @@ func (m HistoryModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				m.tab = historyTabApplies
 			}
-			m.err = ""
+			m.err = m.loadErr
 			return m, nil
 		case "enter":
 			if m.tab == historyTabApplies && len(m.entries) > 0 {

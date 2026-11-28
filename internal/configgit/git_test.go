@@ -228,7 +228,10 @@ func gitTestRepo(t *testing.T, dir string) {
 	}
 }
 
-func TestPushReconcile_ConflictAbortsRebase(t *testing.T) {
+// divergedRepos returns local repo a whose main has a commit that conflicts
+// with a commit already pushed to origin/main from another clone.
+func divergedRepos(t *testing.T) (a, file string) {
+	t.Helper()
 	root := t.TempDir()
 	remote := filepath.Join(root, "remote.git")
 	if err := os.Mkdir(remote, 0o755); err != nil {
@@ -238,7 +241,7 @@ func TestPushReconcile_ConflictAbortsRebase(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a := filepath.Join(root, "a")
+	a = filepath.Join(root, "a")
 	if err := os.Mkdir(a, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +255,7 @@ func TestPushReconcile_ConflictAbortsRebase(t *testing.T) {
 	if err := EnsureRemote(a, remote); err != nil {
 		t.Fatal(err)
 	}
-	file := "pourover.lua"
+	file = "pourover.lua"
 	if err := os.WriteFile(filepath.Join(a, file), []byte("return { v = 0 }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -293,6 +296,11 @@ func TestPushReconcile_ConflictAbortsRebase(t *testing.T) {
 	if err := Commit(a, "local change"); err != nil {
 		t.Fatal(err)
 	}
+	return a, file
+}
+
+func TestPushReconcile_ConflictAbortsRebase(t *testing.T) {
+	a, file := divergedRepos(t)
 	headBefore, err := output(a, "rev-parse", "HEAD")
 	if err != nil {
 		t.Fatal(err)
@@ -319,4 +327,64 @@ func TestPushReconcile_ConflictAbortsRebase(t *testing.T) {
 	if err != nil || string(data) != "return { v = 1 }\n" {
 		t.Fatalf("local file = %q err=%v", data, err)
 	}
+}
+
+// userMidRebase puts a into a manual `git pull --rebase` stopped on conflicts,
+// with the user's resolution written but not yet continued.
+func userMidRebase(t *testing.T) (a, file, head string) {
+	t.Helper()
+	a, file = divergedRepos(t)
+	if err := run(a, "pull", "--rebase", remoteName, "main"); err == nil {
+		t.Fatal("expected manual pull --rebase to stop on conflicts")
+	}
+	if !rebaseInProgress(a) {
+		t.Fatal("expected rebase in progress")
+	}
+	if err := os.WriteFile(filepath.Join(a, file), []byte("RESOLVED\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err := output(a, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a, file, head
+}
+
+func assertUserRebaseIntact(t *testing.T, a, file, head string, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected refusal while mid-rebase")
+	}
+	if !strings.Contains(err.Error(), "middle of a rebase") || strings.Contains(err.Error(), "aborted") {
+		t.Fatalf("error message = %v", err)
+	}
+	if !rebaseInProgress(a) {
+		t.Fatal("user's rebase was aborted")
+	}
+	got, herr := output(a, "rev-parse", "HEAD")
+	if herr != nil {
+		t.Fatal(herr)
+	}
+	if got != head {
+		t.Fatalf("HEAD moved during user's rebase: %s -> %s", head, got)
+	}
+	data, rerr := os.ReadFile(filepath.Join(a, file))
+	if rerr != nil || string(data) != "RESOLVED\n" {
+		t.Fatalf("conflict resolution lost: %q err=%v", data, rerr)
+	}
+}
+
+func TestPushReconcile_RefusesWhenUserMidRebase(t *testing.T) {
+	a, file, head := userMidRebase(t)
+	err := PushReconcile(a, "main")
+	assertUserRebaseIntact(t, a, file, head, err)
+}
+
+func TestCommitAndPushIfDirty_RefusesWhenUserMidRebase(t *testing.T) {
+	a, file, head := userMidRebase(t)
+	pushed, err := CommitAndPushIfDirty(a, "main", time.Unix(0, 0))
+	if pushed {
+		t.Fatal("pushed during user's rebase")
+	}
+	assertUserRebaseIntact(t, a, file, head, err)
 }

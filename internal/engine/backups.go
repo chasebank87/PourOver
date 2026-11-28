@@ -787,7 +787,10 @@ func swapIntoPlace(item, target, old string) (restored bool, err error) {
 		}
 		return true, err
 	}
-	return true, removeTree(old)
+	// The restore is in place; the old copy lives in the caller's stage dir,
+	// which is removed anyway, so a failed cleanup is not a failed restore.
+	_ = removeTree(old)
+	return true, nil
 }
 
 // swapRename is os.Rename; a variable so tests can make it fail.

@@ -160,6 +160,12 @@ func Push(dir, branch string) error {
 
 // PushReconcile pushes, and on non-fast-forward rejection pulls --rebase then pushes again.
 func PushReconcile(dir, branch string) error {
+	// A rebase already in progress belongs to the user (for example a manual
+	// `git pull --rebase` stopped on conflicts). Pulling would fail and the
+	// failure path would abort it, discarding their resolutions, so refuse.
+	if rebaseInProgress(dir) {
+		return errRebaseInProgress(dir)
+	}
 	_ = run(dir, "fetch", remoteName)
 	err := Push(dir, branch)
 	if err == nil {
@@ -175,6 +181,13 @@ func PushReconcile(dir, branch string) error {
 		return fmt.Errorf("push after rebase: %w", err)
 	}
 	return nil
+}
+
+// errRebaseInProgress is returned when dir is already mid-rebase before
+// pourover touches it. pourover never commits onto, pulls into, or aborts a
+// rebase it did not start.
+func errRebaseInProgress(dir string) error {
+	return fmt.Errorf("%s is in the middle of a rebase; not committing or pushing\nfix: in %s resolve any conflicts and run `git rebase --continue` (or `git rebase --abort`), then `pourover config push`", dir, dir)
 }
 
 // rebaseFailure aborts a rebase left in progress by a failed pull --rebase so
@@ -258,6 +271,11 @@ func EnsureBranch(dir, name string) error {
 // pushes (rebasing onto remote when needed). Nested dirty git worktrees that
 // do not change the parent index no longer block push.
 func CommitAndPushIfDirty(dir, branch string, at time.Time) (pushed bool, err error) {
+	// Committing during a user's rebase would land the sync commit on the
+	// rebase's detached HEAD; refuse before staging anything.
+	if rebaseInProgress(dir) {
+		return false, errRebaseInProgress(dir)
+	}
 	dirty, err := StatusDirty(dir)
 	if err != nil {
 		return false, err

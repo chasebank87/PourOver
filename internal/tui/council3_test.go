@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -413,5 +414,16 @@ func TestDoctorView_SummaryCountsWarnings(t *testing.T) {
 	}}}
 	if view := m.View(); !strings.Contains(view, "All checks passed (1 warning).") {
 		t.Fatalf("view = %q, want the warning count in the summary", view)
+	}
+}
+
+func TestHistoryView_TabKeepsLoadError(t *testing.T) {
+	m := HistoryModel{}
+	next, _ := m.Update(historyLoadedMsg{err: errors.New("permission denied")})
+	m = next.(HistoryModel)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = next.(HistoryModel)
+	if m.err != "permission denied" {
+		t.Fatalf("err after tab = %q, want the load error kept", m.err)
 	}
 }
