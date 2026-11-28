@@ -28,7 +28,7 @@ func TestStartBrewHeartbeat_EmitsWhenSilent(t *testing.T) {
 	var mu sync.Mutex
 	var buf bytes.Buffer
 	w := newActivityWriter(&lockedWriter{mu: &mu, buf: &buf})
-	stop := startBrewHeartbeat(w, w, []string{"install", "--cask", "anaconda"}, 20*time.Millisecond)
+	stop := startBrewHeartbeat(w, []string{"install", "--cask", "anaconda"}, 20*time.Millisecond)
 	defer stop()
 
 	// Stay silent long enough for at least one heartbeat.
@@ -47,7 +47,7 @@ func TestStartBrewHeartbeat_SkipsWhenActive(t *testing.T) {
 	var mu sync.Mutex
 	var buf bytes.Buffer
 	w := newActivityWriter(&lockedWriter{mu: &mu, buf: &buf})
-	stop := startBrewHeartbeat(w, w, []string{"install", "fzf"}, 25*time.Millisecond)
+	stop := startBrewHeartbeat(w, []string{"install", "fzf"}, 25*time.Millisecond)
 	defer stop()
 
 	deadline := time.Now().Add(80 * time.Millisecond)

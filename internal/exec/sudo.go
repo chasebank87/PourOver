@@ -42,3 +42,12 @@ func sudoValidate(ctx context.Context, beforeAuth func()) error {
 	}
 	return nil
 }
+
+// StubSudoForTesting replaces the `sudo -v` credential check (used by cask
+// installs/removes, PAM and system defaults) and returns a restore func.
+// Tests in other packages use it so they never prompt for a real password.
+func StubSudoForTesting(fn func(ctx context.Context, beforeAuth func()) error) (restore func()) {
+	prev := ensureSudo
+	ensureSudo = fn
+	return func() { ensureSudo = prev }
+}

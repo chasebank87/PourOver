@@ -113,7 +113,6 @@ func TestPlanUpdate_PlanLoadedMsg(t *testing.T) {
 	}
 }
 
-
 func TestHomeUpdate_EnterOnPlanOpensPlanView(t *testing.T) {
 	m := newTestHome()
 	m.cursor = 0 // Plan

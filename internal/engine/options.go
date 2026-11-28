@@ -40,4 +40,11 @@ type ApplyOptions struct {
 	// BeforePrompt parks fancy UI before y/n confirms (prune / uninstall) so the
 	// live progress bar is not glued onto the prompt.
 	BeforePrompt func()
+	// RemovesConfirmed means the user already confirmed this plan's package
+	// removes (the one-time opt-in prompt for held-back removes), so apply
+	// does not ask about them again.
+	RemovesConfirmed bool
+	// Warn receives non-fatal warnings (e.g. --yes uninstalling more than
+	// LargeRemoveThreshold packages). Nil writes them to Stderr (or Stdout).
+	Warn func(msg string)
 }

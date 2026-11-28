@@ -5,17 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"time"
 
-	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/engine"
 	"github.com/chasebank87/PourOver/internal/paths"
 	"github.com/chasebank87/PourOver/internal/plan"
 	"github.com/chasebank87/PourOver/internal/policy"
+	"github.com/chasebank87/PourOver/internal/selfupdate"
+	"github.com/chasebank87/PourOver/internal/state"
 	"github.com/chasebank87/PourOver/internal/ui"
+	"github.com/chasebank87/PourOver/internal/version"
 	"github.com/spf13/cobra"
 )
 
@@ -25,6 +26,7 @@ func NewUpgradeCmd() *cobra.Command {
 	var autoYes bool
 	var skipSelf bool
 	var quiet bool
+	var prune bool
 	cmd := &cobra.Command{
 		Use:   "upgrade",
 		Short: "Update pourover, upgrade declared packages, then reapply",
@@ -32,59 +34,81 @@ func NewUpgradeCmd() *cobra.Command {
 then runs brew update, upgrades each declared formula/cask (brew) and
 Mac App Store app (mas) that is installed and outdated, then rebuilds the
 apply plan and reconciles.
-Use --dry-run to preview package upgrade and apply actions (skips self-update;
-still runs brew update so outdated detection is current).
+A failed self-update (offline, rate-limited) prints a warning and the package
+upgrades continue. A successful self-update takes effect on the next run; the
+rest of this upgrade runs with the current binary. Development builds skip
+self-update (use pourover self-update --force).
+Use --dry-run to preview package upgrade and apply actions without modifying
+the system: it skips self-update and brew update, so outdated detection uses
+Homebrew's existing local index.
 Use --skip-self-update to only upgrade packages.
 By default each action is printed as it runs on interactive terminals with a
-progress bar; use --quiet for summary-only output.`,
+progress bar; use --quiet for summary-only output.
+Ctrl-C cancels the running brew/mas step, skips the rest, and exits 130.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runUpgrade(cmd, dryRun, autoYes, skipSelf, quiet)
+			return runUpgrade(cmd, upgradeFlags{dryRun: dryRun, autoYes: autoYes, skipSelf: skipSelf, quiet: quiet, prune: prune})
 		},
 	}
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "preview upgrade and apply actions without modifying the system")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "preview upgrade and apply actions without modifying the system (skips self-update and brew update)")
 	cmd.Flags().BoolVar(&autoYes, "yes", false, "skip confirmation prompts during the apply phase")
 	cmd.Flags().BoolVar(&skipSelf, "skip-self-update", false, "do not self-update the pourover binary")
 	cmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "suppress per-action progress output")
-	return cmd
+	cmd.Flags().BoolVar(&prune, "prune", false, "also remove installed packages/taps/apps that config does not declare: removes held-back undeclared packages and saves the opt-in")
+	return markJSON(cmd)
 }
 
-func runUpgrade(cmd *cobra.Command, dryRun, autoYes, skipSelf, quiet bool) error {
-	if !dryRun && !skipSelf {
-		if err := runSelfUpdate(cmd, nil); err != nil {
-			return fmt.Errorf("self-update: %w", err)
-		}
-	}
+type upgradeFlags struct {
+	dryRun, autoYes, skipSelf, quiet, prune bool
+}
 
+func runUpgrade(cmd *cobra.Command, flags upgradeFlags) error {
+	dryRun, quiet := flags.dryRun, flags.quiet
 	configPath, verbose, asJSON, err := planDisplayOptions(cmd)
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(configPath); err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("config not found at %s (run `pourover init` to scaffold)", configPath)
+	if asJSON && !dryRun {
+		return usageErrorf("--json is only supported with upgrade --dry-run")
+	}
+	stateDir, err := paths.DefaultStateDir()
+	if err != nil {
+		return err
+	}
+	if !dryRun {
+		lk, err := engine.AcquireRunLock(stateDir)
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("config file: %w", err)
+		defer lk.Release()
+	}
+	if !dryRun && !flags.skipSelf {
+		upgradeSelfUpdate(cmd, version.Version)
+	}
+
+	if err := requireConfigForRun(configPath); err != nil {
+		return err
 	}
 	if verbose {
 		ui.Mutedf(cmd.ErrOrStderr(), "using config %s", configPath)
 	}
 
 	runner := discovery.NewExecRunner()
-	if _, err := config.LoadManifest(configPath); err != nil {
-		return fmt.Errorf("load config: %w", err)
-	}
-	upgradePlan, err := engine.BuildUpgradePlan(cmd.Context(), configPath, runner, nil)
+	upgradePlan, err := upgradePlanFor(cmd.Context(), configPath, runner, dryRun)
 	if err != nil {
 		return err
 	}
 
 	if dryRun {
-		applyPlan, err := buildPlan(cmd.Context(), configPath, runner)
+		// Same plan options as the real run below (minus Persist), so
+		// --prune previews exactly the removes the upgrade would make.
+		applyRes, err := engine.PlanFor(cmd.Context(), upgradeApplyPlanOptions(configPath, runner, stateDir, flags.prune, false))
 		if err != nil {
 			return err
 		}
-		combined := plan.MergePlans(upgradePlan, applyPlan)
-		return printPlan(combined, asJSON)
+		printConfigWarnings(cmd.ErrOrStderr(), applyRes.Warnings)
+		combined := plan.MergePlans(upgradePlan, applyRes.Plan)
+		return printPlan(cmd, planView{Plan: combined, Deferred: applyRes.DeferredRemoves, Title: "upgrade (dry run)"}, asJSON)
 	}
 
 	out := cmd.ErrOrStderr()
@@ -92,12 +116,14 @@ func runUpgrade(cmd *cobra.Command, dryRun, autoYes, skipSelf, quiet bool) error
 	var progress engine.Progress
 	var brewOut io.Writer = out
 	fancy := ui.Enabled(out, quiet) && len(upgradePlan.Actions) > 0
+	var beforeAuth func()
 	if fancy {
 		session = ui.NewSession(out, "upgrade")
 		session.Start(len(upgradePlan.Actions))
 		session.SetPhase("packages")
 		progress = session.ProgressAdapter()
 		brewOut = session
+		beforeAuth = session.PrepareAuth
 	} else {
 		if p := applyProgress(out, quiet); p != nil {
 			progress = engine.Progress(p)
@@ -113,10 +139,11 @@ func runUpgrade(cmd *cobra.Command, dryRun, autoYes, skipSelf, quiet bool) error
 		}
 	} else {
 		result, err := engine.UpgradePackages(cmd.Context(), runner, upgradePlan, engine.UpgradeOptions{
-			Quiet:    quiet,
-			Progress: progress,
-			Stdout:   brewOut,
-			Stderr:   brewOut,
+			Quiet:      quiet,
+			Progress:   progress,
+			Stdout:     brewOut,
+			Stderr:     brewOut,
+			BeforeAuth: beforeAuth,
 		})
 		upgradeErr = err
 		if session != nil {
@@ -130,26 +157,75 @@ func runUpgrade(cmd *cobra.Command, dryRun, autoYes, skipSelf, quiet bool) error
 		}
 	}
 
-	stateDir, err := paths.DefaultStateDir()
+	if err := cmd.Context().Err(); err != nil {
+		return errors.Join(upgradeErr, err)
+	}
+	applyRes, err := engine.PlanFor(cmd.Context(), upgradeApplyPlanOptions(configPath, runner, stateDir, flags.prune, true))
 	if err != nil {
 		return errors.Join(upgradeErr, err)
 	}
-	applyRes, err := engine.BuildPlanResult(cmd.Context(), configPath, runner, discovery.NewExecDefaultsRunner(), nil, stateDir, time.Now())
+	printConfigWarnings(cmd.ErrOrStderr(), applyRes.Warnings)
+	applyRes, optedIn, err := resolveDeferredRemoves(cmd, stateDir, applyRes, flags.autoYes)
 	if err != nil {
 		return errors.Join(upgradeErr, err)
 	}
 	opts := applyOptions{
-		mode:         policy.ResolveModeFromManifest(applyRes.Manifest),
-		autoYes:      autoYes,
-		quiet:        quiet,
-		configPath:   configPath,
-		configDir:    filepath.Dir(configPath),
-		stateDir:     stateDir,
-		manifest:     applyRes.Manifest,
-		generationID: applyRes.GenerationID,
-		now:          time.Now,
+		mode:              policy.ResolveModeFromManifest(applyRes.Manifest),
+		autoYes:           flags.autoYes,
+		quiet:             quiet,
+		configPath:        configPath,
+		configDir:         filepath.Dir(configPath),
+		stateDir:          stateDir,
+		manifest:          applyRes.Manifest,
+		generationID:      applyRes.GenerationID,
+		now:               time.Now,
+		kind:              state.HistoryKindUpgrade,
+		removalsConfirmed: flags.prune || optedIn,
+		removesConfirmed:  optedIn,
 	}
 	return errors.Join(upgradeErr, executeApply(cmd, runner, applyRes.Plan, opts))
+}
+
+// upgradeApplyPlanOptions are the reapply plan options for upgrade; dry runs
+// pass persist=false and otherwise plan exactly like the real run.
+func upgradeApplyPlanOptions(configPath string, runner discovery.Runner, stateDir string, prune, persist bool) engine.PlanOptions {
+	return engine.PlanOptions{
+		ConfigPath:             configPath,
+		Runner:                 runner,
+		DefaultsRunner:         discovery.NewExecDefaultsRunner(),
+		StateDir:               stateDir,
+		At:                     time.Now(),
+		Persist:                persist,
+		AllowFirstApplyRemoves: prune,
+	}
+}
+
+// upgradeSelfUpdate runs the self-update step of upgrade. It never fails the
+// upgrade: development builds are skipped with a note, and errors (offline,
+// rate-limited, checksum failure) are reported as warnings on stderr.
+func upgradeSelfUpdate(cmd *cobra.Command, current string) {
+	errOut := cmd.ErrOrStderr()
+	if !selfupdate.IsReleaseVersion(current) {
+		ui.Mutedf(errOut, "Skipping self-update: development build (version %q); run `pourover self-update --force` to install the latest release.", current)
+		return
+	}
+	res, err := selfUpdateFn(selfupdate.Options{Current: current, Stdout: cmd.OutOrStdout()})
+	if err != nil {
+		ui.Warnf(errOut, "Warning: self-update failed: %v (continuing with package upgrades)", err)
+		return
+	}
+	if res.Updated {
+		ui.Mutedf(errOut, "pourover %s takes effect on the next run; this upgrade continues with %s.", res.LatestTag, current)
+	}
+}
+
+// upgradePlanFor builds the package upgrade plan. Dry runs skip `brew update`
+// because it rewrites Homebrew's local index.
+func upgradePlanFor(ctx context.Context, configPath string, runner discovery.Runner, dryRun bool) (plan.Plan, error) {
+	if dryRun {
+		return engine.PreviewUpgradePlan(ctx, configPath, runner, nil)
+	}
+	return engine.BuildUpgradePlan(ctx, configPath, runner, nil)
 }
 
 // buildUpgradePlanForTest is used by tests with a custom runner.

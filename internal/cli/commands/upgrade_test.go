@@ -1,12 +1,16 @@
 package commands
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/chasebank87/PourOver/internal/plan"
+	"github.com/chasebank87/PourOver/internal/selfupdate"
 	"github.com/spf13/cobra"
 )
 
@@ -70,4 +74,151 @@ func TestUpgradeDryRun_MergesPlans(t *testing.T) {
 		t.Fatalf("combined types = %v, want upgrade then install", types)
 	}
 	_ = cobra.Command{}
+}
+
+func stubSelfUpdate(t *testing.T, fn func(selfupdate.Options) (selfupdate.Result, error)) {
+	t.Helper()
+	prev := selfUpdateFn
+	selfUpdateFn = fn
+	t.Cleanup(func() { selfUpdateFn = prev })
+}
+
+func newBufferedCmd() (*cobra.Command, *bytes.Buffer, *bytes.Buffer) {
+	cmd := &cobra.Command{}
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	return cmd, &out, &errOut
+}
+
+func TestUpgradeSelfUpdate_DevBuildSkipped(t *testing.T) {
+	for _, current := range []string{"dev", "", "abc123"} {
+		stubSelfUpdate(t, func(selfupdate.Options) (selfupdate.Result, error) {
+			t.Fatalf("self-update must not run for %q", current)
+			return selfupdate.Result{}, nil
+		})
+		cmd, _, errOut := newBufferedCmd()
+		upgradeSelfUpdate(cmd, current)
+		if !strings.Contains(errOut.String(), "Skipping self-update: development build") {
+			t.Fatalf("stderr = %q", errOut.String())
+		}
+		if n := strings.Count(strings.TrimSpace(errOut.String()), "\n"); n != 0 {
+			t.Fatalf("note should be one line, got %q", errOut.String())
+		}
+	}
+}
+
+func TestUpgradeSelfUpdate_FailureIsWarning(t *testing.T) {
+	stubSelfUpdate(t, func(selfupdate.Options) (selfupdate.Result, error) {
+		return selfupdate.Result{}, errors.New("fetch release: HTTP 403: rate limited")
+	})
+	cmd, out, errOut := newBufferedCmd()
+	upgradeSelfUpdate(cmd, "0.1.0")
+	if !strings.Contains(errOut.String(), "Warning: self-update failed: fetch release: HTTP 403") ||
+		!strings.Contains(errOut.String(), "continuing with package upgrades") {
+		t.Fatalf("stderr = %q", errOut.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("warning should go to stderr, stdout = %q", out.String())
+	}
+}
+
+func TestUpgradeSelfUpdate_UpdatedNotesNextRun(t *testing.T) {
+	var got selfupdate.Options
+	stubSelfUpdate(t, func(o selfupdate.Options) (selfupdate.Result, error) {
+		got = o
+		return selfupdate.Result{Updated: true, CurrentTag: "0.1.0", LatestTag: "0.2.0"}, nil
+	})
+	cmd, _, errOut := newBufferedCmd()
+	upgradeSelfUpdate(cmd, "0.1.0")
+	if got.Current != "0.1.0" || got.Force {
+		t.Fatalf("options = %+v", got)
+	}
+	if !strings.Contains(errOut.String(), "pourover 0.2.0 takes effect on the next run") {
+		t.Fatalf("stderr = %q", errOut.String())
+	}
+}
+
+func TestUpgradeSelfUpdate_UpToDateNoNote(t *testing.T) {
+	stubSelfUpdate(t, func(selfupdate.Options) (selfupdate.Result, error) {
+		return selfupdate.Result{CurrentTag: "0.2.0", LatestTag: "0.2.0"}, nil
+	})
+	cmd, _, errOut := newBufferedCmd()
+	upgradeSelfUpdate(cmd, "0.2.0")
+	if errOut.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", errOut.String())
+	}
+}
+
+func TestSelfUpdateCmd_DevBuildRequiresForce(t *testing.T) {
+	called := false
+	var got selfupdate.Options
+	stubSelfUpdate(t, func(o selfupdate.Options) (selfupdate.Result, error) {
+		called = true
+		got = o
+		return selfupdate.Result{Updated: true}, nil
+	})
+	cmd, _, _ := newBufferedCmd()
+	err := runSelfUpdate(cmd, "dev", false)
+	if err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("err = %v, want --force hint", err)
+	}
+	if called {
+		t.Fatal("self-update ran without --force on a dev build")
+	}
+	if err := runSelfUpdate(cmd, "dev", true); err != nil {
+		t.Fatal(err)
+	}
+	if !called || !got.Force || got.Current != "dev" {
+		t.Fatalf("forced options = %+v called=%v", got, called)
+	}
+}
+
+func TestSelfUpdateCmd_HasForceFlag(t *testing.T) {
+	if NewSelfUpdateCmd().Flags().Lookup("force") == nil {
+		t.Fatal("self-update missing --force")
+	}
+}
+
+type brewUpdateRecorder struct {
+	stubBrewRunner
+	updated bool
+}
+
+func (r *brewUpdateRecorder) Run(ctx context.Context, args ...string) ([]byte, error) {
+	if len(args) == 1 && args[0] == "update" {
+		r.updated = true
+	}
+	return r.stubBrewRunner.Run(ctx, args...)
+}
+
+func TestUpgradePlanFor_DryRunSkipsBrewUpdate(t *testing.T) {
+	root := t.TempDir()
+	configPath := filepath.Join(root, "pourover.lua")
+	if err := os.WriteFile(configPath, []byte(`return {
+  packages = { formulae = { "git" }, casks = {} },
+  files = { links = {} },
+  policy = { uninstall_mode = "safe" },
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dry := &brewUpdateRecorder{stubBrewRunner: stubBrewRunner{formulae: "git\n"}}
+	p, err := upgradePlanFor(context.Background(), configPath, dry, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dry.updated {
+		t.Fatal("dry run ran brew update")
+	}
+	if names := plan.ActionNames(p, plan.ActionFormulaUpgrade); len(names) != 1 || names[0] != "git" {
+		t.Fatalf("formula upgrades = %v", names)
+	}
+
+	live := &brewUpdateRecorder{stubBrewRunner: stubBrewRunner{formulae: "git\n"}}
+	if _, err := upgradePlanFor(context.Background(), configPath, live, false); err != nil {
+		t.Fatal(err)
+	}
+	if !live.updated {
+		t.Fatal("real upgrade should run brew update")
+	}
 }

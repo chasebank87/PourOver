@@ -3,6 +3,7 @@ package exec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -76,42 +77,69 @@ type DefaultsApplyOptions struct {
 // ApplyDefaultsWrites runs defaults_write actions then restarts affected UI apps.
 // Domains under /Library/Preferences are written via `sudo defaults` (admin).
 // Admin credentials are cached once with sudo -v before the first system write.
+//
+// A failing write is reported and the remaining writes still run; if sudo -v
+// fails, the system-domain writes are skipped (one reported failure) and user
+// domains still apply. Apps for every domain that was written are restarted
+// even when other writes failed. Returns successes and joined errors.
 func ApplyDefaultsWrites(ctx context.Context, applier DefaultsApplier, p plan.Plan, opts DefaultsApplyOptions, progress Progress) (int, error) {
 	n := 0
 	domains := map[string]struct{}{}
 	sudoReady := false
+	var sudoErr error
+	var errs []error
 	for _, a := range p.Actions {
 		if a.Type != plan.ActionDefaultsWrite {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		system := isSystemDefaultsDomain(a.Domain)
+		if system && sudoErr != nil {
+			continue // already reported once
+		}
 		report(progress, a)
 		args, err := defaultsWriteArgs(a)
 		if err != nil {
-			return n, err
+			reportFailure(progress, err)
+			errs = append(errs, err)
+			continue
 		}
-		if isSystemDefaultsDomain(a.Domain) {
+		if system {
 			if !sudoReady {
 				if err := EnsureSudo(ctx, opts.BeforeAuth); err != nil {
-					return n, err
+					sudoErr = fmt.Errorf("system preferences skipped: %w", err)
+					reportFailure(progress, sudoErr)
+					errs = append(errs, sudoErr)
+					continue
 				}
 				sudoReady = true
 			}
 			if err := elevatedDefaultsWrite(ctx, opts.Timeout, args, nil); err != nil {
-				return n, fmt.Errorf("writing system preference %s %s: %w", a.Domain, a.Key, err)
+				err = fmt.Errorf("writing system preference %s %s: %w", a.Domain, a.Key, err)
+				reportFailure(progress, err)
+				errs = append(errs, err)
+				continue
 			}
 		} else if _, err := applier.Defaults(ctx, args...); err != nil {
-			return n, err
+			reportFailure(progress, err)
+			errs = append(errs, err)
+			continue
 		}
 		domains[a.Domain] = struct{}{}
 		n++
 	}
-	if n == 0 {
-		return 0, nil
+	if n > 0 {
+		// Use a fresh context so an interrupt still restarts apps whose
+		// preferences were already written.
+		killCtx := context.WithoutCancel(ctx)
+		for _, proc := range killallForDomains(domains) {
+			_ = applier.Killall(killCtx, proc) // process may not be running
+		}
 	}
-	for _, proc := range killallForDomains(domains) {
-		_ = applier.Killall(ctx, proc) // process may not be running
-	}
-	return n, nil
+	return n, errors.Join(errs...)
 }
 
 func isSystemDefaultsDomain(domain string) bool {

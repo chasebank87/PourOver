@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"strings"
 
 	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/discovery"
@@ -19,6 +18,9 @@ type UpgradeOptions struct {
 	Stdout    io.Writer
 	Stderr    io.Writer
 	MasRunner discovery.MasRunner // nil → NewExecMasRunner when mas upgrades run
+	// BeforeAuth parks fancy UI (or hands the terminal over, in the TUI)
+	// before the sudo password prompt that precedes cask upgrades.
+	BeforeAuth func()
 }
 
 // UpgradeResult summarizes brew/mas upgrade outcomes for declared outdated packages.
@@ -34,14 +36,27 @@ type UpgradeResult struct {
 // When DiscoverMasOutdated fails because mas is not on PATH, planning continues
 // without mas upgrades (same soft-skip as BuildPlanWith).
 func BuildUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner) (plan.Plan, error) {
+	return buildUpgradePlan(ctx, configPath, runner, masRunner, true)
+}
+
+// PreviewUpgradePlan is BuildUpgradePlan without `brew update`, for dry runs:
+// `brew update` rewrites Homebrew's local index, so a preview must not run it.
+// Outdated detection uses whatever index Homebrew already has.
+func PreviewUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner) (plan.Plan, error) {
+	return buildUpgradePlan(ctx, configPath, runner, masRunner, false)
+}
+
+func buildUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner, refreshBrew bool) (plan.Plan, error) {
 	manifest, err := config.LoadManifest(configPath)
 	if err != nil {
 		return plan.Plan{}, fmt.Errorf("load config: %w", err)
 	}
 	// Refresh Homebrew's formula/cask index before outdated discovery so
-	// upgrade/dry-run see current versions (same as a manual brew update).
-	if err := exec.UpdateBrew(ctx, runner); err != nil {
-		return plan.Plan{}, err
+	// upgrade sees current versions (same as a manual brew update).
+	if refreshBrew {
+		if err := exec.UpdateBrew(ctx, runner); err != nil {
+			return plan.Plan{}, err
+		}
 	}
 	brewState, err := discovery.DiscoverBrew(ctx, runner)
 	if err != nil {
@@ -84,6 +99,8 @@ func BuildUpgradePlan(ctx context.Context, configPath string, runner discovery.R
 
 // UpgradePackages runs formula_upgrade, cask_upgrade, and mas_upgrade actions.
 // It does not self-update pourover, build apply plans, or create UI sessions.
+// Cancelling ctx kills the running brew/mas subprocess and skips the rest.
+// Failures are counted whether or not opts.Progress is set.
 func UpgradePackages(ctx context.Context, runner discovery.Runner, p plan.Plan, opts UpgradeOptions) (UpgradeResult, error) {
 	brewOut := opts.Stderr
 	if brewOut == nil {
@@ -92,17 +109,11 @@ func UpgradePackages(ctx context.Context, runner discovery.Runner, p plan.Plan, 
 	mutRunner := brewRunnerWithProgress(runner, brewOut, opts.Quiet)
 	masRunner := masRunnerWithProgress(opts.MasRunner, brewOut, opts.Quiet)
 
-	failures := 0
-	var progress exec.Progress
-	if opts.Progress != nil {
-		progress = func(line string) {
-			if strings.HasPrefix(line, "failed:") {
-				failures++
-			}
-			opts.Progress(line)
-		}
-	}
-
-	n, err := exec.ApplyUpgrades(ctx, mutRunner, resolveMasRunner(masRunner), p, progress)
-	return UpgradeResult{Upgraded: n, Failures: failures}, err
+	counter := newFailureCounter(opts.Progress)
+	var n int
+	err := counter.track(func() (err error) {
+		n, err = exec.ApplyUpgrades(ctx, mutRunner, resolveMasRunner(masRunner), p, opts.BeforeAuth, counter.progress)
+		return err
+	})
+	return UpgradeResult{Upgraded: n, Failures: counter.n}, err
 }

@@ -20,15 +20,19 @@ func InstallMas(ctx context.Context, runner discovery.MasRunner, id string) erro
 	if getErr == nil {
 		return nil
 	}
+	installCmd := "mas install " + id
 	if masGetUnknown(getErr) {
 		return fmt.Errorf(
-			"mas install %s: %w; sign in to the App Store (Media & Purchases) and retry. First-time apps must be gotten onto this Apple Account. Open the page with: mas open %s",
-			id, installErr, id,
+			"%w; sign in to the App Store (Media & Purchases) and retry. First-time apps must be gotten onto this Apple Account. Open the page with: mas open %s",
+			wrapRunErr(installCmd, installErr), id,
 		)
 	}
+	// ExecMasRunner errors already start with "mas install <id>: "; drop it
+	// so the composite names each command once.
+	installMsg := strings.TrimPrefix(installErr.Error(), installCmd+": ")
 	return fmt.Errorf(
-		"mas get %s: %w (after mas install failed: %v); sign in to the App Store (Media & Purchases) and retry. First-time apps must be gotten onto this Apple Account. Open the page with: mas open %s",
-		id, getErr, installErr, id,
+		"%w (after %s failed: %s); sign in to the App Store (Media & Purchases) and retry. First-time apps must be gotten onto this Apple Account. Open the page with: mas open %s",
+		wrapRunErr("mas get "+id, getErr), installCmd, installMsg, id,
 	)
 }
 
@@ -52,7 +56,7 @@ func RemoveMasApps(ctx context.Context, runner discovery.MasRunner, ids []string
 	}
 	args := append([]string{"uninstall"}, ids...)
 	if _, err := runner.Run(ctx, args...); err != nil {
-		return fmt.Errorf("mas uninstall %s: %w", strings.Join(ids, " "), err)
+		return wrapRunErr("mas uninstall "+strings.Join(ids, " "), err)
 	}
 	return nil
 }
@@ -65,6 +69,10 @@ func ApplyMasInstalls(ctx context.Context, runner discovery.MasRunner, p plan.Pl
 	for _, a := range p.Actions {
 		if a.Type != plan.ActionMasInstall {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
 		}
 		report(progress, a)
 		if err := InstallMas(ctx, runner, a.Value); err != nil {

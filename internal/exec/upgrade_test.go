@@ -25,14 +25,31 @@ func (r *upgradeRecordingRunner) Run(ctx context.Context, args ...string) ([]byt
 	return nil, fmt.Errorf("unexpected brew args: %v", args)
 }
 
+// stubUpgradeSudo replaces the sudo -v check and counts calls.
+func stubUpgradeSudo(t *testing.T, err error) *int {
+	t.Helper()
+	calls := 0
+	orig := ensureSudo
+	ensureSudo = func(ctx context.Context, beforeAuth func()) error {
+		calls++
+		if beforeAuth != nil {
+			beforeAuth()
+		}
+		return err
+	}
+	t.Cleanup(func() { ensureSudo = orig })
+	return &calls
+}
+
 func TestApplyUpgrades_FormulaAndCask(t *testing.T) {
+	stubUpgradeSudo(t, nil)
 	runner := &upgradeRecordingRunner{}
 	p := plan.Plan{Actions: []plan.Action{
 		{Type: plan.ActionFormulaUpgrade, Name: "git"},
 		{Type: plan.ActionCaskUpgrade, Name: "raycast"},
 		{Type: plan.ActionFormulaInstall, Name: "fzf"},
 	}}
-	n, err := ApplyUpgrades(context.Background(), runner, nil, p, nil)
+	n, err := ApplyUpgrades(context.Background(), runner, nil, p, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,6 +72,7 @@ func TestUpgradeMas_RunsMasUpgrade(t *testing.T) {
 }
 
 func TestApplyUpgrades_MasUpgrade(t *testing.T) {
+	stubUpgradeSudo(t, nil)
 	brew := &upgradeRecordingRunner{}
 	mas := &recordingMasRunner{}
 	p := plan.Plan{Actions: []plan.Action{
@@ -63,7 +81,7 @@ func TestApplyUpgrades_MasUpgrade(t *testing.T) {
 		{Type: plan.ActionCaskUpgrade, Name: "raycast"},
 		{Type: plan.ActionMasInstall, Name: "Keynote", Value: "409183694"},
 	}}
-	n, err := ApplyUpgrades(context.Background(), brew, mas, p, nil)
+	n, err := ApplyUpgrades(context.Background(), brew, mas, p, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +103,7 @@ func TestApplyUpgrades_MasContinuesAfterFailure(t *testing.T) {
 		{Type: plan.ActionMasUpgrade, Name: "Bad", Value: "1"},
 		{Type: plan.ActionMasUpgrade, Name: "Good", Value: "2"},
 	}}
-	n, err := ApplyUpgrades(context.Background(), brew, mas, p, nil)
+	n, err := ApplyUpgrades(context.Background(), brew, mas, p, nil, nil)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -94,5 +112,60 @@ func TestApplyUpgrades_MasContinuesAfterFailure(t *testing.T) {
 	}
 	if got := strings.Join(mas.calls, ","); got != "upgrade 1,upgrade 2" {
 		t.Fatalf("mas calls = %q", got)
+	}
+}
+
+func TestApplyUpgrades_CaskUpgradeEnsuresSudoOnceWithBeforeAuth(t *testing.T) {
+	calls := stubUpgradeSudo(t, nil)
+	runner := &upgradeRecordingRunner{}
+	parked := 0
+	p := plan.Plan{Actions: []plan.Action{
+		{Type: plan.ActionFormulaUpgrade, Name: "git"},
+		{Type: plan.ActionCaskUpgrade, Name: "raycast"},
+		{Type: plan.ActionCaskUpgrade, Name: "iterm2"},
+	}}
+	n, err := ApplyUpgrades(context.Background(), runner, nil, p, func() { parked++ }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 || *calls != 1 || parked != 1 {
+		t.Fatalf("n=%d sudo calls=%d beforeAuth=%d, want 3/1/1", n, *calls, parked)
+	}
+}
+
+func TestApplyUpgrades_FormulaOnlySkipsSudo(t *testing.T) {
+	calls := stubUpgradeSudo(t, nil)
+	p := plan.Plan{Actions: []plan.Action{{Type: plan.ActionFormulaUpgrade, Name: "git"}}}
+	if _, err := ApplyUpgrades(context.Background(), &upgradeRecordingRunner{}, nil, p, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if *calls != 0 {
+		t.Fatalf("sudo calls = %d, want 0", *calls)
+	}
+}
+
+func TestApplyUpgrades_SudoFailureSkipsCasksOnly(t *testing.T) {
+	stubUpgradeSudo(t, fmt.Errorf("sudo -v: denied"))
+	runner := &upgradeRecordingRunner{}
+	var lines []string
+	p := plan.Plan{Actions: []plan.Action{
+		{Type: plan.ActionCaskUpgrade, Name: "raycast"},
+		{Type: plan.ActionFormulaUpgrade, Name: "git"},
+	}}
+	n, err := ApplyUpgrades(context.Background(), runner, nil, p, nil, func(l string) { lines = append(lines, l) })
+	if err == nil || !strings.Contains(err.Error(), "denied") {
+		t.Fatalf("err = %v, want sudo failure", err)
+	}
+	if n != 1 || strings.Join(runner.upgrades, ",") != "git" {
+		t.Fatalf("n=%d upgrades=%v, want only git", n, runner.upgrades)
+	}
+	failed := 0
+	for _, l := range lines {
+		if strings.HasPrefix(l, "failed:") {
+			failed++
+		}
+	}
+	if failed != 1 {
+		t.Fatalf("failed lines = %d (%v), want 1", failed, lines)
 	}
 }

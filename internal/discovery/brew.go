@@ -160,7 +160,7 @@ func (r *ExecRunner) Run(ctx context.Context, args ...string) ([]byte, error) {
 			interval = DefaultBrewHeartbeatInterval
 		}
 		if interval > 0 && hbOut != nil {
-			stopHB := startBrewHeartbeat(hbOut, activity, args, interval)
+			stopHB := startBrewHeartbeat(activity, args, interval)
 			defer stopHB()
 		}
 		if idleTimeout > 0 {

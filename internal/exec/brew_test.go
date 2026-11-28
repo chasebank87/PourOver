@@ -2,6 +2,7 @@ package exec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -434,5 +435,50 @@ func TestCaskRenameActions(t *testing.T) {
 	}
 	if got[0].Name != "windsurf" || got[1].Name != "vmware-horizon-client" {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestWrapRunErr_NoDoublePrefix(t *testing.T) {
+	already := fmt.Errorf("brew install git: %w", errors.New("signal: killed"))
+	if got := wrapRunErr("brew install git", already); got.Error() != "brew install git: signal: killed" {
+		t.Fatalf("got %q", got)
+	}
+	if got := wrapRunErr("brew install git", errors.New("boom")); got.Error() != "brew install git: boom" {
+		t.Fatalf("got %q", got)
+	}
+	// A different command's prefix is not mistaken for this one.
+	if got := wrapRunErr("brew install gi", already); !strings.HasPrefix(got.Error(), "brew install gi: brew install git") {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// prefixedErrRunner fails like discovery.ExecRunner: the error already starts
+// with "brew <args>: ".
+type prefixedErrRunner struct{ tool string }
+
+func (r prefixedErrRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	return nil, fmt.Errorf("%s %s: %w", r.tool, strings.Join(args, " "), errors.New("exit status 1"))
+}
+
+func TestRunnerErrors_CommandLineAppearsOnce(t *testing.T) {
+	ctx := context.Background()
+	brew, mas := prefixedErrRunner{"brew"}, prefixedErrRunner{"mas"}
+	for name, err := range map[string]error{
+		"upgrade formula": UpgradeFormula(ctx, brew, "git"),
+		"upgrade cask":    UpgradeCask(ctx, brew, "iterm2"),
+		"remove formulae": RemoveFormulae(ctx, brew, []string{"wget", "jq"}),
+		"remove casks":    RemoveCasks(ctx, brew, []string{"iterm2"}),
+		"untap":           RemoveTap(ctx, brew, "foo/bar"),
+		"mas uninstall":   RemoveMasApps(ctx, mas, []string{"123"}),
+		"mas upgrade":     UpgradeMas(ctx, mas, "123"),
+	} {
+		if err == nil {
+			t.Fatalf("%s: no error", name)
+		}
+		msg := err.Error()
+		tool := strings.Fields(msg)[0]
+		if strings.Count(msg, tool+" ") != 1 {
+			t.Errorf("%s: %q repeats the command line", name, msg)
+		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/chasebank87/PourOver/internal/config"
+	"github.com/chasebank87/PourOver/internal/paths"
 	"github.com/chasebank87/PourOver/internal/plan"
 )
 
@@ -147,10 +148,12 @@ func TestApply_PruneConfirmIsMultiline(t *testing.T) {
 	if parked != 1 {
 		t.Fatalf("BeforePrompt calls=%d, want 1", parked)
 	}
-	if strings.Contains(conf.prompt, a+",") {
+	// The prompt shows paths with $HOME collapsed to ~ (TMPDIR may live under $HOME).
+	shownA := paths.DisplayHome(a)
+	if strings.Contains(conf.prompt, shownA+",") {
 		t.Fatalf("comma-joined prune prompt: %q", conf.prompt)
 	}
-	if !strings.Contains(conf.prompt, a) || !strings.Contains(conf.prompt, "\n  ") {
+	if !strings.Contains(conf.prompt, shownA) || !strings.Contains(conf.prompt, "\n  ") {
 		t.Fatalf("want listed paths: %q", conf.prompt)
 	}
 	if !strings.Contains(conf.prompt, "Proceed?") {

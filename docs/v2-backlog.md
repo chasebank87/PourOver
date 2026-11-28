@@ -12,8 +12,9 @@ Ideas and scope **explicitly deferred from v1**. When we cut v1, anything not do
 - **Phase 2** (TUI complete control) — done. Backup/Restore, Import, Config (iCloud + git), self-update from TUI, and opt-in doctor fixes (`f` + y/n; never silent).
 - **Phase 3** (file essentials) — done. `files.managed`, `files.unlink`, and `policy.file_replace` (backup-on-replace under `state/backups/files/`).
 - **Phase 4** (ownership & prune) — done. `lock.json` `owned_files`, `policy.files_mode`, and apply-time `file_prune` (safe confirm / strict / non_destructive).
-- **Phase 5** (templates) — done. `files.templates` sandboxed render, plan unified diffs, atomic apply writes, and ownership tracking.
-- **V2 roadmap complete.** Remaining rows below (web dashboard, multi-host profiles, remote state sync beyond iCloud, nix-darwin launchd/services/programs, strict unknown Lua keys, etc.) stay deferred / out of scope for V2.
+- **Phase 5** (templates) — done. `files.templates` sandboxed render, atomic apply writes, and ownership tracking. Plan reports a content hash for each `template_write`; `plan --diff` shows the rendered change.
+- **Polish pass** — done. `pourover config validate` with unknown-key warnings (`--strict` to fail), `pourover.host` facts in Lua, `history` / `generations list` / `rollback` CLI commands, the run lock, `plan --exit-code`, removal guard (one-time opt-in saved in `lock.json`), local-edit and existing-file backups, and checksum-verified install and self-update.
+- **V2 roadmap complete.** Remaining rows below (web dashboard, declarative multi-host profiles, remote state sync beyond iCloud, nix-darwin launchd/services/programs, etc.) stay deferred / out of scope for V2.
 
 ---
 
@@ -22,7 +23,9 @@ Ideas and scope **explicitly deferred from v1**. When we cut v1, anything not do
 | Item | Deferred from | Notes |
 |------|---------------|-------|
 | `files.managed` — copy files to target | D3 (v1 = links only) | **Done (Phase 3)** — atomic copy; `policy.file_replace` for unexpected targets |
-| Template / rendered config files | D3 | **Done (Phase 5)** — `files.templates`; sandboxed `text/template`; plan diffs; atomic apply |
+| Template / rendered config files | D3 | **Done (Phase 5)** — `files.templates`; sandboxed `text/template`; atomic apply; rendered file keeps the source's mode |
+| Unified diff of template / file changes in plan | Phase 5 | **Done** — `plan --diff` / `apply --dry-run --diff`; JSON `diff` per file action; TUI `d` toggle |
+| Protect local edits to managed files | — | **Done** — `lock.json` `applied_hashes`; apply backs up an edited or untracked target before overwriting it and re-checks right before the write; `pourover backups list/restore/prune` |
 | Directory-only links mode | M4 discussion | Restrict links to directories only; stricter validation |
 | Auto-unlink / prune undeclared symlinks | M4 discussion | **Done (Phase 4)** — prune PourOver-owned undeclared targets via `owned_files` + `policy.files_mode` |
 | `files.unlink` explicit removal list | M4 discussion | **Done (Phase 3)** — safe unlink of files/symlinks; directories refused |
@@ -44,12 +47,14 @@ Ideas and scope **explicitly deferred from v1**. When we cut v1, anything not do
 
 | Item | Deferred from | Notes |
 |------|---------------|-------|
-| `pourover config validate` subcommand | M2 review gate | Validate without discover/apply |
-| Strict mode: error on unknown Lua keys | M2.5 review gate | v1 ignores unknown keys |
+| `pourover config validate` subcommand | M2 review gate | **Done** — loads and validates without discovery or state writes; `--json` |
+| Strict mode: error on unknown Lua keys | M2.5 review gate | **Done** — unknown keys warn (with "did you mean") on plan/apply/upgrade; `config validate --strict` fails on them |
+| `plan --exit-code` for scripts | — | **Done** — 0 no changes, 2 pending, 1 error |
+| Serialize concurrent runs | — | **Done** — `run.lock` in the state dir; mutating commands fail fast while another run holds it |
 | Dotfiles repo discovery (`~/dotfiles`, walk-up to git root) | D1 | v1 uses `~/.pourover/` only; users can symlink |
 | `pourover init --path` custom config root | M0.2 | v1 fixed to `~/.pourover/` |
 | `sync` alias for `apply` | M1.2 | Naming only |
-| Multi-profile / host-specific manifests | Design v2 | e.g. `policy.hosts["work-laptop"]` |
+| Multi-profile / host-specific manifests | Design v2 | **Partly done** — `pourover.host` (hostname, arch, macOS version, user) lets Lua branch per machine; no declarative `hosts` table |
 | `pourover init` from remote template URL | — | Bootstrap from community presets; partial overlap with `config git restore` |
 
 ## State, backup & platform
@@ -59,7 +64,7 @@ Ideas and scope **explicitly deferred from v1**. When we cut v1, anything not do
 | Default iCloud path formalized + override UX | D5 | v1 will pick a default at M9; document here when chosen |
 | Remote sync beyond iCloud (S3, git remote **state**) | Design v2 | Git **config** sync (`pourover config git`) landed; state remotes still deferred |
 | Rich history browser / drift UI | Design v2 | **Phase 1 done** — TUI History + Plan/drift views; deeper browse still optional |
-| Rollback command beyond `restore` | — | One-click undo last apply |
+| Rollback command beyond `restore` | — | **Done** — `pourover rollback [id]` re-applies a stored generation (default: the previous successfully applied one); `pourover generations list` shows ids |
 
 ## Dashboard & tooling
 
@@ -68,7 +73,7 @@ Ideas and scope **explicitly deferred from v1**. When we cut v1, anything not do
 | Interactive TUI (Bubble Tea) | Design v2 | **Phase 2 done** — full control surface including Backup/Import/Config/self-update and opt-in doctor fixes |
 | Admin dashboard (local web or native macOS) | Design v1 non-goals | Plan JSON shape frozen; TUI is the primary UI for V2 |
 | `doctor` fix mode (auto-repair) | — | **Done (opt-in)** — TUI `f` + y/n for safe ops (state dir, config scaffold); tips only for brew/iCloud/git |
-| CI / headless apply with `--yes` | M5 | Non-interactive installs/uninstalls; TUI never auto-launches when `CI=true` or non-TTY |
+| CI / headless apply with `--yes` | M5 | Non-interactive installs/uninstalls; TUI never auto-launches when `CI` is `true`/`1`, `GITHUB_ACTIONS=true`, or non-TTY |
 
 ## Platform
 
@@ -76,7 +81,7 @@ Ideas and scope **explicitly deferred from v1**. When we cut v1, anything not do
 |------|---------------|-------|
 | Linux / non-macOS support | Design v1 non-goals | **macOS-only forever** — not a deferred port |
 | Full Nix-like store / build graph | Design v1 non-goals | Still out of scope. **v0.3** ships an activation **generation** + content-addressed **file** blobs (evaluate → activate copies), not `/nix/store` or Homebrew substitution. |
-| Generation rollback TUI | activation-generation | History on disk (`generations/` + `current`); no one-click rollback UI yet |
+| Generation rollback TUI | activation-generation | **Done** — History screen: select a generation, `R` shows the plan, confirm to roll back |
 
 ## macOS defaults (follow-ups)
 

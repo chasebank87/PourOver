@@ -17,6 +17,7 @@ type Summary struct {
 	Formulae   int
 	Casks      int
 	Mas        int
+	PAM        int
 	Removed    int
 	Upgraded   int
 	Defaults   int

@@ -131,3 +131,20 @@ func TestPatchICloudFile(t *testing.T) {
 		t.Fatal("expected enabled")
 	}
 }
+
+func TestPatchBackup_NonInlineTableFailsClearly(t *testing.T) {
+	src := "return {\n  backup = require(\"backup\"),\n}\n"
+	_, err := PatchICloud(src, true, "", false)
+	if err == nil || err.Error() != "backup is not an inline table in pourover.lua; edit it by hand" {
+		t.Fatalf("PatchICloud err = %v", err)
+	}
+	_, err = PatchGit(src, GitBackup{Enabled: true})
+	if err == nil || err.Error() != "backup is not an inline table in pourover.lua; edit it by hand" {
+		t.Fatalf("PatchGit err = %v", err)
+	}
+	nested := "return {\n  backup = { git = git_settings },\n}\n"
+	_, err = PatchGit(nested, GitBackup{Enabled: true})
+	if err == nil || err.Error() != "backup.git is not an inline table in pourover.lua; edit it by hand" {
+		t.Fatalf("PatchGit nested err = %v", err)
+	}
+}

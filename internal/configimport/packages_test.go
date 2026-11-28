@@ -167,3 +167,40 @@ func TestFormatPackagesLuaFullWithAutoUpdate_PreservesBool(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatPackagesLuaFullWithAutoUpdate_TapSpecsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	taps := []config.TapSpec{
+		{Name: "oven-sh/bun", Trusted: true},
+		{Name: "acme/private", Trusted: false, URL: "git@example.com:acme/homebrew-private.git"},
+		{Name: "acme/mirror", Trusted: true, URL: "https://example.com/mirror.git"},
+		{Name: "acme/untrusted", Trusted: false},
+	}
+	body := FormatPackagesLuaFullWithAutoUpdate(taps, []string{"git"}, nil, nil, config.AutoUpdate{})
+	if !strings.Contains(body, `"oven-sh/bun",`) {
+		t.Fatalf("default tap should stay a bare string:\n%s", body)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "packages.lua"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := `local packages = require("packages")
+return { packages = packages, policy = { uninstall_mode = "safe" } }
+`
+	path := filepath.Join(dir, "pourover.lua")
+	if err := os.WriteFile(path, []byte(root), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := config.LoadManifest(path)
+	if err != nil {
+		t.Fatalf("LoadManifest: %v\n%s", err, body)
+	}
+	got := map[string]config.TapSpec{}
+	for _, tap := range manifest.Packages.Taps {
+		got[tap.Name] = tap
+	}
+	for _, want := range taps {
+		if got[want.Name] != want {
+			t.Fatalf("tap %q = %#v, want %#v\n%s", want.Name, got[want.Name], want, body)
+		}
+	}
+}

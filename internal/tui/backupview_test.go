@@ -59,6 +59,12 @@ func TestBackupUpdate_TabSwitchesMode(t *testing.T) {
 
 	next, _ = bm.Update(tea.KeyMsg{Type: tea.KeyTab})
 	bm = next.(BackupModel)
+	if bm.tab != backupTabFiles {
+		t.Fatalf("tab = %v, want file backups", bm.tab)
+	}
+
+	next, _ = bm.Update(tea.KeyMsg{Type: tea.KeyTab})
+	bm = next.(BackupModel)
 	if bm.tab != backupTabBackup {
 		t.Fatalf("tab = %v, want backup", bm.tab)
 	}

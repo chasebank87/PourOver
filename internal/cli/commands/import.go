@@ -43,6 +43,7 @@ By default a re-import merges: newly discovered packages and file targets are
 added; existing declarations are kept (nothing is removed from config).
 Use --force to replace packages (and, with --files-all, the full link set).
 Use --dry-run to preview.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runImport(cmd, importFlags{
 				packages: doPackages,
@@ -78,7 +79,7 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 		return fmt.Errorf("nothing to import: enable --packages and/or --files")
 	}
 
-	configFlag, err := cmd.Root().PersistentFlags().GetString("config")
+	configFlag, err := configFlagPath(cmd)
 	if err != nil {
 		return err
 	}
@@ -100,16 +101,29 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 	}
 
 	if verbose {
-		ui.Mutedf(cmd.ErrOrStderr(), "import into %s", cfgDir)
+		ui.Mutedf(cmd.ErrOrStderr(), "import into %s", paths.DisplayHome(cfgDir))
 	}
-
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		if flags.dryRun {
-			fmt.Fprintf(cmd.OutOrStdout(), "would scaffold config in %s\n", cfgDir)
-		} else if err := scaffold.InitConfigDir(cfgDir, false); err != nil {
+	if !flags.dryRun {
+		release, err := acquireDefaultRunLock()
+		if err != nil {
 			return err
 		}
+		defer release()
 	}
+
+	// A missing config is scaffolded only once the import has passed its
+	// checks (BeforeWrite), so a refused import leaves nothing behind.
+	needScaffold := false
+	if _, err := os.Stat(configPath); os.IsNotExist(err) {
+		if flags.dryRun {
+			fmt.Fprintf(cmd.OutOrStdout(), "would scaffold config in %s\n", paths.DisplayHome(cfgDir))
+		} else {
+			needScaffold = true
+		}
+	} else if err != nil {
+		return fmt.Errorf("stat config %s: %w", configPath, err)
+	}
+	scaffolded := false
 
 	var runner discovery.Runner
 	if flags.packages {
@@ -125,22 +139,27 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 		FilesAll:    flags.filesAll,
 		FileTargets: flags.targets,
 	}
+	if needScaffold {
+		opts.BeforeWrite = func() error {
+			if err := scaffold.InitConfigDir(cfgDir, false); err != nil {
+				return err
+			}
+			scaffolded = true
+			return nil
+		}
+	}
 	if flags.files && len(flags.targets) == 0 && !flags.filesAll {
 		if ui.CanPickFiles() {
 			managed := map[string]struct{}{}
 			if m, err := config.LoadManifest(configPath); err == nil {
 				for _, l := range m.Files.Links {
-					managed[l.Target] = struct{}{}
+					managed[configimport.NormalizeTargetDecl(l.Target)] = struct{}{}
 				}
 			}
 			opts.FileSelect = func(cands []configimport.FileCandidate) ([]configimport.FileCandidate, error) {
 				items := ui.BuildFilePickItems(cands, managed)
 				return ui.PickFileCandidates(items)
 			}
-		} else if flags.packages {
-			// Packages-only path when files requested without selection on non-TTY:
-			// require explicit targets or --files-all.
-			return fmt.Errorf("file import on a non-TTY requires --target or --files-all")
 		} else {
 			return fmt.Errorf("file import on a non-TTY requires --target or --files-all")
 		}
@@ -150,6 +169,9 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 		if err == ui.ErrPickAborted {
 			ui.Mutedf(cmd.ErrOrStderr(), "Import cancelled.")
 			return nil
+		}
+		if scaffolded {
+			return fmt.Errorf("%w\n(only the config scaffold in %s was created)", err, paths.DisplayHome(cfgDir))
 		}
 		return err
 	}
@@ -168,15 +190,25 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 	return nil
 }
 
+// importDest describes where an import writes path, to append directly
+// after the summary: " -> ~/x" or, in a dry run, "; would write ~/x".
+func importDest(dryRun bool, path string) string {
+	if dryRun {
+		return "; would write " + paths.DisplayHome(path)
+	}
+	return " -> " + paths.DisplayHome(path)
+}
+
 func printImportResult(out, errOut io.Writer, verbose bool, result engine.ImportResult) {
 	if result.PackagesDone {
+		dest := importDest(result.DryRun, result.PackagesPath)
 		if result.ForceReplace {
-			fmt.Fprintf(out, "packages: replace with %d taps, %d formulae, %d casks, %d mas -> %s\n",
-				len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas), result.PackagesPath)
+			fmt.Fprintf(out, "packages: replace with %s%s\n",
+				packageCounts("", len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas)), dest)
 		} else {
-			fmt.Fprintf(out, "packages: +%d taps, +%d formulae, +%d casks, +%d mas (total %d taps, %d formulae, %d casks, %d mas) -> %s\n",
-				len(result.AddedTaps), len(result.AddedFormulae), len(result.AddedCasks), len(result.AddedMas),
-				len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas), result.PackagesPath)
+			fmt.Fprintf(out, "packages: %s (total %s)%s\n",
+				packageCounts("+", len(result.AddedTaps), len(result.AddedFormulae), len(result.AddedCasks), len(result.AddedMas)),
+				packageCounts("", len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas)), dest)
 			for _, name := range result.AddedTaps {
 				fmt.Fprintf(out, "  + tap %s\n", name)
 			}
@@ -197,18 +229,44 @@ func printImportResult(out, errOut io.Writer, verbose bool, result engine.Import
 				fmt.Fprintf(errOut, "skip existing link %s\n", target)
 			}
 		}
+		for _, st := range result.SkippedTargets {
+			fmt.Fprintf(out, "skipped %s (%s)\n", st.Target, st.Reason)
+		}
 		for _, line := range result.FileLines {
+			if line.Note != "" {
+				fmt.Fprintf(out, "file: %s -> %s (%s)\n", line.TargetDecl, line.RelSource, line.Note)
+				continue
+			}
 			fmt.Fprintf(out, "file: %s -> %s\n", line.TargetDecl, line.RelSource)
 		}
-		if result.ForceReplace {
-			fmt.Fprintf(out, "files: replace with %d link(s)\n", len(result.Links))
-		} else {
-			fmt.Fprintf(out, "files: +%d link(s) (total %d)\n", len(result.AddedLinks), len(result.Links))
+		switch {
+		case result.ReplacedLinks:
+			fmt.Fprintf(out, "files: replace with %s\n", plural(len(result.Links), "link", "links"))
+		case result.ForceReplace:
+			fmt.Fprintf(out, "files: add/replace %s (+%d new, total %d)\n",
+				plural(len(result.ImportedLinks), "link", "links"), len(result.AddedLinks), len(result.Links))
+		default:
+			fmt.Fprintf(out, "files: +%s (total %d)\n", plural(len(result.AddedLinks), "link", "links"), len(result.Links))
 		}
 	}
 	if result.WroteRoot {
-		fmt.Fprintf(out, "writing %s\n", result.ConfigPath)
+		if result.DryRun {
+			fmt.Fprintf(out, "would write %s\n", paths.DisplayHome(result.ConfigPath))
+		} else {
+			fmt.Fprintf(out, "wrote %s\n", paths.DisplayHome(result.ConfigPath))
+		}
 	}
+}
+
+// packageCounts formats "1 tap, 2 formulae, 0 casks, 1 mas app", each count
+// prefixed with prefix (e.g. "+").
+func packageCounts(prefix string, taps, formulae, casks, mas int) string {
+	return strings.Join([]string{
+		prefix + plural(taps, "tap", "taps"),
+		prefix + plural(formulae, "formula", "formulae"),
+		prefix + plural(casks, "cask", "casks"),
+		prefix + plural(mas, "mas app", "mas apps"),
+	}, ", ")
 }
 
 type importMacOSFlags struct {
@@ -225,6 +283,7 @@ func newImportMacOSCmd() *cobra.Command {
 
 By default merges newly discovered keys (add-only). Use --force to replace curated
 macos.defaults sections with the snapshot. Use --dry-run to preview without writing.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runImportMacOS(cmd, importMacOSFlags{dryRun: dryRun, force: force}, discovery.NewExecDefaultsRunner())
 		},
@@ -235,7 +294,7 @@ macos.defaults sections with the snapshot. Use --dry-run to preview without writ
 }
 
 func runImportMacOS(cmd *cobra.Command, flags importMacOSFlags, runner discovery.DefaultsRunner) error {
-	configFlag, err := cmd.Root().PersistentFlags().GetString("config")
+	configFlag, err := configFlagPath(cmd)
 	if err != nil {
 		return err
 	}
@@ -257,7 +316,14 @@ func runImportMacOS(cmd *cobra.Command, flags importMacOSFlags, runner discovery
 	}
 
 	if verbose {
-		fmt.Fprintf(cmd.ErrOrStderr(), "import macos into %s\n", cfgDir)
+		fmt.Fprintf(cmd.ErrOrStderr(), "import macos into %s\n", paths.DisplayHome(cfgDir))
+	}
+	if !flags.dryRun {
+		release, err := acquireDefaultRunLock()
+		if err != nil {
+			return err
+		}
+		defer release()
 	}
 
 	result, err := engine.ImportMacOS(cmd.Context(), engine.ImportMacOSOptions{
@@ -293,11 +359,11 @@ func printImportMacOSResult(out, errOut io.Writer, verbose bool, result engine.I
 		mode = "replace"
 	}
 	if result.DryRun {
-		fmt.Fprintf(out, "macos: read %d key(s), +%d (%s); would write %s\n",
-			result.ReadCount, result.Added, mode, result.MacOSPath)
+		fmt.Fprintf(out, "macos: read %s, +%d (%s); would write %s\n",
+			plural(result.ReadCount, "key", "keys"), result.Added, mode, paths.DisplayHome(result.MacOSPath))
 	} else {
-		fmt.Fprintf(out, "macos: read %d key(s), +%d (%s) -> %s\n",
-			result.ReadCount, result.Added, mode, result.MacOSPath)
+		fmt.Fprintf(out, "macos: read %s, +%d (%s) -> %s\n",
+			plural(result.ReadCount, "key", "keys"), result.Added, mode, paths.DisplayHome(result.MacOSPath))
 	}
 	if result.HasSystemScope && result.AdminNote != "" {
 		ui.Mutedf(out, "%s", result.AdminNote)

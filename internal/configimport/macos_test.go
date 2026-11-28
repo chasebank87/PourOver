@@ -152,7 +152,7 @@ func TestMergeMacOSDefaults_ForceReplacesSectionsPreservesCustom(t *testing.T) {
 	existing := config.MacOSDefaults{
 		Sections: map[string]map[string]config.SettingValue{
 			"dock": {
-				"autohide": {Kind: config.SettingBool, Bool: true},
+				"autohide":    {Kind: config.SettingBool, Bool: true},
 				"orientation": {Kind: config.SettingString, String: "left"},
 			},
 			"finder": {

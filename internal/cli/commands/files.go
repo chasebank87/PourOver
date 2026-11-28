@@ -20,6 +20,8 @@ func NewFilesCmd() *cobra.Command {
 
 Directory links own the whole tree on apply (copy, not symlink). Use
 unmanage to stop managing an app config folder without deleting it.`,
+		Args: cobra.ArbitraryArgs,
+		RunE: groupRunE,
 	}
 	cmd.AddCommand(newFilesUnmanageCmd())
 	return cmd
@@ -54,6 +56,12 @@ func runFilesUnmanage(cmd *cobra.Command, targets []string) error {
 	if err != nil {
 		return err
 	}
+	// Unmanage rewrites pourover.lua and lock.json: not during another run.
+	lk, err := engine.AcquireRunLock(stateDir)
+	if err != nil {
+		return err
+	}
+	defer lk.Release()
 	result, err := engine.UnmanageFiles(engine.UnmanageFilesOptions{
 		ConfigPath: configPath,
 		StateDir:   stateDir,
@@ -67,7 +75,7 @@ func runFilesUnmanage(cmd *cobra.Command, targets []string) error {
 		ui.Successf(out, "☕ Unmanaged %s (was %s)", link.Target, filepath.ToSlash(link.Source))
 	}
 	if n := len(result.ClearedOwned); n > 0 {
-		ui.Mutedf(out, "Cleared %d owned path(s) from lock.json", n)
+		ui.Mutedf(out, "Cleared %s from lock.json", plural(n, "owned path", "owned paths"))
 	}
 	ui.Mutedf(out, "Live files were not deleted. Run `pourover plan` to confirm.")
 	return nil

@@ -57,6 +57,7 @@ func (o PAMApplyOptions) sudoPath(actionName string) string {
 func ApplyPAM(ctx context.Context, p plan.Plan, opts PAMApplyOptions, progress Progress) (int, error) {
 	if pamNeedsElevation(p, opts) {
 		if err := EnsureSudo(ctx, opts.BeforeAuth); err != nil {
+			reportFailure(progress, err)
 			return 0, err
 		}
 	}
@@ -68,6 +69,10 @@ func ApplyPAM(ctx context.Context, p plan.Plan, opts PAMApplyOptions, progress P
 		case plan.ActionPAMSudoLocalWrite, plan.ActionPAMSudoLocalRemove, plan.ActionPAMSudoInclude:
 		default:
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
 		}
 		report(progress, a)
 		// beforeAuth already ran via EnsureSudo for the batch; do not re-park UI.

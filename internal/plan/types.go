@@ -43,6 +43,18 @@ type Action struct {
 	Kind    string     `json:"kind,omitempty"`
 	Trusted bool       `json:"trusted,omitempty"` // tap_add: whether to brew trust after tap
 	URL     string     `json:"url,omitempty"`     // tap_add: optional clone URL for brew tap name url
+	// File write actions (link_*, managed_copy, template_write) only:
+	Backup     bool `json:"backup,omitempty"`      // back up the existing target before writing
+	LocalEdits bool `json:"local_edits,omitempty"` // live file differs from what PourOver last wrote; backed up first
+	// Untracked: an existing live regular file differs from the new content
+	// and PourOver has no record of writing it (first apply over an existing
+	// file, an imported file, a lock from before applied_hashes); backed up first.
+	Untracked bool `json:"untracked,omitempty"`
+	ModeOnly  bool `json:"mode_only,omitempty"` // bytes already match; only permissions (Kind) change
+	// AppliedHash is the SHA-256 PourOver last wrote to the target (lock.json
+	// applied_hashes) when the plan was built, empty when none is recorded.
+	// Apply re-checks the live file against it right before replacing.
+	AppliedHash string `json:"applied_hash,omitempty"`
 }
 
 // Plan is an ordered list of actions to reconcile state.

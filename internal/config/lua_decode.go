@@ -99,7 +99,7 @@ func decodeMacOSDefaults(L *lua.LState, macosTbl *lua.LTable) (MacOSDefaults, er
 			return
 		}
 		if !IsCatalogSection(name) {
-			walkErr = fmt.Errorf("macos.defaults.%s: unknown section (see docs/macos-defaults.md; use macos.defaults.custom for arbitrary domains)", name)
+			walkErr = fmt.Errorf("macos.defaults.%s: unknown section%s (see docs/macos-defaults.md; use macos.defaults.custom for arbitrary domains)", name, didYouMean(name, catalogSectionNames()))
 			return
 		}
 		if v.Type() != lua.LTTable {

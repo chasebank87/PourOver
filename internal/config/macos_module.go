@@ -17,9 +17,10 @@ func LoadMacOSModule(path string) (MacOSDefaults, error) {
 	L := lua.NewState()
 	defer L.Close()
 	L.OpenLibs()
+	installPouroverGlobal(L, DetectHostFacts())
 
 	if err := L.DoFile(path); err != nil {
-		return MacOSDefaults{}, fmt.Errorf("execute %s: %w", path, err)
+		return MacOSDefaults{}, cleanLuaError(path, err)
 	}
 
 	lv := L.Get(-1)

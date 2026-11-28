@@ -14,7 +14,17 @@ Config lives in `~/.pourover/` by default (`pourover.lua` + optional Lua modules
 
 Empty or omitted sections are treated as empty lists / defaults.
 
-Unknown top-level or nested keys in Lua are ignored (not an error). Semantic validation runs after load via `Validate`.
+Unknown top-level or nested keys do not fail loading. They are reported as warnings with a "did you mean" hint: `plan`, `apply` and `upgrade` print them to stderr, `pourover config validate` lists them, and `config validate --strict` fails on them. Unknown `macos.defaults` sections and curated keys are errors, not warnings (see [`macos.defaults`](#macosdefaults)). Semantic validation runs after load via `Validate`.
+
+Check a config without running Homebrew discovery or writing state:
+
+```bash
+pourover config validate            # exit 1 on errors; unknown keys are warnings
+pourover config validate --strict   # unknown keys fail too
+pourover config validate --json     # {config, valid, strict, errors[], warnings[]}
+```
+
+Each `--json` warning is `{path, message, suggestion?}`, e.g. `{"path": "policy.uninstal_mode", "message": "unknown key", "suggestion": "uninstall_mode"}`.
 
 ## `packages`
 
@@ -125,6 +135,10 @@ You can also put `auto_update` in `packages.lua`. Package import preserves it.
 | `templates` | array of tables | **supported** | Render text/template source → target (`source`, `target`) |
 | `unlink` | array of strings | **supported** | Target paths to remove when safe (`~` ok) |
 
+Every `target` (and every `unlink` path) must be absolute or start with `~` (`~` or `~/…`). PourOver does no shell expansion, so `$HOME/.x` and relative paths such as `rel/a` fail validation with `target "…" must be absolute or start with ~`.
+
+Two declarations under `links`, `managed` and `templates` may not have the same target, and one target may not sit inside another (for example a directory link to `~/.config/nvim` and a managed file at `~/.config/nvim/init.lua`). Validation reports this as an error naming both entries, because the result would depend on apply order. `~/…` and the matching absolute home path are compared as the same path. Targets are compared ignoring case, because macOS volumes are case-insensitive by default (`~/Foo` and `~/foo` are one file). When a target's parent directory is a symlink, the target is also compared by where that symlink points, so `~/link/x` and `~/real/x` overlap when `~/link` points to `~/real`. A target that is itself a symlink to a directory is also compared by where it points, because a directory declared there writes into that directory. Names that differ only in Unicode normalization (`café` written precomposed or decomposed) are compared as one name, as APFS does.
+
 Import, generation, and activation **skip** Finder junk, bytecode, and volatile caches: `.DS_Store`, AppleDouble `._*`, `__pycache__`, `.pyc` / `.pyo`, `.git` / `.svn`, `Thumbs.db`, `desktop.ini`, `statsig-cache.json`, `*.log`, and directories named `Cache`, `CachedData`, `Code Cache`, `GPUCache`, `logs`, `Crashpad`. Those names are never copied into a generation or planned as file actions; if they appear in `owned_files` they are dropped without prune.
 
 ### `files.links`
@@ -139,13 +153,18 @@ Each entry:
 **Behavior:**
 
 - Plan/apply materializes **regular files** at `target` from generation blobs (content copied from `source` at build time). Directory sources expand to a tree of files under `target`.
+- Each file keeps its source's permission bits (a `0600` source becomes a `0600` target). When only the permissions differ, plan emits a mode-only `link_update` (text: `update file … (mode -> 0600)`) and apply runs a chmod without rewriting the file.
 - Editing files under `~/.pourover` is **not** live — run `pourover build` or `pourover apply` to refresh.
-- Existing PourOver **symlinks** at the target are replaced with regular files on apply.
-- If `target` is an unexpected type (e.g. directory) → plan error unless `policy.file_replace = "backup"` (or `"force"`), which moves the target aside under `state/backups/files/` before writing.
+- A **symlink at the target itself** is replaced with a regular file on apply.
+- **Symlinked directories above the target** are handled by where they point. A legacy PourOver directory link (one that resolves into the config dir or the state/generation dirs, e.g. `~/.config/nvim -> ~/.pourover/config/nvim`) is planned as an update and replaced with a real directory on apply. Any other symlinked directory (your own layout, e.g. `~/.config -> ~/dotfiles/config`) is followed: PourOver compares and writes the file behind it and leaves the symlink in place.
+- If `target` is an unexpected type (e.g. directory) → plan error unless `policy.file_replace = "backup"` (or `"force"`), which moves the target into a backup slot under `state/backups/files/` before writing.
+- If a regular file at the target is not what PourOver last wrote (edited since, or never written by PourOver), apply backs it up first regardless of `file_replace` (see [Local edits](#local-edits-and-lockjson)).
 - Undeclared **owned** paths may be pruned when `policy.files_mode` is `safe` or `strict` (see below). Use `files.unlink` for explicit removals.
 - Typical layout: sources under `~/.pourover/config/...`, targets under `~/.config/...`.
 
 `pourover import --files` discovers home dotfiles and top-level `~/.config/<name>` entries. On a TTY you **choose** which paths to manage (home dots pre-selected; `~/.config/*` is **opt-in** — apps like Cursor store worktrees and caches there, and a directory link owns the whole tree on apply). Scripts use `--target ~/.config/nvim` (repeatable) or `--files-all`. Use `pourover files unmanage ~/.config/cursor` to drop a link and clear ownership without deleting the live folder. After apply, live paths are regular files activated from the generation, not symlinks.
+
+Import changes the config dir only when every step succeeds: it stages all file copies and checks the patched `pourover.lua` first, and if a later write fails it undoes the earlier ones.
 
 ### `files.managed`
 
@@ -156,7 +175,7 @@ Each entry:
 | `source` | yes | string | Path relative to the config directory, or absolute |
 | `target` | yes | string | Destination path on disk (`~` expanded) |
 
-Copies `source` to `target` for apps that reject symlinks. Empty `source`/`target` (after trim) fail validation. Plan emits `managed_copy` when the target is missing or content differs; apply writes atomically. Regular files are overwritten in place. Unexpected target types (e.g. directories) fail unless `policy.file_replace = "backup"`, which moves the target aside then writes.
+Copies `source` to `target` for apps that reject symlinks. The target keeps the source's permission bits. Empty `source`/`target` (after trim) fail validation. Plan emits `managed_copy` when the target is missing or content differs; apply writes atomically. Regular files are overwritten in place. Unexpected target types (e.g. directories) fail unless `policy.file_replace = "backup"`, which moves the target aside then writes.
 
 ### `files.templates`
 
@@ -167,7 +186,9 @@ Each entry:
 | `source` | yes | string | Path to a Go `text/template` file (relative to the config directory, or absolute) |
 | `target` | yes | string | Destination path on disk (`~` expanded) |
 
-Renders `source` with a fixed sandboxed context (no arbitrary code execution) **at generation build time**, then writes the result to `target` like managed copies. Empty `source`/`target` (after trim) fail validation. Plan emits `template_write` when the target is missing or content differs; JSON `value` is the generation **content hash**, not a unified diff. Apply writes the blob atomically.
+Renders `source` with a fixed sandboxed context (no arbitrary code execution) **at generation build time**, then writes the result to `target` like managed copies. Empty `source`/`target` (after trim) fail validation. Plan emits `template_write` when the target is missing or content differs; JSON `value` is the generation **content hash**. `pourover plan --diff` shows a diff of the rendered content. Apply writes the blob atomically.
+
+Templates have no `mode` field. The rendered target gets the template source's permission bits, so keep a template that renders secrets at `0600` (`chmod 600 config/netrc.tmpl`). A permissions-only difference plans a mode-only `template_write` (text: `(mode -> 0600)`).
 
 Template context fields include:
 
@@ -236,6 +257,10 @@ Controls pruning of **PourOver-owned** file targets that are no longer declared 
 - **strict** — plan emits `file_prune`; apply removes without prompting
 - **non_destructive** — never emit prune actions
 
+A pruned regular file is moved into `state/backups/files/<stamp>/...` rather than deleted, so local edits can be recovered. Symlinks are removed.
+
+An owned path that is still declared under another spelling is not pruned. That covers a case-only change (`~/Foo` renamed to `~/foo` in config, one file on a case-insensitive volume) and a path that reaches a declared target through a symlinked parent directory. After a case-only rename, PourOver reuses the hash it recorded under the old spelling, so the file is not treated as edited and is not backed up. The next write records the file under the new spelling and drops the old one from `lock.json`.
+
 ```lua
 policy = {
   uninstall_mode = "safe",
@@ -254,10 +279,12 @@ Controls what happens when a declared file target is an unexpected type (e.g. a 
 Backup destination:
 
 ```text
-<stateDir>/backups/files/<UTC-timestamp>/<escaped-absolute-path>
+<stateDir>/backups/files/<UTC-timestamp>/<absolute-path-without-leading-slash>
 ```
 
-Example: `~/Library/Application Support/PourOver/state/backups/files/20260815T053000Z/_Users_chase_.zshrc`
+Example: `~/Library/Application Support/PourOver/state/backups/files/20260815T053000.123456789Z/Users/chase/.zshrc`
+
+The timestamp has nanosecond precision. An existing backup is never overwritten: if a slot is taken, PourOver uses `<timestamp>-1`, `<timestamp>-2`, and so on. Local-edit, existing-file and prune backups (below) use the same layout, and `backups/files-index.jsonl` records which path in each slot is the backup. A backup keeps the exact mode (including setuid, setgid and sticky bits), modification time and extended attributes of every file it holds, and symlinks stay symlinks; a restore puts them back the same way. List, restore and prune them with `pourover backups list`, `pourover backups restore` and `pourover backups prune`. After each successful apply, backups older than 90 days are removed, keeping the newest backup of each path.
 
 ```lua
 policy = {
@@ -266,6 +293,28 @@ policy = {
   file_replace = "backup", -- or "error" (default), or "force"
 }
 ```
+
+### Local edits and `lock.json`
+
+After each apply, `lock.json` in the state directory records the following (a partial apply updates `owned_files` and `applied_hashes` for the files it did write):
+
+| Field | Description |
+|-------|-------------|
+| `applied_at` | Time of the last fully successful apply; failed or partial applies leave it unchanged |
+| `owned_files` | Absolute targets PourOver manages (drives `file_prune`) |
+| `applied_hashes` | Map of owned target → SHA-256 of the content PourOver last wrote there. A successful apply also records owned targets that were already in sync |
+| `generation_id` | The generation that apply activated (each activation is also recorded in `activations.json`, which rollback reads) |
+| `removals_confirmed` | `true` once the user opted in to removing undeclared packages (`--prune`, or yes at the interactive prompt) |
+| `removals_declined_set` | Key of the held-back set the user last answered no to; the prompt is not shown again until the set changes. Cleared by an opt-in |
+
+On the next plan, a write action that would replace an existing regular file whose content differs from the new generation blob is flagged when the file is not what PourOver last wrote:
+
+- The file differs from its `applied_hashes` entry: it was edited outside PourOver. JSON `local_edits` and `backup`; text `(local edits will be backed up)`.
+- The target has no `applied_hashes` entry (a file PourOver never wrote, e.g. on the first apply, or a lock from an older version): JSON `untracked` and `backup`; text `(existing file will be backed up)`.
+
+Apply copies a flagged file into a backup slot before replacing it. This happens under every `policy.file_replace` value, including `error`. Apply also repeats the check right before each write, so a file changed after `plan` is backed up even when the plan did not flag it. Symlinks at the target are not flagged.
+
+`lock.json` also drives the removal guard. Undeclared packages, taps and managed App Store apps are held back from removal until an apply has fully succeeded (`applied_at` is set) and `removals_confirmed` is `true`, unless `--prune` is passed (see [plan output](plan-output.md#held-back-removes)).
 
 ## `backup`
 
@@ -384,3 +433,30 @@ return {
 ```
 
 `require("name")` resolves to `name.lua` next to the root config file.
+
+## Host facts (`pourover.host`)
+
+Configs run with a read-only global `pourover` (also available as `require("pourover")`). It is not a config key. Its `host` table describes the machine evaluating the config, so one config can cover several Macs:
+
+| Field | Type | Example | Description |
+|-------|------|---------|-------------|
+| `hostname` | string | `"work-mbp.local"` | Full hostname |
+| `short_hostname` | string | `"work-mbp"` | Hostname up to the first `.` |
+| `arch` | string | `"arm64"` | CPU architecture: `"arm64"` or `"amd64"` |
+| `macos_version` | string | `"15.1"` | macOS product version (empty if unknown) |
+| `user` | string | `"alex"` | Login name of the user running PourOver |
+
+```lua
+local casks = { "raycast" }
+if pourover.host.short_hostname == "work-mbp" then
+  table.insert(casks, "slack")
+end
+
+return {
+  packages = { casks = casks },
+}
+```
+
+Assigning to `pourover` or `pourover.host` is an error. Read fields by name; `pairs(pourover.host)` returns nothing. Modules loaded with `require` see the same table.
+
+The plan reflects the machine that runs it: running `plan` on another Mac evaluates the branches for that Mac. Templates have their own context (`{{.Hostname}}`, `{{.User}}`, `{{.Home}}`) and do not read `pourover.host`.

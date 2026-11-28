@@ -3,9 +3,11 @@
 package generation
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/config"
@@ -25,8 +28,12 @@ const (
 	currentFileName    = "current"
 	manifestFileName   = "manifest.json"
 	filesDirName       = "files"
-	// DefaultKeep is how many generations to retain after prune.
+	// DefaultKeep is how many activated generations prune retains (the
+	// current one is always kept as well).
 	DefaultKeep = 5
+	// DefaultKeepUnactivated is how many never-activated generations
+	// (build-only, failed or declined applies) prune retains.
+	DefaultKeepUnactivated = 3
 )
 
 // FileKind is the declaration kind that produced a generation file entry.
@@ -64,6 +71,93 @@ type BuildResult struct {
 	Dir      string
 }
 
+// idStampLayout is the time part of a generation id: UTC with nanoseconds
+// (fixed width, so ids of one format sort lexicographically in time order).
+// legacyIDStampLayout is the second-precision form of older ids.
+const (
+	idStampLayout       = "20060102T150405.000000000Z"
+	legacyIDStampLayout = "20060102T150405Z"
+)
+
+// NewID returns the generation id for content hash key created at at:
+// "<UTC stamp with nanoseconds>-<key>", e.g. 20261128T183353.123456789Z-1a2b3c4d5e6f.
+func NewID(at time.Time, key string) string {
+	return at.UTC().Format(idStampLayout) + "-" + key
+}
+
+// ParseID splits a generation id into its creation time and content key.
+// Both current ids and older second-precision ids (20261128T183353Z-<key>)
+// parse. ok is false for anything else.
+func ParseID(id string) (at time.Time, key string, ok bool) {
+	i := strings.Index(id, "-")
+	if i <= 0 || i == len(id)-1 {
+		return time.Time{}, "", false
+	}
+	stamp, key := id[:i], id[i+1:]
+	for _, layout := range []string{idStampLayout, legacyIDStampLayout} {
+		if t, err := time.Parse(layout, stamp); err == nil {
+			return t, key, true
+		}
+	}
+	return time.Time{}, "", false
+}
+
+// ContentKey returns the content-hash part of a generation id. Two
+// generations with the same key hold the same packages, policy, macOS
+// settings and files. Ids that do not parse return the id itself.
+func ContentKey(id string) string {
+	if _, key, ok := ParseID(id); ok {
+		return key
+	}
+	return id
+}
+
+// IDLess orders generation ids by creation time (oldest first), also across
+// old second-precision and new nanosecond ids (an old id counts as the start
+// of its second). Ties and ids that do not parse fall back to string order;
+// unparsable ids sort first.
+func IDLess(a, b string) bool {
+	ta, _, oka := ParseID(a)
+	tb, _, okb := ParseID(b)
+	switch {
+	case oka && okb && !ta.Equal(tb):
+		return ta.Before(tb)
+	case oka != okb:
+		return okb
+	default:
+		return a < b
+	}
+}
+
+// SortIDs sorts generation ids oldest first (see IDLess).
+func SortIDs(ids []string) {
+	sort.SliceStable(ids, func(i, j int) bool { return IDLess(ids[i], ids[j]) })
+}
+
+// ListIDs returns the ids of stored generations that hold a manifest, oldest
+// first (see SortIDs). A missing generations dir is an empty list.
+func ListIDs(stateDir string) ([]string, error) {
+	ents, err := os.ReadDir(GenerationsDir(stateDir))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var ids []string
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(Dir(stateDir, e.Name()), manifestFileName)); err != nil {
+			continue
+		}
+		ids = append(ids, e.Name())
+	}
+	SortIDs(ids)
+	return ids, nil
+}
+
 // GenerationsDir returns stateDir/generations.
 func GenerationsDir(stateDir string) string {
 	return filepath.Join(stateDir, generationsDirName)
@@ -90,13 +184,22 @@ func HashBytes(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// HashFile hashes the contents of path.
+// HashFile hashes the contents of the regular file at path. It refuses any
+// other kind of file; the open is non-blocking, so a FIFO swapped in after
+// the caller's Lstat cannot hang it.
 func HashFile(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("hash %s: not a regular file", path)
+	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
@@ -119,7 +222,7 @@ func Build(stateDir, configDir string, m config.Manifest, at time.Time) (BuildRe
 		return BuildResult{}, err
 	}
 
-	id := at.UTC().Format("20060102T150405Z") + "-" + shortHash(entries, m)
+	id := NewID(at, shortHash(entries, m))
 	man := Manifest{
 		ID:        id,
 		CreatedAt: at.UTC().Format(time.RFC3339),
@@ -134,13 +237,16 @@ func Build(stateDir, configDir string, m config.Manifest, at time.Time) (BuildRe
 	if err := os.MkdirAll(filepath.Join(genDir, filesDirName), 0o755); err != nil {
 		return BuildResult{}, fmt.Errorf("generation mkdir: %w", err)
 	}
-	for hash, data := range blobs {
+	for hash, b := range blobs {
 		path := filepath.Join(genDir, filesDirName, hash)
-		if _, err := os.Stat(path); err == nil {
-			continue
+		if _, err := os.Stat(path); err != nil {
+			if err := os.WriteFile(path, b.data, b.mode); err != nil {
+				return BuildResult{}, fmt.Errorf("generation write blob %s: %w", hash, err)
+			}
 		}
-		if err := os.WriteFile(path, data, 0o644); err != nil {
-			return BuildResult{}, fmt.Errorf("generation write blob %s: %w", hash, err)
+		// Chmod explicitly: WriteFile is subject to umask and skips existing blobs.
+		if err := os.Chmod(path, b.mode); err != nil {
+			return BuildResult{}, fmt.Errorf("generation chmod blob %s: %w", hash, err)
 		}
 	}
 	if err := writeJSONAtomic(filepath.Join(genDir, manifestFileName), man); err != nil {
@@ -161,8 +267,31 @@ func shortHash(entries []FileEntry, m config.Manifest) string {
 	return hex.EncodeToString(h.Sum(nil))[:12]
 }
 
-func collectFiles(m config.Manifest, configDir string) ([]FileEntry, map[string][]byte, error) {
-	blobs := map[string][]byte{}
+// blob is one content-addressed payload plus the permission bits its blob
+// file is stored with.
+type blob struct {
+	data []byte
+	mode os.FileMode
+}
+
+// blobSet collects payloads by hash. Identical bytes declared with different
+// source modes share one blob stored with the most restrictive common mode.
+type blobSet map[string]blob
+
+// add stores data under its hash and returns the hash. The blob file keeps the
+// source permission bits (0600 stays 0600) with owner read/write always set.
+func (s blobSet) add(data []byte, mode os.FileMode) string {
+	hash := HashBytes(data)
+	mode = mode.Perm() | 0o600
+	if prev, ok := s[hash]; ok {
+		mode = (prev.mode & mode) | 0o600
+	}
+	s[hash] = blob{data: data, mode: mode}
+	return hash
+}
+
+func collectFiles(m config.Manifest, configDir string) ([]FileEntry, blobSet, error) {
+	blobs := blobSet{}
 	var entries []FileEntry
 
 	for i, link := range m.Files.Links {
@@ -197,7 +326,7 @@ func collectFiles(m config.Manifest, configDir string) ([]FileEntry, map[string]
 	return entries, blobs, nil
 }
 
-func collectLink(link config.FileLink, configDir string, blobs map[string][]byte) ([]FileEntry, error) {
+func collectLink(link config.FileLink, configDir string, blobs blobSet) ([]FileEntry, error) {
 	sourcePath, err := resolveSource(link.Source, configDir)
 	if err != nil {
 		return nil, err
@@ -259,7 +388,7 @@ func collectLink(link config.FileLink, configDir string, blobs map[string][]byte
 	return out, nil
 }
 
-func collectManaged(mf config.ManagedFile, configDir string, blobs map[string][]byte) (FileEntry, error) {
+func collectManaged(mf config.ManagedFile, configDir string, blobs blobSet) (FileEntry, error) {
 	sourcePath, err := resolveSource(mf.Source, configDir)
 	if err != nil {
 		return FileEntry{}, err
@@ -281,7 +410,7 @@ func collectManaged(mf config.ManagedFile, configDir string, blobs map[string][]
 	return addBlobFile(sourcePath, target, FileKindManaged, mf.Source, blobs)
 }
 
-func collectTemplate(tf config.TemplateFile, configDir string, ctx tmpl.Context, blobs map[string][]byte) (FileEntry, error) {
+func collectTemplate(tf config.TemplateFile, configDir string, ctx tmpl.Context, blobs blobSet) (FileEntry, error) {
 	sourcePath, err := resolveSource(tf.Source, configDir)
 	if err != nil {
 		return FileEntry{}, err
@@ -290,40 +419,40 @@ func collectTemplate(tf config.TemplateFile, configDir string, ctx tmpl.Context,
 	if err != nil {
 		return FileEntry{}, err
 	}
-	src, err := os.ReadFile(sourcePath)
+	info, err := os.Stat(sourcePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return FileEntry{}, fmt.Errorf("source %q does not exist", tf.Source)
 		}
 		return FileEntry{}, err
 	}
+	src, _, err := readSourceFile(sourcePath, tf.Source)
+	if err != nil {
+		return FileEntry{}, err
+	}
 	rendered, err := tmpl.Render(string(src), ctx)
 	if err != nil {
 		return FileEntry{}, err
 	}
-	data := []byte(rendered)
-	hash := HashBytes(data)
-	blobs[hash] = data
+	// Templates have no mode field: the rendered file inherits the template
+	// source's permission bits (a 0600 template renders to a 0600 target).
+	mode := info.Mode().Perm()
+	hash := blobs.add([]byte(rendered), mode)
 	return FileEntry{
 		Target: target,
-		Mode:   "0644",
+		Mode:   fmt.Sprintf("%04o", mode),
 		Hash:   hash,
 		Kind:   FileKindTemplate,
 		Source: tf.Source,
 	}, nil
 }
 
-func addBlobFile(sourcePath, target string, kind FileKind, sourceDecl string, blobs map[string][]byte) (FileEntry, error) {
-	data, err := os.ReadFile(sourcePath)
+func addBlobFile(sourcePath, target string, kind FileKind, sourceDecl string, blobs blobSet) (FileEntry, error) {
+	data, mode, err := readSourceFile(sourcePath, sourceDecl)
 	if err != nil {
 		return FileEntry{}, err
 	}
-	mode := os.FileMode(0o644)
-	if info, err := os.Stat(sourcePath); err == nil {
-		mode = info.Mode().Perm()
-	}
-	hash := HashBytes(data)
-	blobs[hash] = data
+	hash := blobs.add(data, mode)
 	return FileEntry{
 		Target: target,
 		Mode:   fmt.Sprintf("%04o", mode),
@@ -331,6 +460,30 @@ func addBlobFile(sourcePath, target string, kind FileKind, sourceDecl string, bl
 		Kind:   kind,
 		Source: sourceDecl,
 	}, nil
+}
+
+// readSourceFile reads a config source (following symlinks) and returns its
+// bytes and permission bits. Only regular files are read: the open is
+// non-blocking and anything else (a FIFO, socket or device) is an error, so
+// a FIFO in the config dir cannot hang a build.
+func readSourceFile(sourcePath, sourceDecl string) ([]byte, os.FileMode, error) {
+	f, err := os.OpenFile(sourcePath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("source %q is not a regular file", sourceDecl)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, 0, err
+	}
+	return data, info.Mode().Perm(), nil
 }
 
 func resolveSource(source, configDir string) (string, error) {
@@ -383,13 +536,78 @@ func Load(stateDir, id string) (Manifest, error) {
 	return man, nil
 }
 
-// ReadBlob returns blob bytes for hash in generation id.
-func ReadBlob(stateDir, id, hash string) ([]byte, error) {
-	data, err := os.ReadFile(BlobPath(stateDir, id, hash))
+// OpenBlob opens the blob for hash in generation id for streaming. Only
+// regular files are opened: the open is non-blocking, so a FIFO (or socket or
+// device) in the blob store is an error instead of a hang. Blobs of any size
+// are allowed; read them with CopyVerified so the content is checked.
+func OpenBlob(stateDir, id, hash string) (*os.File, error) {
+	f, err := openRegular(BlobPath(stateDir, id, hash))
 	if err != nil {
 		return nil, fmt.Errorf("read generation blob %s/%s: %w", id, hash, err)
 	}
-	return data, nil
+	return f, nil
+}
+
+func openRegular(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("not a regular file (%s)", info.Mode().Type())
+	}
+	return f, nil
+}
+
+// ErrHashMismatch is wrapped by CopyVerified (and so CopyBlob and ReadBlob)
+// when the copied bytes do not match the expected hash.
+var ErrHashMismatch = errors.New("blob content hash mismatch")
+
+// CopyVerified streams r into w, hashing while copying, and returns the
+// number of bytes copied. When the SHA-256 of the bytes is not hash it is an
+// error wrapping ErrHashMismatch; w has then received the wrong bytes and
+// must be discarded.
+func CopyVerified(w io.Writer, r io.Reader, hash string) (int64, error) {
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(w, h), r)
+	if err != nil {
+		return n, err
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != hash {
+		return n, fmt.Errorf("%w: want %s, got %s", ErrHashMismatch, hash, got)
+	}
+	return n, nil
+}
+
+// CopyBlob streams the blob for hash in generation id into w (see OpenBlob
+// and CopyVerified) and returns the number of bytes copied.
+func CopyBlob(w io.Writer, stateDir, id, hash string) (int64, error) {
+	f, err := OpenBlob(stateDir, id, hash)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	n, err := CopyVerified(w, f, hash)
+	if err != nil {
+		return n, fmt.Errorf("read generation blob %s/%s: %w", id, hash, err)
+	}
+	return n, nil
+}
+
+// ReadBlob returns the blob bytes for hash in generation id, verified like
+// CopyBlob. It buffers the whole blob; apply streams with CopyBlob instead.
+func ReadBlob(stateDir, id, hash string) ([]byte, error) {
+	var buf bytes.Buffer
+	if _, err := CopyBlob(&buf, stateDir, id, hash); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // SetCurrent writes stateDir/current with the generation id.
@@ -402,7 +620,11 @@ func SetCurrent(stateDir, id string) error {
 	if err := os.WriteFile(tmp, []byte(id+"\n"), 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // Current returns the active generation id, or "" if unset.
@@ -417,10 +639,42 @@ func Current(stateDir string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
-// Prune deletes old generations, keeping the newest keepCount (and always current).
-func Prune(stateDir string, keepCount int) error {
-	if keepCount < 1 {
-		keepCount = DefaultKeep
+// PruneOptions configures Prune.
+type PruneOptions struct {
+	// Activated holds the ids that a successful run activated. The
+	// generation package does not read history; callers pass the set.
+	Activated map[string]struct{}
+	// KeepActivated is how many of the newest activated generations to keep
+	// (< 1 → DefaultKeep).
+	KeepActivated int
+	// KeepUnactivated is how many of the newest never-activated generations
+	// to keep (< 1 → DefaultKeepUnactivated).
+	KeepUnactivated int
+	// ActivationOrder optionally lists activated ids in keep priority
+	// order, usually most recently activated first (duplicates allowed; the
+	// engine lists confirmed activations before recovered ones). When set,
+	// the activated generations kept are the first KeepActivated distinct
+	// stored ones in this order (the ones rollback picks from), not the
+	// newest by creation time; activated ids past those slots are deleted.
+	// Ids not in Activated are ignored.
+	ActivationOrder []string
+}
+
+// Prune deletes old generations. It never deletes the current generation or
+// the newest opts.KeepActivated distinct activated generations (by
+// activation recency when opts.ActivationOrder is set, else by creation
+// time), so rollback targets survive any number of build-only generations.
+// Never-activated generations (build-only, failed or declined applies) beyond
+// the newest opts.KeepUnactivated are deleted. Errors removing a generation
+// dir are joined.
+func Prune(stateDir string, opts PruneOptions) error {
+	keepActivated := opts.KeepActivated
+	if keepActivated < 1 {
+		keepActivated = DefaultKeep
+	}
+	keepUnactivated := opts.KeepUnactivated
+	if keepUnactivated < 1 {
+		keepUnactivated = DefaultKeepUnactivated
 	}
 	root := GenerationsDir(stateDir)
 	entries, err := os.ReadDir(root)
@@ -436,19 +690,60 @@ func Prune(stateDir string, keepCount int) error {
 			ids = append(ids, e.Name())
 		}
 	}
-	sort.Strings(ids)
-	if len(ids) <= keepCount {
-		return nil
+	SortIDs(ids)
+	current, err := Current(stateDir)
+	if err != nil {
+		return fmt.Errorf("read current generation: %w", err)
 	}
-	current, _ := Current(stateDir)
-	drop := ids[:len(ids)-keepCount]
-	for _, id := range drop {
+	// keepAct holds the activated ids to keep when ordered by activation.
+	var keepAct map[string]struct{}
+	if len(opts.ActivationOrder) > 0 {
+		stored := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			stored[id] = struct{}{}
+		}
+		keepAct = make(map[string]struct{}, keepActivated)
+		for _, id := range opts.ActivationOrder {
+			if len(keepAct) == keepActivated {
+				break
+			}
+			if _, ok := opts.Activated[id]; !ok || id == current {
+				continue
+			}
+			if _, ok := stored[id]; ok {
+				keepAct[id] = struct{}{}
+			}
+		}
+	}
+	var drop []string
+	keptActivated, keptUnactivated := 0, 0
+	for i := len(ids) - 1; i >= 0; i-- { // newest first
+		id := ids[i]
 		if id == current {
 			continue
 		}
-		_ = os.RemoveAll(Dir(stateDir, id))
+		if _, ok := opts.Activated[id]; ok {
+			if keepAct != nil {
+				if _, keep := keepAct[id]; keep {
+					continue
+				}
+			} else if keptActivated < keepActivated {
+				keptActivated++
+				continue
+			}
+		} else if keptUnactivated < keepUnactivated {
+			keptUnactivated++
+			continue
+		}
+		drop = append(drop, id)
 	}
-	return nil
+	var errs []error
+	for _, id := range drop {
+		if err := os.RemoveAll(Dir(stateDir, id)); err != nil {
+			errs = append(errs, fmt.Errorf("remove generation %s: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // DeclaredTargets returns absolute targets from the generation file map + unlink.

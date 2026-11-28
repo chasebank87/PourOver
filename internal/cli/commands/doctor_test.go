@@ -21,6 +21,9 @@ func TestRunDoctor_AllOK(t *testing.T) {
 	if err := os.MkdirAll(configDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	configPath := filepath.Join(configDir, "pourover.lua")
 	iCloudPath := filepath.Join(iCloudParent, "PourOver")
 	if err := os.WriteFile(configPath, []byte(`return {

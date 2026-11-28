@@ -2,12 +2,10 @@ package tui
 
 import (
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/engine"
 	"github.com/chasebank87/PourOver/internal/paths"
 )
@@ -23,6 +21,7 @@ type DoctorModel struct {
 	loading    bool
 	fixing     bool
 	cursor     int
+	top        int
 	pendingFix string
 	confirm    ConfirmModel
 	width      int
@@ -35,6 +34,8 @@ func NewDoctorModel(configPath string, home HomeModel) DoctorModel {
 		configPath: configPath,
 		home:       home,
 		loading:    true,
+		width:      home.width,
+		height:     home.height,
 	}
 	if stateDir, err := paths.DefaultStateDir(); err == nil {
 		m.stateDir = stateDir
@@ -68,21 +69,18 @@ func runDoctorChecks(configPath string) (engine.DoctorReport, error) {
 		return engine.DoctorReport{}, err
 	}
 
-	var manifest config.Manifest
-	if m, err := config.LoadManifest(configPath); err == nil {
-		manifest = m
-	}
-
+	// engine.Doctor parses the config itself (and reports unknown keys as
+	// the config-keys check), so no manifest is loaded here.
 	brewOK := true
 	brewErr := ""
-	if _, err := exec.LookPath("brew"); err != nil {
+	if _, err := lookPath("brew"); err != nil {
 		brewOK = false
 		brewErr = "brew not found on PATH"
 	}
 
 	pouroverOK := true
 	pouroverErr := ""
-	if _, err := exec.LookPath("pourover"); err != nil {
+	if _, err := lookPath("pourover"); err != nil {
 		pouroverOK = false
 		pouroverErr = "pourover not found on PATH"
 	}
@@ -90,7 +88,6 @@ func runDoctorChecks(configPath string) (engine.DoctorReport, error) {
 	return engine.Doctor(engine.DoctorInputs{
 		ConfigPath:  configPath,
 		StateDir:    stateDir,
-		Manifest:    manifest,
 		BrewOK:      brewOK,
 		BrewErr:     brewErr,
 		PouroverOK:  pouroverOK,
@@ -118,13 +115,14 @@ func (m DoctorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		m.top = ensureVisible(m.top, m.cursor, len(m.bodyLines()), m.bodyRows())
 		return m, nil
 
 	case doctorLoadedMsg:
 		m.loading = false
 		m.fixing = false
 		if msg.err != nil {
-			m.err = msg.err.Error()
+			m.err = friendlyErr(msg.err)
 			m.report = engine.DoctorReport{}
 			return m, nil
 		}
@@ -136,13 +134,14 @@ func (m DoctorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(m.report.Checks) == 0 {
 			m.cursor = 0
 		}
+		m.top = ensureVisible(m.top, m.cursor, len(m.bodyLines()), m.bodyRows())
 		return m, nil
 
 	case doctorFixDoneMsg:
 		m.fixing = false
 		m.pendingFix = ""
 		if msg.err != nil {
-			m.err = msg.err.Error()
+			m.err = friendlyErr(msg.err)
 			return m, nil
 		}
 		m.err = ""
@@ -155,6 +154,11 @@ func (m DoctorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch msg.String() {
 			case "ctrl+c", "q":
 				return m, tea.Quit
+			case "esc":
+				if m.loading && !m.fixing {
+					// Read-only checks: nothing to wait for.
+					return backHome(m.home, m.width, m.height)
+				}
 			}
 			return m, nil
 		}
@@ -188,24 +192,19 @@ func (m DoctorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c", "q":
 			return m, tea.Quit
 		case "esc":
-			return m.home, nil
+			return backHome(m.home, m.width, m.height)
 		case "r":
 			m.loading = true
 			m.err = ""
 			m.tip = ""
 			return m, loadDoctorReport(m.configPath)
-		case "up", "k":
-			if m.cursor > 0 {
-				m.cursor--
-			}
-			return m, nil
-		case "down", "j":
-			if m.cursor < len(m.report.Checks)-1 {
-				m.cursor++
-			}
-			return m, nil
 		case "f":
 			return m.offerFix()
+		}
+		rows := m.bodyRows()
+		if c, ok := moveCursor(msg.String(), m.cursor, len(m.report.Checks), rows); ok {
+			m.cursor = c
+			m.top = ensureVisible(m.top, c, len(m.bodyLines()), rows)
 		}
 	}
 	return m, nil
@@ -216,7 +215,7 @@ func (m DoctorModel) offerFix() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	c := m.report.Checks[m.cursor]
-	if c.OK {
+	if c.OK && !(c.Name == "state" && c.Warn) {
 		m.tip = ""
 		return m, nil
 	}
@@ -226,7 +225,7 @@ func (m DoctorModel) offerFix() (tea.Model, tea.Cmd) {
 		m.tip = ""
 		m.pendingFix = "state"
 		m.confirm = ConfirmModel{
-			Prompt: fmt.Sprintf("Create state directory at %s?", m.stateDir),
+			Prompt: fmt.Sprintf("Create state directory at %s?", paths.DisplayHome(m.stateDir)),
 			Active: true,
 		}
 		return m, nil
@@ -234,7 +233,7 @@ func (m DoctorModel) offerFix() (tea.Model, tea.Cmd) {
 		m.tip = ""
 		m.pendingFix = "config"
 		m.confirm = ConfirmModel{
-			Prompt: fmt.Sprintf("Initialize config in %s? (force=false)", filepath.Dir(m.configPath)),
+			Prompt: fmt.Sprintf("Initialize config in %s? (force=false)", paths.DisplayHome(filepath.Dir(m.configPath))),
 			Active: true,
 		}
 		return m, nil
@@ -268,72 +267,87 @@ func tipForCheck(c engine.DoctorCheck) string {
 	}
 }
 
-func (m DoctorModel) View() string {
+func (m DoctorModel) header() string {
 	var b strings.Builder
 	b.WriteString(styleTitle.Render("PourOver"))
 	b.WriteString("\n\n")
-	b.WriteString(styleMuted.Render("config: " + m.configPath))
+	b.WriteString(styleMuted.Render("config: " + paths.DisplayHome(m.configPath)))
 	b.WriteString("\n")
 	b.WriteString(styleSummary.Render("Doctor"))
 	b.WriteString("\n\n")
+	return b.String()
+}
 
-	if m.confirm.Active {
-		b.WriteString(m.confirm.View())
-		return b.String()
-	}
-
+// bodyLines are the scrollable rows: one per check (cursor rows line up
+// with check indexes), or a single status line.
+func (m DoctorModel) bodyLines() []string {
 	switch {
 	case m.loading:
-		b.WriteString(styleMuted.Render("loading doctor…"))
-		b.WriteString("\n")
+		return []string{styleMuted.Render("loading doctor…")}
 	case m.fixing:
-		b.WriteString(styleMuted.Render("applying fix…"))
-		b.WriteString("\n")
+		return []string{styleMuted.Render("applying fix…")}
 	case m.err != "":
-		b.WriteString(styleFail.Render("error: " + m.err))
-		b.WriteString("\n")
+		return []string{styleFail.Render("error: " + tildeHome(m.err))}
 	case len(m.report.Checks) == 0:
-		b.WriteString(styleMuted.Render("no checks"))
-		b.WriteString("\n")
-	default:
-		for i, c := range m.report.Checks {
-			marker := "  "
-			if i == m.cursor {
-				marker = styleAccent.Render("> ")
-			}
-			status := styleSuccess.Render("[PASS]")
-			if !c.OK {
-				status = styleFail.Render("[FAIL]")
-			} else if c.Warn {
-				status = styleWarning.Render("[WARN]")
-			}
-			detail := fmt.Sprintf("%s: %s", c.Name, c.Detail)
-			if i == m.cursor {
-				detail = styleSelected.Render(detail)
-			}
-			b.WriteString(marker)
-			b.WriteString(status)
-			b.WriteString(" ")
-			b.WriteString(detail)
-			b.WriteString("\n")
+		return []string{styleMuted.Render("no checks")}
+	}
+	lines := make([]string, 0, len(m.report.Checks))
+	for i, c := range m.report.Checks {
+		marker := "  "
+		if i == m.cursor {
+			marker = styleAccent.Render("> ")
 		}
+		status := styleSuccess.Render("[PASS]")
+		if !c.OK {
+			status = styleFail.Render("[FAIL]")
+		} else if c.Warn {
+			status = styleWarning.Render("[WARN]")
+		}
+		detail := fmt.Sprintf("%s: %s", c.Name, tildeHome(c.Detail))
+		if i == m.cursor {
+			detail = styleSelected.Render(detail)
+		}
+		lines = append(lines, marker+status+" "+detail)
+	}
+	return lines
+}
+
+func (m DoctorModel) footer() string {
+	var b strings.Builder
+	if !m.loading && !m.fixing && m.err == "" && len(m.report.Checks) > 0 {
 		b.WriteString("\n")
 		if m.report.OK() {
-			b.WriteString(styleSuccess.Render("All checks passed."))
+			b.WriteString(styleSuccess.Render(m.report.Summary()))
 		} else {
 			b.WriteString(styleFail.Render("Doctor found problems."))
 		}
 		b.WriteString("\n")
 	}
-
 	if tip := strings.TrimSpace(m.tip); tip != "" {
 		b.WriteString("\n")
 		b.WriteString(styleWarning.Render("tip: " + tip))
 		b.WriteString("\n")
 	}
-
 	b.WriteString("\n")
 	b.WriteString(styleMuted.Render("↑↓ select · f fix · r refresh · esc back · q quit"))
 	b.WriteString("\n")
+	return b.String()
+}
+
+func (m DoctorModel) bodyRows() int {
+	return bodyRows(m.height, m.header(), m.footer())
+}
+
+func (m DoctorModel) View() string {
+	var b strings.Builder
+	b.WriteString(m.header())
+	if m.confirm.Active {
+		b.WriteString(m.confirm.View())
+		return b.String()
+	}
+	lines := m.bodyLines()
+	rows := m.bodyRows()
+	b.WriteString(renderWindow(lines, ensureVisible(m.top, m.cursor, len(lines), rows), rows, m.width))
+	b.WriteString(m.footer())
 	return b.String()
 }

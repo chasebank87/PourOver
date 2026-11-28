@@ -2,12 +2,21 @@ name: ci
 
 on:
   push:
-    branches: [main, master, version1-dev]
+    branches: [main, master]
   pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels that PR's superseded run; pushes to main run to completion.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
 
@@ -15,11 +24,19 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Format check
+        run: make fmt-check
+
       - name: Vet
         run: make vet
 
-      - name: Test
-        run: make test
+      - name: Test (race)
+        run: make test-race
+
+      - name: Shellcheck
+        run: |
+          command -v shellcheck >/dev/null || brew install shellcheck
+          make shellcheck
 
       - name: Build
         run: make build

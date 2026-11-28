@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -10,7 +11,9 @@ import (
 )
 
 // SelfUpdateModel runs engine.SelfUpdate and shows the result.
-// Busy gate ignores keys while downloading; esc returns home when idle.
+// While busy, esc waits (the binary may be mid-replace) and ctrl+c quits: the
+// new binary is renamed into place atomically, so quitting never leaves a
+// half-written executable. esc returns home when idle.
 type SelfUpdateModel struct {
 	home HomeModel
 
@@ -26,8 +29,10 @@ type SelfUpdateModel struct {
 // NewSelfUpdateModel constructs a self-update view that starts checking immediately.
 func NewSelfUpdateModel(home HomeModel) SelfUpdateModel {
 	return SelfUpdateModel{
-		home: home,
-		busy: true,
+		home:   home,
+		busy:   true,
+		width:  home.width,
+		height: home.height,
 	}
 }
 
@@ -58,7 +63,7 @@ func (m SelfUpdateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		m.done = true
 		if msg.err != nil {
-			m.err = msg.err.Error()
+			m.err = selfUpdateErrText(msg.err)
 			m.result = selfupdate.Result{}
 			return m, nil
 		}
@@ -68,13 +73,16 @@ func (m SelfUpdateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		if m.busy {
+			if msg.String() == "ctrl+c" {
+				return m, tea.Quit
+			}
 			return m, nil
 		}
 		switch msg.String() {
 		case "ctrl+c", "q":
 			return m, tea.Quit
 		case "esc":
-			return m.home, nil
+			return backHome(m.home, m.width, m.height)
 		case "r":
 			m.busy = true
 			m.done = false
@@ -110,7 +118,7 @@ func (m SelfUpdateModel) View() string {
 
 	b.WriteString("\n")
 	if m.busy {
-		b.WriteString(styleMuted.Render("updating…"))
+		b.WriteString(styleMuted.Render("updating… · ctrl+c quit"))
 	} else {
 		b.WriteString(styleMuted.Render("r retry · esc back · q quit"))
 	}
@@ -119,9 +127,30 @@ func (m SelfUpdateModel) View() string {
 }
 
 func formatSelfUpdateResult(r selfupdate.Result) string {
-	updated := "no"
 	if r.Updated {
-		updated = "yes"
+		return fmt.Sprintf("Updated %s → %s (takes effect the next time pourover starts)", vtag(r.CurrentTag), vtag(r.LatestTag))
 	}
-	return fmt.Sprintf("Updated: %s\nCurrentTag: %s\nLatestTag: %s", updated, r.CurrentTag, r.LatestTag)
+	tag := r.LatestTag
+	if tag == "" {
+		tag = r.CurrentTag
+	}
+	if tag == "" {
+		return "Already up to date"
+	}
+	return fmt.Sprintf("Already up to date (%s)", vtag(tag))
+}
+
+// vtag renders a version tag with a single leading "v".
+func vtag(tag string) string {
+	if tag == "" {
+		return "unknown"
+	}
+	return "v" + strings.TrimPrefix(tag, "v")
+}
+
+func selfUpdateErrText(err error) string {
+	if errors.Is(err, selfupdate.ErrDevBuild) {
+		return "this is a development build; run `pourover self-update --force` to replace it with the latest release"
+	}
+	return oneLine(err.Error(), 200)
 }

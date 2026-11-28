@@ -13,6 +13,7 @@ import (
 	"github.com/chasebank87/PourOver/internal/configgit"
 	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/pam"
+	"github.com/chasebank87/PourOver/internal/state"
 )
 
 // DoctorCheck is one health check result.
@@ -38,6 +39,22 @@ func (r DoctorReport) OK() bool {
 	return true
 }
 
+// Summary is the closing line for a passing report: "All checks passed." or,
+// with advisory warnings, "All checks passed (1 warning)." /
+// "All checks passed (2 warnings)."
+func (r DoctorReport) Summary() string {
+	n := 0
+	for _, c := range r.Checks {
+		if c.OK && c.Warn {
+			n++
+		}
+	}
+	if n == 0 {
+		return "All checks passed."
+	}
+	return fmt.Sprintf("All checks passed (%s).", countNoun(n, "warning", "warnings"))
+}
+
 // DoctorInputs supplies paths and pre-probed PATH / brew status for Doctor.
 // Frontends probe brew/pourover on PATH; engine runs filesystem and config checks.
 type DoctorInputs struct {
@@ -51,18 +68,19 @@ type DoctorInputs struct {
 }
 
 // Doctor runs environment health checks and returns structured results.
+// It parses the config once (in.Manifest is only used when that parse fails)
+// and never creates the state dir: a missing one is reported as a failed
+// "state" check so the opt-in doctor fix (EnsureStateDir) can create it.
 func Doctor(in DoctorInputs) (DoctorReport, error) {
 	var checks []DoctorCheck
 
-	if in.PouroverOK {
-		checks = append(checks, DoctorCheck{Name: "pourover", OK: true, Detail: "on PATH"})
-	} else {
-		detail := in.PouroverErr
-		if detail == "" {
-			detail = "pourover not on PATH"
-		}
-		checks = append(checks, DoctorCheck{Name: "pourover", OK: false, Detail: detail})
+	cfg := loadDoctorConfig(in.ConfigPath)
+	manifest := in.Manifest
+	if cfg.loaded {
+		manifest = cfg.manifest
 	}
+
+	checks = append(checks, pouroverDoctorCheck(in.PouroverOK, in.PouroverErr))
 
 	if in.BrewOK {
 		checks = append(checks, DoctorCheck{Name: "brew", OK: true, Detail: "available"})
@@ -74,41 +92,43 @@ func Doctor(in DoctorInputs) (DoctorReport, error) {
 		checks = append(checks, DoctorCheck{Name: "brew", OK: false, Detail: detail})
 	}
 
-	if _, err := os.Stat(in.ConfigPath); err != nil {
-		if os.IsNotExist(err) {
-			checks = append(checks, DoctorCheck{
-				Name:   "config",
-				OK:     false,
-				Detail: fmt.Sprintf("not found at %s (run pourover init)", in.ConfigPath),
-			})
-		} else {
-			checks = append(checks, DoctorCheck{Name: "config", OK: false, Detail: err.Error()})
-		}
-	} else if _, err := config.LoadManifest(in.ConfigPath); err != nil {
-		checks = append(checks, DoctorCheck{Name: "config", OK: false, Detail: err.Error()})
-	} else {
+	switch {
+	case cfg.statErr != nil && os.IsNotExist(cfg.statErr):
+		checks = append(checks, DoctorCheck{
+			Name:   "config",
+			OK:     false,
+			Detail: fmt.Sprintf("not found at %s (run pourover init)", in.ConfigPath),
+		})
+	case cfg.statErr != nil:
+		checks = append(checks, DoctorCheck{Name: "config", OK: false, Detail: cfg.statErr.Error()})
+	case cfg.loadErr != nil:
+		checks = append(checks, DoctorCheck{Name: "config", OK: false, Detail: cfg.loadErr.Error()})
+	default:
 		checks = append(checks, DoctorCheck{Name: "config", OK: true, Detail: in.ConfigPath})
 	}
-
-	checks = append(checks, packagesDoctorCheck(in.ConfigPath)...)
-	checks = append(checks, masDoctorChecks(in.Manifest)...)
-	checks = append(checks, autoUpdateDoctorCheck(in.Manifest)...)
-	checks = append(checks, pamWatchIDDoctorCheck(in.Manifest)...)
-
-	if err := os.MkdirAll(in.StateDir, 0o755); err != nil {
-		checks = append(checks, DoctorCheck{Name: "state", OK: false, Detail: err.Error()})
-	} else {
-		probe := filepath.Join(in.StateDir, ".pourover-doctor-write")
-		if err := os.WriteFile(probe, []byte("ok\n"), 0o644); err != nil {
-			checks = append(checks, DoctorCheck{Name: "state", OK: false, Detail: "not writable: " + err.Error()})
-		} else {
-			_ = os.Remove(probe)
-			checks = append(checks, DoctorCheck{Name: "state", OK: true, Detail: in.StateDir})
+	if cfg.statErr == nil && len(cfg.warnings) > 0 {
+		msgs := make([]string, len(cfg.warnings))
+		for i, w := range cfg.warnings {
+			msgs[i] = w.String()
 		}
+		checks = append(checks, DoctorCheck{
+			Name:   "config-keys",
+			OK:     true,
+			Warn:   true,
+			Detail: fmt.Sprintf("%s: %s", countNoun(len(msgs), "unknown key", "unknown keys"), strings.Join(msgs, "; ")),
+		})
 	}
 
-	if in.Manifest.Backup.ICloud.Enabled {
-		path, enabled, err := backup.ResolveICloudDir(in.Manifest)
+	checks = append(checks, packagesDoctorCheck(cfg)...)
+	checks = append(checks, masDoctorChecks(manifest)...)
+	checks = append(checks, autoUpdateDoctorCheck(manifest)...)
+	checks = append(checks, pamWatchIDDoctorCheck(manifest)...)
+	checks = append(checks, stateDoctorCheck(in.StateDir))
+	checks = append(checks, activationsDoctorCheck(in.StateDir)...)
+	checks = append(checks, rollbackDoctorCheck(in.StateDir)...)
+
+	if manifest.Backup.ICloud.Enabled {
+		path, enabled, err := backup.ResolveICloudDir(manifest)
 		if err != nil {
 			checks = append(checks, DoctorCheck{Name: "icloud", OK: false, Detail: err.Error()})
 		} else if !enabled {
@@ -124,26 +144,165 @@ func Doctor(in DoctorInputs) (DoctorReport, error) {
 		checks = append(checks, DoctorCheck{Name: "icloud", OK: true, Detail: "disabled"})
 	}
 
-	checks = append(checks, gitDoctorCheck(in.ConfigPath, in.Manifest)...)
+	checks = append(checks, gitDoctorCheck(in.ConfigPath, manifest)...)
 
 	return DoctorReport{Checks: checks}, nil
 }
 
-func packagesDoctorCheck(configPath string) []DoctorCheck {
+// countNoun formats a count for doctor details: countNoun(1, "app", "apps")
+// is "1 app", any other count takes the plural form.
+func countNoun(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
+}
+
+// doctorExecutable reports the running binary's path; tests replace it.
+var doctorExecutable = os.Executable
+
+// pouroverDoctorCheck reports whether pourover is on PATH. Doctor runs inside
+// the pourover binary, so a missing PATH entry is only a warning: the binary
+// works, it just is not reachable by name from a new shell.
+func pouroverDoctorCheck(onPath bool, errDetail string) DoctorCheck {
+	if onPath {
+		return DoctorCheck{Name: "pourover", OK: true, Detail: "on PATH"}
+	}
+	detail := errDetail
+	if detail == "" {
+		detail = "pourover not found on PATH"
+	}
+	if exe, err := doctorExecutable(); err == nil && exe != "" {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		dir := filepath.Dir(exe)
+		detail = fmt.Sprintf("%s; running from %s; add its directory to PATH: export PATH=\"%s:$PATH\"", detail, exe, dir)
+	} else {
+		detail += "; add the directory containing pourover to PATH"
+	}
+	return DoctorCheck{Name: "pourover", OK: true, Warn: true, Detail: detail}
+}
+
+// doctorConfig is the single parse of the config for one doctor run.
+type doctorConfig struct {
+	statErr  error // config file stat error (missing file etc.)
+	loadErr  error // parse/validation error
+	loaded   bool
+	manifest config.Manifest
+	warnings []config.Warning
+}
+
+func loadDoctorConfig(configPath string) doctorConfig {
+	var c doctorConfig
 	if _, err := os.Stat(configPath); err != nil {
+		c.statErr = err
+		return c
+	}
+	res, err := config.Load(configPath, config.LoadOptions{})
+	c.warnings = res.Warnings
+	if err != nil {
+		c.loadErr = err
+		return c
+	}
+	c.loaded = true
+	c.manifest = res.Manifest
+	return c
+}
+
+// stateDoctorCheck checks the state dir without creating it. A missing dir is
+// a warning (a fresh machine before the first apply), and the opt-in doctor
+// fix can still offer to create it.
+func stateDoctorCheck(stateDir string) DoctorCheck {
+	info, err := os.Stat(stateDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return DoctorCheck{
+				Name:   "state",
+				OK:     true,
+				Warn:   true,
+				Detail: fmt.Sprintf("%s does not exist yet (apply creates it; doctor fix can create it now)", stateDir),
+			}
+		}
+		return DoctorCheck{Name: "state", OK: false, Detail: err.Error()}
+	}
+	if !info.IsDir() {
+		return DoctorCheck{Name: "state", OK: false, Detail: fmt.Sprintf("%s is not a directory", stateDir)}
+	}
+	probe := filepath.Join(stateDir, ".pourover-doctor-write")
+	if err := os.WriteFile(probe, []byte("ok\n"), 0o644); err != nil {
+		return DoctorCheck{Name: "state", OK: false, Detail: "not writable: " + err.Error()}
+	}
+	_ = os.Remove(probe)
+	return DoctorCheck{Name: "state", OK: true, Detail: stateDir}
+}
+
+// activationsDoctorCheck warns about an activations.json that cannot be
+// read or parsed (nothing is reported while it is fine or missing). Apply
+// moves a corrupt one aside and rebuilds it from history, so it is advisory.
+func activationsDoctorCheck(stateDir string) []DoctorCheck {
+	if stateDir == "" {
+		return nil
+	}
+	_, exists, err := state.LoadActivations(stateDir)
+	if err == nil {
+		return nil
+	}
+	path := state.ActivationsFile(stateDir)
+	fix := "PourOver moves it aside and rebuilds it from history on the next apply"
+	if !exists {
+		fix = "check its permissions"
+	}
+	return []DoctorCheck{{
+		Name:   "activations",
+		OK:     true,
+		Warn:   true,
+		Detail: fmt.Sprintf("%s: %v (%s)", path, err, fix),
+	}}
+}
+
+// rollbackDoctorCheck warns when the default rollback target (see
+// ResolveRollbackTarget) is missing frozen file content or holds content
+// that does not match its hash, so pourover rollback could fail. Nothing is reported when there is no target or it is
+// complete.
+func rollbackDoctorCheck(stateDir string) []DoctorCheck {
+	if stateDir == "" {
+		return nil
+	}
+	if _, err := os.Stat(stateDir); err != nil {
+		return nil
+	}
+	gen, err := ResolveRollbackTarget(stateDir, "")
+	if err != nil {
+		return nil
+	}
+	blobErr := generationBlobError(stateDir, gen.ID, gen.Files, blobHintHistorical)
+	if blobErr == nil {
+		return nil
+	}
+	return []DoctorCheck{{
+		Name:   "rollback",
+		OK:     true,
+		Warn:   true,
+		Detail: "default rollback target: " + blobErr.Error(),
+	}}
+}
+
+func packagesDoctorCheck(cfg doctorConfig) []DoctorCheck {
+	if cfg.statErr != nil {
 		return nil // config check already covers missing file
 	}
-	m, err := config.LoadManifest(configPath)
-	if err != nil {
-		if isPackageNameHealthError(err) {
-			return []DoctorCheck{{Name: "packages", OK: false, Detail: err.Error()}}
+	if cfg.loadErr != nil {
+		if isPackageNameHealthError(cfg.loadErr) {
+			return []DoctorCheck{{Name: "packages", OK: false, Detail: cfg.loadErr.Error()}}
 		}
 		return []DoctorCheck{{Name: "packages", OK: true, Detail: "skipped (config invalid)"}}
 	}
+	m := cfg.manifest
 	n := len(m.Packages.Formulae) + len(m.Packages.Casks)
-	detail := fmt.Sprintf("%d brew package(s); Homebrew tokens are lowercase", n)
+	detail := fmt.Sprintf("%s; Homebrew tokens are lowercase", countNoun(n, "brew package", "brew packages"))
 	if m.Packages.MasConfigured {
-		detail = fmt.Sprintf("%d brew + %d mas app(s); Homebrew tokens are lowercase", n, len(m.Packages.Mas))
+		detail = fmt.Sprintf("%d brew + %s; Homebrew tokens are lowercase", n, countNoun(len(m.Packages.Mas), "mas app", "mas apps"))
 	}
 	return []DoctorCheck{{
 		Name:   "packages",
@@ -196,7 +355,7 @@ func masDoctorChecks(m config.Manifest) []DoctorCheck {
 		}
 		lag = append(lag, discovery.FormatMasDiskHint(want.Name, want.ID))
 	}
-	detail := fmt.Sprintf("mas list reports %d app(s); %d declared", len(state.Apps), len(m.Packages.Mas))
+	detail := fmt.Sprintf("mas list reports %s; %d declared", countNoun(len(state.Apps), "app", "apps"), len(m.Packages.Mas))
 	if len(lag) > 0 {
 		return []DoctorCheck{{
 			Name:   "mas",
