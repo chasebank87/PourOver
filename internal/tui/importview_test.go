@@ -94,15 +94,15 @@ func TestImportUpdate_ImportDoneShowsResult(t *testing.T) {
 
 	next, _ := m.Update(importDoneMsg{
 		result: engine.ImportResult{
-			DryRun:        true,
-			PackagesDone:  true,
-			Taps:          []string{"homebrew/core"},
-			Formulae:      []string{"git", "fzf"},
-			Casks:         []string{"ghostty"},
-			FilesDone:     true,
-			Links:         []config.FileLink{{Source: "a", Target: "~/.a"}, {Source: "b", Target: "~/.b"}},
-			SkippedLinks:  []string{"~/.zshrc"},
-			FileLines:     []engine.ImportFileLine{{TargetDecl: "~/.gitconfig", RelSource: "config/home/gitconfig"}},
+			DryRun:       true,
+			PackagesDone: true,
+			Taps:         []string{"homebrew/core"},
+			Formulae:     []string{"git", "fzf"},
+			Casks:        []string{"ghostty"},
+			FilesDone:    true,
+			Links:        []config.FileLink{{Source: "a", Target: "~/.a"}, {Source: "b", Target: "~/.b"}},
+			SkippedLinks: []string{"~/.zshrc"},
+			FileLines:    []engine.ImportFileLine{{TargetDecl: "~/.gitconfig", RelSource: "config/home/gitconfig"}},
 		},
 	})
 	im := next.(ImportModel)

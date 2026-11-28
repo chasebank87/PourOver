@@ -210,4 +210,3 @@ func TestHomeUpdate_EnterOnHistoryOpensHistoryView(t *testing.T) {
 	}
 	_ = hm
 }
-

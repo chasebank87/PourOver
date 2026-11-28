@@ -45,10 +45,10 @@ type ImportModel struct {
 	dryRun   bool
 	cursor   importOpt
 
-	phase    importPhase
-	pick     []ui.FilePickItem
-	pickCur  int
-	managed  map[string]struct{}
+	phase   importPhase
+	pick    []ui.FilePickItem
+	pickCur int
+	managed map[string]struct{}
 
 	busy   bool
 	status string

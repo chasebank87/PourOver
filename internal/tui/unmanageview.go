@@ -15,14 +15,14 @@ type UnmanageModel struct {
 	configPath string
 	home       HomeModel
 
-	links   []config.FileLink
-	sel     []bool
-	cursor  int
-	busy    bool
-	status  string
-	err     string
-	width   int
-	height  int
+	links  []config.FileLink
+	sel    []bool
+	cursor int
+	busy   bool
+	status string
+	err    string
+	width  int
+	height int
 }
 
 // NewUnmanageModel constructs the unmanage view.
