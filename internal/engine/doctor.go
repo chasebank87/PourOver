@@ -38,6 +38,21 @@ func (r DoctorReport) OK() bool {
 	return true
 }
 
+// Summary is the closing line for a passing report: "All checks passed." or,
+// with advisory warnings, "All checks passed (2 warning(s))."
+func (r DoctorReport) Summary() string {
+	n := 0
+	for _, c := range r.Checks {
+		if c.OK && c.Warn {
+			n++
+		}
+	}
+	if n == 0 {
+		return "All checks passed."
+	}
+	return fmt.Sprintf("All checks passed (%d warning(s)).", n)
+}
+
 // DoctorInputs supplies paths and pre-probed PATH / brew status for Doctor.
 // Frontends probe brew/pourover on PATH; engine runs filesystem and config checks.
 type DoctorInputs struct {

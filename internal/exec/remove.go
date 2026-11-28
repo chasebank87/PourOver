@@ -28,7 +28,7 @@ func RemoveFormulae(ctx context.Context, runner discovery.Runner, names []string
 	}
 	args := append([]string{"uninstall"}, names...)
 	if _, err := runner.Run(ctx, args...); err != nil {
-		return fmt.Errorf("brew uninstall %s: %w", strings.Join(names, " "), err)
+		return wrapRunErr("brew uninstall "+strings.Join(names, " "), err)
 	}
 	return nil
 }
@@ -46,7 +46,7 @@ func RemoveCasks(ctx context.Context, runner discovery.Runner, names []string) e
 	}
 	args := append([]string{"uninstall", "--cask"}, names...)
 	if _, err := runner.Run(ctx, args...); err != nil {
-		return fmt.Errorf("brew uninstall --cask %s: %w", strings.Join(names, " "), err)
+		return wrapRunErr("brew uninstall --cask "+strings.Join(names, " "), err)
 	}
 	return nil
 }
@@ -54,7 +54,7 @@ func RemoveCasks(ctx context.Context, runner discovery.Runner, names []string) e
 // RemoveTap runs `brew untap <name>`.
 func RemoveTap(ctx context.Context, runner discovery.Runner, name string) error {
 	if _, err := runner.Run(ctx, "untap", name); err != nil {
-		return fmt.Errorf("brew untap %s: %w", name, err)
+		return wrapRunErr("brew untap "+name, err)
 	}
 	return nil
 }

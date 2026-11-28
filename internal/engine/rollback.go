@@ -5,6 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/discovery"
@@ -72,33 +76,164 @@ func ListGenerations(stateDir string) ([]GenerationInfo, error) {
 // Activation is one successful run that activated a generation.
 type Activation struct {
 	GenerationID string
-	At           string            // history timestamp (RFC 3339)
+	At           string            // activation time (RFC 3339, UTC; nanoseconds when known)
 	Kind         state.HistoryKind // apply, upgrade or rollback
 }
 
-// ListActivations returns successful generation activations from history,
-// newest first. Failed or interrupted runs, and records written before
-// history stored generation ids, are not activations.
+// ListActivations returns successful generation activations, newest first.
+// Sources, deduplicated: stateDir/activations.json (written by FinalizeApply
+// and independent of history retention), successful history records that
+// carry a generation id, and, until activations.json exists, what state
+// written before generation ids were recorded implies (see
+// legacyActivations). Failed or interrupted runs are not activations.
 func ListActivations(stateDir string) ([]Activation, error) {
 	recs, err := ListHistory(stateDir)
 	if err != nil {
 		return nil, err
 	}
-	var out []Activation
+	var all []timedActivation
+	seen := map[string]struct{}{}
+	add := func(a Activation, t time.Time) {
+		if a.GenerationID == "" {
+			return
+		}
+		key := a.GenerationID + "@" + strconv.FormatInt(t.UnixNano(), 10)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		if a.Kind == "" {
+			a.Kind = state.HistoryKindApply
+		}
+		a.At = state.ActivationStamp(t)
+		all = append(all, timedActivation{a, t})
+	}
+	// A corrupt activations.json is skipped: history still names the
+	// generations, and the next FinalizeApply reports the problem.
+	stored, exists, loadErr := state.LoadActivations(stateDir)
+	for _, r := range stored {
+		t, err := time.Parse(time.RFC3339Nano, r.At)
+		if err != nil {
+			continue
+		}
+		add(Activation{GenerationID: r.GenerationID, Kind: r.Kind}, t)
+	}
 	for _, r := range recs {
 		e := r.Entry
 		if !e.Success || e.GenerationID == "" {
 			continue
 		}
-		kind := e.Kind
-		if kind == "" {
-			kind = state.HistoryKindApply
+		add(Activation{GenerationID: e.GenerationID, Kind: e.Kind}, historyRecordTime(r))
+	}
+	if !exists || loadErr != nil {
+		// FinalizeApply seeds activations.json with these on its first
+		// write, so they outlive history retention.
+		for _, a := range legacyActivations(stateDir, recs, seen) {
+			add(a.Activation, a.t)
 		}
-		out = append(out, Activation{GenerationID: e.GenerationID, At: e.Timestamp, Kind: kind})
+	}
+	sort.SliceStable(all, func(i, j int) bool { return all[i].t.After(all[j].t) })
+	out := make([]Activation, len(all))
+	for i, a := range all {
+		out[i] = a.Activation
 	}
 	return out, nil
 }
 
+// historyRecordTime is the run time of a history record: the time encoded in
+// its file name (nanoseconds since history names carried them), else its
+// timestamp field.
+func historyRecordTime(r HistoryRecord) time.Time {
+	if t, _, ok := state.ParseHistoryFileName(r.File); ok {
+		return t
+	}
+	t, _ := time.Parse(time.RFC3339, r.Entry.Timestamp)
+	return t
+}
+
+type timedActivation struct {
+	Activation
+	t time.Time
+}
+
+// legacyActivations infers activations from state written before history
+// records carried generation ids, so upgraded installs keep a default
+// rollback target and generations list does not mark every older generation
+// as never activated:
+//
+//   - a successful record without a generation id activated the newest stored
+//     generation created after the previous history record and no later than
+//     itself (apply and upgrade build their generation right before running);
+//     when none was built in that window and the record's manifest hash
+//     matches lock.json, the generation lock.json names;
+//   - the generation lock.json names (written only by a fully successful
+//     apply), when no other source lists it.
+//
+// seen holds the keys already listed (generation id @ unix nanos); it is
+// only read.
+func legacyActivations(stateDir string, recs []HistoryRecord, seen map[string]struct{}) []timedActivation {
+	lock, _ := state.LoadLock(stateDir)
+	ids, _ := generation.ListIDs(stateDir)
+	type gen struct {
+		id string
+		t  time.Time
+	}
+	var gens []gen // oldest first
+	for _, id := range ids {
+		if t, _, ok := generation.ParseID(id); ok {
+			gens = append(gens, gen{id, t})
+		}
+	}
+	var out []timedActivation
+	listed := map[string]struct{}{}
+	for k := range seen {
+		listed[k[:strings.LastIndex(k, "@")]] = struct{}{}
+	}
+	// recs is newest first; recs[i+1] is the record before recs[i].
+	for i, r := range recs {
+		e := r.Entry
+		if !e.Success || e.GenerationID != "" {
+			continue
+		}
+		at := historyRecordTime(r)
+		var after time.Time
+		hasAfter := i+1 < len(recs)
+		if hasAfter {
+			after = historyRecordTime(recs[i+1])
+		}
+		id := ""
+		for j := len(gens) - 1; j >= 0; j-- {
+			g := gens[j]
+			if g.t.After(at) {
+				continue
+			}
+			if hasAfter && !g.t.After(after) {
+				break
+			}
+			id = g.id
+			break
+		}
+		if id == "" && e.ManifestHash != "" && e.ManifestHash == lock.ManifestHash && lock.GenerationID != "" {
+			id = lock.GenerationID
+		}
+		if id == "" {
+			continue
+		}
+		listed[id] = struct{}{}
+		out = append(out, timedActivation{Activation{GenerationID: id, Kind: e.Kind}, at})
+	}
+	if lock.GenerationID != "" && lock.AppliedAt != "" {
+		if _, ok := listed[lock.GenerationID]; !ok {
+			if t, err := time.Parse(time.RFC3339, lock.AppliedAt); err == nil {
+				out = append(out, timedActivation{Activation{GenerationID: lock.GenerationID}, t})
+			}
+		}
+	}
+	return out
+}
+
+// activatedSet returns the ids of every activated generation (see
+// ListActivations).
 func activatedSet(stateDir string) map[string]struct{} {
 	acts, _ := ListActivations(stateDir)
 	out := make(map[string]struct{}, len(acts))

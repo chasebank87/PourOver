@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/config"
@@ -25,8 +27,12 @@ const (
 	currentFileName    = "current"
 	manifestFileName   = "manifest.json"
 	filesDirName       = "files"
-	// DefaultKeep is how many generations to retain after prune.
+	// DefaultKeep is how many activated generations prune retains (the
+	// current one is always kept as well).
 	DefaultKeep = 5
+	// DefaultKeepUnactivated is how many never-activated generations
+	// (build-only, failed or declined applies) prune retains.
+	DefaultKeepUnactivated = 3
 )
 
 // FileKind is the declaration kind that produced a generation file entry.
@@ -177,13 +183,22 @@ func HashBytes(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// HashFile hashes the contents of path.
+// HashFile hashes the contents of the regular file at path. It refuses any
+// other kind of file; the open is non-blocking, so a FIFO swapped in after
+// the caller's Lstat cannot hang it.
 func HashFile(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("hash %s: not a regular file", path)
+	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
@@ -410,7 +425,7 @@ func collectTemplate(tf config.TemplateFile, configDir string, ctx tmpl.Context,
 		}
 		return FileEntry{}, err
 	}
-	src, err := os.ReadFile(sourcePath)
+	src, _, err := readSourceFile(sourcePath, tf.Source)
 	if err != nil {
 		return FileEntry{}, err
 	}
@@ -432,13 +447,9 @@ func collectTemplate(tf config.TemplateFile, configDir string, ctx tmpl.Context,
 }
 
 func addBlobFile(sourcePath, target string, kind FileKind, sourceDecl string, blobs blobSet) (FileEntry, error) {
-	data, err := os.ReadFile(sourcePath)
+	data, mode, err := readSourceFile(sourcePath, sourceDecl)
 	if err != nil {
 		return FileEntry{}, err
-	}
-	mode := os.FileMode(0o644)
-	if info, err := os.Stat(sourcePath); err == nil {
-		mode = info.Mode().Perm()
 	}
 	hash := blobs.add(data, mode)
 	return FileEntry{
@@ -448,6 +459,30 @@ func addBlobFile(sourcePath, target string, kind FileKind, sourceDecl string, bl
 		Kind:   kind,
 		Source: sourceDecl,
 	}, nil
+}
+
+// readSourceFile reads a config source (following symlinks) and returns its
+// bytes and permission bits. Only regular files are read: the open is
+// non-blocking and anything else (a FIFO, socket or device) is an error, so
+// a FIFO in the config dir cannot hang a build.
+func readSourceFile(sourcePath, sourceDecl string) ([]byte, os.FileMode, error) {
+	f, err := os.OpenFile(sourcePath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("source %q is not a regular file", sourceDecl)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, 0, err
+	}
+	return data, info.Mode().Perm(), nil
 }
 
 func resolveSource(source, configDir string) (string, error) {
@@ -534,11 +569,33 @@ func Current(stateDir string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
-// Prune deletes old generations, keeping the newest keepCount by creation
-// time (and always current).
-func Prune(stateDir string, keepCount int) error {
-	if keepCount < 1 {
-		keepCount = DefaultKeep
+// PruneOptions configures Prune.
+type PruneOptions struct {
+	// Activated holds the ids that a successful run activated. The
+	// generation package does not read history; callers pass the set.
+	Activated map[string]struct{}
+	// KeepActivated is how many of the newest activated generations to keep
+	// (< 1 → DefaultKeep).
+	KeepActivated int
+	// KeepUnactivated is how many of the newest never-activated generations
+	// to keep (< 1 → DefaultKeepUnactivated).
+	KeepUnactivated int
+}
+
+// Prune deletes old generations. It never deletes the current generation or
+// the newest opts.KeepActivated activated generations (by creation time), so
+// rollback targets survive any number of build-only generations.
+// Never-activated generations (build-only, failed or declined applies) beyond
+// the newest opts.KeepUnactivated are deleted. Errors removing a generation
+// dir are joined.
+func Prune(stateDir string, opts PruneOptions) error {
+	keepActivated := opts.KeepActivated
+	if keepActivated < 1 {
+		keepActivated = DefaultKeep
+	}
+	keepUnactivated := opts.KeepUnactivated
+	if keepUnactivated < 1 {
+		keepUnactivated = DefaultKeepUnactivated
 	}
 	root := GenerationsDir(stateDir)
 	entries, err := os.ReadDir(root)
@@ -555,18 +612,35 @@ func Prune(stateDir string, keepCount int) error {
 		}
 	}
 	SortIDs(ids)
-	if len(ids) <= keepCount {
-		return nil
+	current, err := Current(stateDir)
+	if err != nil {
+		return fmt.Errorf("read current generation: %w", err)
 	}
-	current, _ := Current(stateDir)
-	drop := ids[:len(ids)-keepCount]
-	for _, id := range drop {
+	var drop []string
+	keptActivated, keptUnactivated := 0, 0
+	for i := len(ids) - 1; i >= 0; i-- { // newest first
+		id := ids[i]
 		if id == current {
 			continue
 		}
-		_ = os.RemoveAll(Dir(stateDir, id))
+		if _, ok := opts.Activated[id]; ok {
+			if keptActivated < keepActivated {
+				keptActivated++
+				continue
+			}
+		} else if keptUnactivated < keepUnactivated {
+			keptUnactivated++
+			continue
+		}
+		drop = append(drop, id)
 	}
-	return nil
+	var errs []error
+	for _, id := range drop {
+		if err := os.RemoveAll(Dir(stateDir, id)); err != nil {
+			errs = append(errs, fmt.Errorf("remove generation %s: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // DeclaredTargets returns absolute targets from the generation file map + unlink.

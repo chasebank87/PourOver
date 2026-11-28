@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/plan"
@@ -20,9 +21,9 @@ func AddTap(ctx context.Context, runner discovery.Runner, name, url string, trus
 	}
 	if _, err := runner.Run(ctx, args...); err != nil {
 		if url != "" {
-			return fmt.Errorf("brew tap %s %s: %w", name, url, err)
+			return wrapRunErr("brew tap "+name+" "+url, err)
 		}
-		return fmt.Errorf("brew tap %s: %w", name, err)
+		return wrapRunErr("brew tap "+name, err)
 	}
 	if trusted && discovery.NeedsExplicitTrust(name) {
 		if err := TrustTap(ctx, runner, name); err != nil {
@@ -35,7 +36,7 @@ func AddTap(ctx context.Context, runner discovery.Runner, name, url string, trus
 // TrustTap runs `brew trust --tap <name>`.
 func TrustTap(ctx context.Context, runner discovery.Runner, name string) error {
 	if _, err := runner.Run(ctx, "trust", "--tap", name); err != nil {
-		return fmt.Errorf("brew trust --tap %s: %w", name, err)
+		return wrapRunErr("brew trust --tap "+name, err)
 	}
 	return nil
 }
@@ -43,7 +44,7 @@ func TrustTap(ctx context.Context, runner discovery.Runner, name string) error {
 // UpdateBrew runs `brew update` so newly tapped formulae/casks are visible to install.
 func UpdateBrew(ctx context.Context, runner discovery.Runner) error {
 	if _, err := runner.Run(ctx, "update"); err != nil {
-		return fmt.Errorf("brew update: %w", err)
+		return wrapRunErr("brew update", err)
 	}
 	return nil
 }
@@ -51,9 +52,19 @@ func UpdateBrew(ctx context.Context, runner discovery.Runner) error {
 // InstallFormula runs `brew install <name>`.
 func InstallFormula(ctx context.Context, runner discovery.Runner, name string) error {
 	if _, err := runner.Run(ctx, "install", name); err != nil {
-		return fmt.Errorf("brew install %s: %w", name, err)
+		return wrapRunErr("brew install "+name, err)
 	}
 	return nil
+}
+
+// wrapRunErr prefixes err with the command line (e.g. "brew install git: ")
+// unless the runner already did: discovery.ExecRunner errors start with
+// "brew <args>: ", and wrapping again printed the command twice.
+func wrapRunErr(cmdline string, err error) error {
+	if strings.HasPrefix(err.Error(), cmdline+":") {
+		return err
+	}
+	return fmt.Errorf("%s: %w", cmdline, err)
 }
 
 // InstallCask runs `brew install --cask <name>`.

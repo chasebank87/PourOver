@@ -22,7 +22,7 @@ func stubApplyFlow(t *testing.T, res engine.PlanResult, applied *[]engine.PlanRe
 	prevPlan, prevApply, prevDiffs := applyPlanForFn, applyPlanFn, planFileDiffsFn
 	t.Cleanup(func() { applyPlanForFn, applyPlanFn, planFileDiffsFn = prevPlan, prevApply, prevDiffs })
 	applyPlanForFn = func(*runEnv, string) (engine.PlanResult, error) { return res, nil }
-	applyPlanFn = func(_ *runEnv, got engine.PlanResult, _ string) (engine.ApplyResult, error) {
+	applyPlanFn = func(_ *runEnv, got engine.PlanResult, _ string, _ state.HistoryKind) (engine.ApplyResult, error) {
 		*applied = append(*applied, got)
 		return engine.ApplyResult{Formulae: len(got.Plan.Actions)}, nil
 	}
@@ -145,6 +145,8 @@ func TestApplyFlow_DeclineAppliesNothingAndReturnsHome(t *testing.T) {
 func TestApplyFlow_EmptyPlanSaysNothingToApply(t *testing.T) {
 	var applied []engine.PlanResult
 	stubApplyFlow(t, engine.PlanResult{
+		GenerationID:    "gen-empty",
+		FirstApply:      true, // held back with no opt-in offered
 		DeferredRemoves: []plan.Action{{Type: plan.ActionCaskRemove, Name: "zoom"}},
 	}, &applied)
 	m := NewRunModel(RunApply, "/tmp/pourover.lua", newTestHome())
@@ -163,8 +165,10 @@ func TestApplyFlow_EmptyPlanSaysNothingToApply(t *testing.T) {
 			log = append(log, l.line)
 		}
 	}
-	if len(applied) != 0 {
-		t.Fatal("empty plan must not apply")
+	// Still finalized like the CLI: the generation is activated and the run
+	// recorded, with nothing applied.
+	if len(applied) != 1 || applied[0].GenerationID != "gen-empty" || len(applied[0].Plan.Actions) != 0 {
+		t.Fatalf("applied = %+v, want the empty plan finalized once", applied)
 	}
 	if joined := strings.Join(log, "\n"); !strings.Contains(joined, "remove cask zoom") || !strings.Contains(joined, "--prune") {
 		t.Fatalf("log = %q, want the held-back list", joined)
@@ -204,8 +208,8 @@ func TestRunReview_ViewShowsSummaryNotesAndDiffToggle(t *testing.T) {
 	// Enter approves.
 	next, _ = rm.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	select {
-	case yes := <-next.(RunModel).approve:
-		if !yes {
+	case ans := <-next.(RunModel).approve:
+		if !ans.yes {
 			t.Fatal("enter should approve")
 		}
 	default:
@@ -226,7 +230,7 @@ func TestRunReview_QuitDeclines(t *testing.T) {
 	if _, ok := cmd().(tea.QuitMsg); !ok {
 		t.Fatal("want tea.QuitMsg")
 	}
-	if yes := <-next.(RunModel).approve; yes {
+	if ans := <-next.(RunModel).approve; ans.yes {
 		t.Fatal("quit must answer no")
 	}
 }
@@ -278,14 +282,16 @@ func TestPlanView_HeldBackOnly(t *testing.T) {
 	}
 }
 
-func TestRollbackPreview_ShowsSummaryFooter(t *testing.T) {
-	m := HistoryModel{tab: historyTabGenerations, preview: &rollbackPreview{
-		id:   "g1",
-		plan: plan.Plan{Actions: []plan.Action{{Type: plan.ActionCaskInstall, Name: "firefox"}}},
-	}}
-	if view := m.View(); !strings.Contains(view, "Plan: 1 to add, 0 to change, 0 to remove.") {
+func TestRollbackReview_ShowsSummaryFooter(t *testing.T) {
+	m := NewRollbackRunModel("/tmp/pourover.lua", "g1", newTestHome())
+	next, _ := m.Update(applyReviewMsg{res: engine.PlanResult{
+		GenerationID: "g1",
+		Plan:         plan.Plan{Actions: []plan.Action{{Type: plan.ActionCaskInstall, Name: "firefox"}}},
+	}})
+	if view := next.(RunModel).View(); !strings.Contains(view, "Plan: 1 to add, 0 to change, 0 to remove.") || !strings.Contains(view, "Roll back to generation g1?") {
 		t.Fatalf("view = %q", view)
 	}
+	m.cancel()
 }
 
 func TestUpgradeOptions_PassBeforeAuth(t *testing.T) {

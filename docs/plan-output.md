@@ -16,7 +16,7 @@
 
 Without `--exit-code`, `plan` exits 0 whenever it succeeds. Held-back removes (`deferred_removes`) do not count as pending changes.
 
-On a TTY, text `plan` prints a PourOver header (`☕ PourOver  plan`) then the action list. `--json` and pipes stay plain (`plan.RenderText` / `plan.RenderJSON` with no header).
+On a TTY, text `plan` prints a PourOver header (`☕ PourOver  plan`) then the action list. Dry runs of other commands name the command instead: `☕ PourOver  apply (dry run)`, `upgrade (dry run)` or `rollback (dry run)`. `--json` and pipes stay plain (`plan.RenderText` / `plan.RenderJSON` with no header).
 
 ## JSON (`--json`)
 
@@ -24,7 +24,7 @@ Top-level object:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `actions` | array | The plan actions (below); `null` when there are none |
+| `actions` | array | The plan actions (below); `[]` when there are none |
 | `summary` | object | `{add, change, remove, total}` counts (see [Summary](#summary)) |
 | `has_changes` | boolean | `true` when `actions` is non-empty |
 | `deferred_removes` | array | Optional. Package, tap and App Store removes held back by the removal guard (same shape as actions); omitted when empty. Not counted in `summary` or `has_changes` |
@@ -123,17 +123,17 @@ Held back (not removed; run with --prune to remove):
   remove formula wget
 ```
 
-The opt-in is `--prune` on `apply`, `upgrade` or `rollback`, or a yes to the prompt those commands show on an interactive terminal. They never ask on the first apply on a machine (no apply has fully succeeded yet, so `lock.json` has no `applied_at`), with `--yes`, or without a terminal. A yes or `--prune` is saved as `removals_confirmed` in `lock.json` (a no is not saved, so the next interactive apply asks again); after that, removes appear in `actions` and follow `policy.uninstall_mode`. When apply does not ask, it prints the held-back list to stderr with how to remove them.
+The opt-in is `--prune` on `apply`, `upgrade` or `rollback`, or a yes to the prompt those commands show on an interactive terminal. They never ask on the first apply on a machine (no apply has fully succeeded yet, so `lock.json` has no `applied_at`), with `--yes`, or without a terminal. A yes or `--prune` is saved as `removals_confirmed` in `lock.json`; after that, removes appear in `actions` and follow `policy.uninstall_mode`. A no is saved as `removals_declined_set` in `lock.json`, a key for that exact held-back set: later runs do not ask again until the set changes (a package is added to or drops off the list). `--prune` still opts in after a no. In the TUI apply review, `p` includes the held-back removes in the plan; applying them saves the opt-in like `--prune`. When apply does not ask, it prints the held-back list to stderr with how to remove them.
 
 `plan --prune` includes the held-back removes, showing what `apply --prune` would do. File prunes (`file_prune`) are not affected: they come from `lock.json` `owned_files`.
 
 ### Diffs (`--diff`)
 
-`plan --diff` and `apply --dry-run --diff` print a unified diff for every file write action (`link_*`, `managed_copy`, `template_write`) after the action list, live file first, new content second. A missing target diffs against `/dev/null`. Templates diff the rendered output. Colors are used on a terminal unless `NO_COLOR` is set.
+`plan --diff`, `apply --dry-run --diff` and `rollback --dry-run --diff` print a unified diff for every file write action (`link_*`, `managed_copy`, `template_write`) after the action list, live file first, new content second. The `---` line is the file on disk now, labeled `(live)`; the `+++` line is what apply would write, labeled `(pourover)`. Paths under `$HOME` are shown as `~/…`. A missing target diffs against `/dev/null`. Templates diff the rendered output. For a rollback, the new content is the file stored in that generation. Colors are used on a terminal unless `NO_COLOR` is set.
 
 ```
---- /Users/me/.zshrc
-+++ /Users/me/.zshrc
+--- ~/.zshrc (live)
++++ ~/.zshrc (pourover)
 @@ -1 +1,2 @@
  export A=1
 +export B=2
@@ -146,10 +146,11 @@ Some actions get a note in place of hunks:
 | `(binary or large file; diff skipped)` | Either side contains a NUL byte or invalid UTF-8, or is over 256 KiB |
 | `(mode only -> 0600; content unchanged)` | Mode-only action |
 | `(target is a directory; diff skipped)` | The target is a directory (`link_replace`) |
+| `(not a regular file; diff skipped)` | The target is a FIFO, socket or device; it is never read |
 | `(content unchanged)` | The bytes already match |
-| `(new content unavailable; diff skipped)` | The new content could not be read |
+| `(new content unavailable; diff skipped)` | The new content could not be read (or its source is not a regular file) |
 
-With `--json`, each file write action carries the same text in `diff`. The `--diff` flag never changes the plan's actions.
+With `--json`, each file write action carries the same text in `diff` (same `~/…` labels); `name` keeps the absolute path. The `--diff` flag never changes the plan's actions.
 
 ## Text (default)
 

@@ -43,6 +43,8 @@ func TestRun_UsageErrorsExit2(t *testing.T) {
 		{"apply", "--json"},              // --json only with --dry-run
 		{"history", "--limit", "nope"},   // invalid flag value
 		{"generations", "list", "extra"}, // NoArgs on a nested command
+		{"completion", "bogus"},          // unknown shell
+		{"completion", "zsh", "extra"},   // NoArgs on a shell command
 	}
 	for _, args := range cases {
 		if code := cli.Run(args); code != cli.ExitInvalidUsage {

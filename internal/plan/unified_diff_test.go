@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/chasebank87/PourOver/internal/generation"
 )
@@ -196,7 +198,7 @@ func TestFileDiffs(t *testing.T) {
 		contain string
 	}{
 		{"", "-export A=1\n+export A=2\n"},
-		{"", "--- /dev/null\n+++ " + created + "\n@@ -0,0 +1 @@\n+new\n"},
+		{"", "--- /dev/null\n+++ " + created + " (pourover)\n@@ -0,0 +1 @@\n+new\n"},
 		{"", "+home="},
 		{DiffNoteSkipped, DiffNoteSkipped},
 		{DiffNoteSkipped, DiffNoteSkipped},
@@ -260,5 +262,117 @@ func TestRenderFileDiffs(t *testing.T) {
 	}
 	if RenderFileDiffs(nil, true) != "" {
 		t.Fatal("no diffs should render empty")
+	}
+}
+
+func TestFileDiffs_HeaderLabelsAbbreviateHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	target := filepath.Join(home, ".zshrc")
+	if err := os.WriteFile(target, []byte("export A=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	content := func(body string) func(Action) ([]byte, error) {
+		return func(Action) ([]byte, error) { return []byte(body), nil }
+	}
+	diffs := FileDiffs(Plan{Actions: []Action{{Type: ActionLinkUpdate, Name: target}}}, FileDiffOptions{Content: content("export A=2\n")})
+	want := "--- ~/.zshrc (live)\n+++ ~/.zshrc (pourover)\n@@ -1 +1 @@\n-export A=1\n+export A=2\n"
+	if len(diffs) != 1 || diffs[0].Diff != want {
+		t.Fatalf("diff = %+v, want %q", diffs, want)
+	}
+	if diffs[0].Target != target {
+		t.Fatalf("Target = %q, want absolute %q", diffs[0].Target, target)
+	}
+	// Missing target: /dev/null on the live side.
+	created := filepath.Join(home, ".config", "new")
+	diffs = FileDiffs(Plan{Actions: []Action{{Type: ActionManagedCopy, Name: created}}}, FileDiffOptions{Content: content("x\n")})
+	if len(diffs) != 1 || !strings.HasPrefix(diffs[0].Diff, "--- /dev/null\n+++ ~/.config/new (pourover)\n") {
+		t.Fatalf("create diff = %+v", diffs)
+	}
+	// Notes carry the same labels.
+	diffs = FileDiffs(Plan{Actions: []Action{{Type: ActionLinkUpdate, Name: target, ModeOnly: true, Kind: "0600"}}}, FileDiffOptions{})
+	if len(diffs) != 1 || !strings.HasPrefix(diffs[0].Diff, "--- ~/.zshrc (live)\n+++ ~/.zshrc (pourover)\n(mode only") {
+		t.Fatalf("note diff = %+v", diffs)
+	}
+	// Paths outside $HOME stay absolute.
+	outside := filepath.Join(t.TempDir(), "f")
+	diffs = FileDiffs(Plan{Actions: []Action{{Type: ActionManagedCopy, Name: outside}}}, FileDiffOptions{Content: content("x\n")})
+	if len(diffs) != 1 || !strings.Contains(diffs[0].Diff, "+++ "+outside+" (pourover)\n") {
+		t.Fatalf("outside diff = %+v", diffs)
+	}
+}
+
+// fileDiffsWithin runs FileDiffs and fails if it does not return in time
+// (a blocking read of a FIFO would hang forever).
+func fileDiffsWithin(t *testing.T, p Plan, opts FileDiffOptions) []FileDiff {
+	t.Helper()
+	done := make(chan []FileDiff, 1)
+	go func() { done <- FileDiffs(p, opts) }()
+	select {
+	case d := <-done:
+		return d
+	case <-time.After(5 * time.Second):
+		t.Fatal("FileDiffs blocked on a non-regular file")
+		return nil
+	}
+}
+
+func TestFileDiffs_FIFOTargetAndSourceDoNotBlock(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "pipe")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	// FIFO at the target.
+	diffs := fileDiffsWithin(t, Plan{Actions: []Action{{Type: ActionLinkUpdate, Name: fifo}}}, FileDiffOptions{
+		Content: func(Action) ([]byte, error) { return []byte("x\n"), nil },
+	})
+	if len(diffs) != 1 || diffs[0].Note != DiffNoteNotRegular || !strings.Contains(diffs[0].Diff, DiffNoteNotRegular) {
+		t.Fatalf("fifo target = %+v", diffs)
+	}
+	// FIFO as the declared source (template and plain copy): no content.
+	target := filepath.Join(dir, "out")
+	for _, typ := range []ActionType{ActionTemplateWrite, ActionManagedCopy} {
+		diffs = fileDiffsWithin(t, Plan{Actions: []Action{{Type: typ, Name: target, Source: "pipe"}}}, FileDiffOptions{ConfigDir: dir})
+		if len(diffs) != 1 || diffs[0].Note != DiffNoteUnavailable {
+			t.Fatalf("%s fifo source = %+v", typ, diffs)
+		}
+	}
+}
+
+func TestReadRegularFile_BoundedAndRefusesNonRegular(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "big")
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", 100)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	data, err := readRegularFile(path, 10)
+	if err != nil || len(data) != 11 {
+		t.Fatalf("readRegularFile = %d bytes, %v; want 11 (limit+1)", len(data), err)
+	}
+	data, err = readRegularFile(path, 200)
+	if err != nil || len(data) != 100 {
+		t.Fatalf("readRegularFile = %d bytes, %v; want 100", len(data), err)
+	}
+	if _, err := readRegularFile(dir, 10); err != errNotRegular {
+		t.Fatalf("directory err = %v, want errNotRegular", err)
+	}
+	fifo := filepath.Join(dir, "pipe")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	if _, err := readRegularFile(fifo, 10); err != errNotRegular {
+		t.Fatalf("fifo err = %v, want errNotRegular", err)
+	}
+}
+
+func TestFileDiffs_OversizedSourceSkipped(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "big.tmpl"), []byte(strings.Repeat("y\n", 100)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diffs := FileDiffs(Plan{Actions: []Action{{Type: ActionTemplateWrite, Name: filepath.Join(dir, "out"), Source: "big.tmpl"}}}, FileDiffOptions{ConfigDir: dir, MaxBytes: 50})
+	if len(diffs) != 1 || diffs[0].Note != DiffNoteSkipped {
+		t.Fatalf("oversized source = %+v", diffs)
 	}
 }

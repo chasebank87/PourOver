@@ -67,7 +67,7 @@ Auto-launch does **not** run when a subcommand is passed, when stdin/stdout are 
 Home screens: Plan, Apply, Upgrade, Doctor (opt-in fixes), History, Backup/Restore, Import, Config (iCloud + git), Self-update. The CLI equivalents are `pourover history` and `pourover generations list`. The home screen shows the current generation and the last run, and a `drift:` line with the number of pending plan actions and of held-back removals. Plan shows the list.
 
 - **Plan:** `d` switches between the action list and unified diffs of file and template changes.
-- **Apply:** plans first, shows that plan for review, and applies exactly that plan after `y`/`enter` (`n`/`esc` goes back; `d` toggles diffs). The run lock is held from planning to the end of the run. The TUI never asks to remove held-back packages; use `pourover apply --prune` for that.
+- **Apply:** plans first, shows that plan for review, and applies exactly that plan after `y`/`enter` (`n`/`esc` goes back; `d` toggles diffs). The run lock is held from planning to the end of the run. When held-back removals can be opted in (see [Removal guard](#safety)), `p` adds them to the reviewed plan and `p` again takes them out. Applying with them included saves the opt-in, as `apply --prune` does.
 - **Backup/Restore → File backups:** lists the files apply backed up; `enter` restores the selected one after a confirmation.
 - **History:** select a generation and press `R` to preview a rollback, then confirm.
 
@@ -86,15 +86,15 @@ Home screens: Plan, Apply, Upgrade, Doctor (opt-in fixes), History, Backup/Resto
 | `apply` | Reconcile the system (`--dry-run`, `--diff` with `--dry-run`, `--yes`, `--quiet`, `--prune`) |
 | `upgrade` | Self-update pourover, `brew update`, upgrade **outdated** declared brew/mas packages, then reapply (`--dry-run`, `--yes`, `--skip-self-update`, `--quiet`, `--prune`) |
 | `self-update` | Replace the pourover binary from the latest GitHub Release (`--force` to replace a development build) |
-| `doctor` | Check PATH, brew, config, state dir, iCloud, git sync (`--json`) |
+| `doctor` | Check PATH, brew, config, state dir, iCloud, git sync (`--json`). Ends with `All checks passed.`, or `All checks passed (N warning(s)).` when some checks only warn |
 | `backup` | Force a local state snapshot (+ iCloud mirror when enabled). File backups are `backups` |
 | `backups list` | List file backups by original path, newest first (`--target <path>`, `--json`) |
 | `backups restore <backup-or-target>` | Put a file backup back at its original path (`--yes`) |
 | `backups prune` | Remove old file backups (`--keep N`, `--older-than DUR`, `--dry-run`) |
 | `restore` | Restore `lock.json` / `last-plan.json` (`--snapshot`, `--icloud`) |
 | `history` | List past apply, upgrade and rollback runs, newest first (`--json`, `--limit` / `-n`) |
-| `generations list` | List stored activation generations, newest first (`*` marks the current one, `-` one never applied successfully; `--json`) |
-| `rollback [id]` | Re-apply a stored generation (default: the previous successfully applied one) through the normal apply path (`--dry-run`, `--yes`, `--quiet`, `--prune`) |
+| `generations list` | List stored activation generations, newest first (`*` marks the current one, `-` one never applied successfully, explained in a legend line; `--json`) |
+| `rollback [id]` | Re-apply a stored generation (default: the previous successfully applied one) through the normal apply path (`--dry-run`, `--diff` with `--dry-run`, `--yes`, `--quiet`, `--prune`) |
 | `completion <shell>` | Print a shell completion script (`bash`, `zsh`, `fish`, `powershell`) |
 
 Global flags: `--config` (`~` is expanded), `--verbose` / `-v`, `--json`. `--json` works only on `plan`, `apply --dry-run`, `upgrade --dry-run`, `rollback --dry-run`, `doctor`, `history`, `generations list`, `backups list` and `config validate`; any other command exits 2.
@@ -105,20 +105,20 @@ Shell completion, e.g. for zsh:
 pourover completion zsh > "${fpath[1]}/_pourover"
 ```
 
-Run `pourover completion <shell> --help` for each shell's setup.
+Run `pourover completion <shell> --help` for each shell's setup. An unknown shell exits 2.
 
 ### Safety
 
 - **Run lock.** `apply`, `upgrade`, `build`, `restore`, `import`, `rollback`, `files unmanage`, `config git restore`, `backup`, `backups restore` and `backups prune` (not with `--dry-run`) take an exclusive lock (`run.lock` in the state directory). A second run fails right away with `another pourover run is in progress (pid N)`. `plan`, dry runs, `doctor` and `backups list` do not take it.
-- **Removal guard.** Installed formulae, casks, taps and managed App Store apps that config does not declare are held back (listed, not removed) until you opt in once. Opt in by passing `--prune` to `apply`, `upgrade` or `rollback`, or by answering yes when one of them asks on an interactive terminal. They do not ask on the first apply on a machine (no apply has fully succeeded yet), with `--yes`, or without a terminal, so `--yes` alone never opts in. The opt-in is saved as `removals_confirmed` in `lock.json`, even if that apply fails; after it, undeclared packages are removed according to `policy.uninstall_mode`. `non_destructive` never removes anything. `plan --prune` previews what `apply --prune` would remove.
+- **Removal guard.** Installed formulae, casks, taps and managed App Store apps that config does not declare are held back (listed, not removed) until you opt in once. Opt in by passing `--prune` to `apply`, `upgrade` or `rollback`, or by answering yes when one of them asks on an interactive terminal. They do not ask on the first apply on a machine (no apply has fully succeeded yet), with `--yes`, or without a terminal, so `--yes` alone never opts in. The opt-in is saved as `removals_confirmed` in `lock.json`, even if that apply fails; after it, undeclared packages are removed according to `policy.uninstall_mode`. A no is saved too, for that held-back set (`removals_declined_set` in `lock.json`): later runs do not ask again until the set of held-back packages changes. `--prune` still opts in after a no. `non_destructive` never removes anything. `plan --prune` previews what `apply --prune` would remove.
 - **Large removals.** Removing more than 20 packages at once always asks first, even in `strict` mode. With `--yes` apply proceeds and prints a warning.
 - **File backups.** Apply backs up a file before it replaces or prunes it, whatever `policy.file_replace` says. See [File backups](#file-backups).
-- **Ctrl-C.** Apply and upgrade stop between actions (the running brew/mas step is cancelled), record what completed, and exit 130. Ctrl-C at a prompt is treated the same way.
+- **Ctrl-C.** Apply and upgrade stop between actions (the running brew/mas step is cancelled), record what completed, and exit 130. Ctrl-C at a prompt is treated the same way. The error names the phase that was skipped, e.g. `apply interrupted before casks: context canceled`.
 - **Unknown keys.** Config keys PourOver does not know (usually typos) are printed as warnings with a "did you mean" hint by `plan`, `apply` and `upgrade`. `config validate --strict` turns them into errors.
 
-`plan` / `apply` / `upgrade` show a PourOver header on a TTY (`NO_COLOR` / pipes / `--json` stay plain). Apply and upgrade use a progress bar; Homebrew logs scroll underneath. `--quiet` / `-q` is summary-only. Plan text shows paths under your home directory as `~/…`; JSON keeps absolute paths.
+`plan` / `apply` / `upgrade` / `rollback` show a PourOver header on a TTY (`NO_COLOR` / pipes / `--json` stay plain). Dry runs name the command, e.g. `☕ PourOver  upgrade (dry run)`. Apply and upgrade use a progress bar; Homebrew logs scroll underneath. `--quiet` / `-q` is summary-only. Plan text shows paths under your home directory as `~/…`; JSON keeps absolute paths.
 
-`plan --diff` (or `apply --dry-run --diff`) follows the action list with a unified diff of each file and template change, live file against new content, colored on a terminal unless `NO_COLOR` is set. Templates diff the rendered output. Binary files and files over 256 KiB show `(binary or large file; diff skipped)`. With `--json`, each file action gets a `diff` string. `apply --diff` without `--dry-run` exits 2.
+`plan --diff` (or `apply --dry-run --diff`, `rollback --dry-run --diff`) follows the action list with a unified diff of each file and template change, live file against new content, colored on a terminal unless `NO_COLOR` is set. The `---` line is labeled `(live)` and the `+++` line `(pourover)`, e.g. `--- ~/.zshrc (live)`. Templates diff the rendered output. Rollback diffs use the file contents stored in that generation. Binary files and files over 256 KiB show `(binary or large file; diff skipped)`. With `--json`, each file action gets a `diff` string. `apply --diff` or `rollback --diff` without `--dry-run` exits 2.
 
 ### File backups
 
@@ -131,7 +131,7 @@ Apply backs up a declared target (link, managed copy or template) before it over
 
 Apply checks the live file again right before it replaces it. If the file was changed after the plan was made, it is backed up even when the plan did not mark it. A file that already holds the new content, or exactly what PourOver last wrote, is not backed up. Blocked targets under `policy.file_replace = "backup"` and pruned files are moved into the backups too.
 
-Backups are copies under `backups/files/<UTC timestamp>/<absolute path>` in the state directory. After the run, apply prints one `backed up ~/.zshrc -> <backup path>` line per backup and `Restore with: pourover backups restore <target>`.
+Backups are copies under `backups/files/<UTC timestamp>/<absolute path>` in the state directory. A backup keeps each file's exact mode (including setuid, setgid and sticky bits), modification time and extended attributes; directories are copied whole and symlinks are copied as symlinks. `backups restore` puts all of that back. Extended attributes the filesystem cannot store are skipped. After the run, apply prints one `backed up ~/.zshrc -> <backup path>` line per backup and `Restore with: pourover backups restore <target>`.
 
 ```bash
 pourover backups list                     # by original path, newest first
@@ -153,7 +153,8 @@ After every successful apply, upgrade or rollback, PourOver removes old state:
 
 | What | Kept |
 |------|------|
-| Generations | Newest 5 (the current one is always kept) |
+| Generations | The current one, the newest 5 that a successful run activated, and the newest 3 that were never activated (build-only, failed or declined applies) |
+| Activation records (`activations.json`) | Newest 100 |
 | State snapshots (`snapshots/`) | Newest 20 |
 | History records (`history/`) | Newest 50 |
 | File backups (`backups/files/`) | 90 days; the newest backup of each path is always kept |
@@ -161,6 +162,8 @@ After every successful apply, upgrade or rollback, PourOver removes old state:
 ### Rollback
 
 `pourover rollback` with no id re-applies the most recent generation that a successful apply, upgrade or rollback activated before the current one. Build-only generations and generations whose apply failed are skipped. An explicit id can name any stored generation; rollback warns when that generation was never applied successfully. `generations list` marks those with `-`.
+
+Each successful run records the generation it activated in `activations.json` in the state directory. Rollback and `generations list` read that file, so history retention never loses a rollback target, and generation retention keeps activated generations ahead of build-only ones. State written by older versions has no `activations.json`: PourOver then works out the activations from history records and `lock.json`, and the next successful run writes them into `activations.json`.
 
 A rollback reconciles packages to that generation's list at their current versions; it does not downgrade. The removal guard applies as it does for apply. macOS defaults declared in that generation are written again, but defaults it does not declare keep their current values. `pourover.lua` is not changed, so the next `pourover apply` returns to your current config.
 
@@ -177,7 +180,9 @@ A rollback reconciles packages to that generation's list at their current versio
 
 On a TTY, file import opens a picker: home dotfiles are pre-selected and `~/.config/<app>` folders are opt-in, because a directory link owns the whole tree on apply. Without a TTY, file import needs `--target` or `--files-all` (or `--files=false`). Use `pourover files unmanage ~/.config/cursor` to stop managing a folder without deleting it.
 
-Re-import without `--force` only adds newly discovered items. Core taps (`homebrew/core`, `homebrew/cask`) are not written. App Store import writes `packages.mas` when `mas` is available.
+Import is all or nothing. It stages every file copy and checks the patched `pourover.lua` before it writes anything; if a step fails, the steps already done are undone and the config directory is left as it was.
+
+Re-import without `--force` only adds newly discovered items. A config copy that already exists and differs from the live file is skipped with a note; an identical one is declared as is. `--force` replaces it. Core taps (`homebrew/core`, `homebrew/cask`) are not written. App Store import writes `packages.mas` when `mas` is available.
 
 `pourover import macos` is a separate subcommand (not `--macos`). It snapshots readable curated catalog keys into `macos.lua` and wires `require("macos")`. Same `--dry-run` / `--force` semantics.
 
@@ -305,7 +310,7 @@ Packages listed under `formulae` or `casks` count as declared for either type. P
 | State | `~/Library/Application Support/PourOver/state/` |
 | iCloud mirror | `~/Library/Mobile Documents/com~apple~CloudDocs/PourOver/` |
 
-State artifacts: `lock.json` (`applied_at`, `owned_files`, `generation_id`, `applied_hashes`, `removals_confirmed`), `run.lock`, `current`, `generations/<id>/` (manifest + blobs), `last-plan.json`, `history/`, `snapshots/`, `backups/files/`, `backups/files-index.jsonl`.
+State artifacts: `lock.json` (`applied_at`, `owned_files`, `generation_id`, `applied_hashes`, `removals_confirmed`, `removals_declined_set`), `run.lock`, `current`, `activations.json`, `generations/<id>/` (manifest + blobs), `last-plan.json`, `history/`, `snapshots/`, `backups/files/`, `backups/files-index.jsonl`.
 
 Generation ids are `<UTC timestamp with nanoseconds>-<content hash>`, e.g. `20261128T183353.123456789Z-1a2b3c4d5e6f`. Two generations with the same hash hold the same config. Ids from older versions (`20261128T183353Z-<hash>`) still work.
 

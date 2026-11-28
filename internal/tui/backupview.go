@@ -239,6 +239,11 @@ func listSnapshots(stateDir string) ([]snapshotItem, error) {
 
 func runBackupCmd(configPath, stateDir string) tea.Cmd {
 	return func() tea.Msg {
+		lk, err := engine.AcquireRunLock(stateDir)
+		if err != nil {
+			return backupDoneMsg{err: err}
+		}
+		defer lk.Release()
 		manifest, err := config.LoadManifest(configPath)
 		if err != nil {
 			return backupDoneMsg{err: fmt.Errorf("load config: %w", err)}

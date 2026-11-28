@@ -54,7 +54,7 @@ Ctrl-C cancels the running brew/mas step, skips the rest, and exits 130.`,
 	cmd.Flags().BoolVar(&autoYes, "yes", false, "skip confirmation prompts during the apply phase")
 	cmd.Flags().BoolVar(&skipSelf, "skip-self-update", false, "do not self-update the pourover binary")
 	cmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "suppress per-action progress output")
-	cmd.Flags().BoolVar(&prune, "prune", false, "also remove installed packages/taps/apps that config does not declare (saved: asked once)")
+	cmd.Flags().BoolVar(&prune, "prune", false, "also remove installed packages/taps/apps that config does not declare (saved; a no is also saved until the held-back list changes)")
 	return markJSON(cmd)
 }
 
@@ -108,7 +108,7 @@ func runUpgrade(cmd *cobra.Command, flags upgradeFlags) error {
 		}
 		printConfigWarnings(cmd.ErrOrStderr(), applyRes.Warnings)
 		combined := plan.MergePlans(upgradePlan, applyRes.Plan)
-		return printPlan(cmd, planView{Plan: combined, Deferred: applyRes.DeferredRemoves}, asJSON)
+		return printPlan(cmd, planView{Plan: combined, Deferred: applyRes.DeferredRemoves, Title: "upgrade (dry run)"}, asJSON)
 	}
 
 	out := cmd.ErrOrStderr()
@@ -165,7 +165,7 @@ func runUpgrade(cmd *cobra.Command, flags upgradeFlags) error {
 		return errors.Join(upgradeErr, err)
 	}
 	printConfigWarnings(cmd.ErrOrStderr(), applyRes.Warnings)
-	applyRes, optedIn, err := resolveDeferredRemoves(cmd, applyRes, flags.autoYes)
+	applyRes, optedIn, err := resolveDeferredRemoves(cmd, stateDir, applyRes, flags.autoYes)
 	if err != nil {
 		return errors.Join(upgradeErr, err)
 	}

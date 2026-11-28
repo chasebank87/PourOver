@@ -61,6 +61,11 @@ func runUnmanageCmd(configPath string, targets []string) tea.Cmd {
 		if err != nil {
 			return unmanageDoneMsg{err: err}
 		}
+		lk, err := engine.AcquireRunLock(stateDir)
+		if err != nil {
+			return unmanageDoneMsg{err: err}
+		}
+		defer lk.Release()
 		result, err := engine.UnmanageFiles(engine.UnmanageFilesOptions{
 			ConfigPath: configPath,
 			StateDir:   stateDir,

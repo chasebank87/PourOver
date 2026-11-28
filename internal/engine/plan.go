@@ -2,9 +2,13 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/config"
@@ -39,6 +43,11 @@ type PlanResult struct {
 	// RemovalsConfirmed mirrors lock.json removals_confirmed: the user opted
 	// in to removing undeclared packages.
 	RemovalsConfirmed bool
+	// RemovalsDeclined is true when the user already answered no to removing
+	// exactly this held-back set (lock.json removals_declined_set equals
+	// DeferredRemovesKey(DeferredRemoves)); frontends do not ask again until
+	// the set changes.
+	RemovalsDeclined bool
 	// NeverActivated is set on rollback plans whose explicitly chosen
 	// generation no successful run ever activated (frontends warn).
 	NeverActivated bool
@@ -48,22 +57,22 @@ type PlanResult struct {
 	Preview bool
 }
 
-// FirstApplyRemoveNote explains DeferredRemoves to the user.
-const FirstApplyRemoveNote = "held back: run with --prune to remove"
-
 // CanOptInDeferredRemoves reports whether a frontend may ask the user,
 // interactively, to remove res.DeferredRemoves now (see
 // IncludeDeferredRemoves). It is false on the first apply (removes stay held
-// back until one apply fully succeeds; only --prune overrides that) and when
-// nothing is held back. Never ask under --yes or without a terminal.
+// back until one apply fully succeeds; only --prune overrides that), when
+// nothing is held back, and when the user already declined this exact
+// held-back set (RemovalsDeclined). Never ask under --yes or without a
+// terminal. Record a "no" with DeclineDeferredRemoves.
 func CanOptInDeferredRemoves(res PlanResult) bool {
-	return len(res.DeferredRemoves) > 0 && !res.FirstApply
+	return len(res.DeferredRemoves) > 0 && !res.FirstApply && !res.RemovalsDeclined
 }
 
 // IncludeDeferredRemoves returns res with DeferredRemoves moved into Plan,
 // for a user who just confirmed them interactively. Apply the result with
 // ApplyOptions.RemovesConfirmed (so the list is not asked again) and finalize
-// with FinalizeOptions.RemovalsConfirmed (so lock.json records the opt-in).
+// with FinalizeOptions.RemovalsConfirmed (so lock.json records the opt-in),
+// or use OptInDeferredRemoves, which records the opt-in right away.
 func IncludeDeferredRemoves(res PlanResult) PlanResult {
 	if len(res.DeferredRemoves) == 0 {
 		return res
@@ -76,13 +85,76 @@ func IncludeDeferredRemoves(res PlanResult) PlanResult {
 	return res
 }
 
-// DeferredRemovesPrompt is the one-time opt-in question for held-back removes.
+// OptInDeferredRemoves records the user's opt-in to removing undeclared
+// packages in stateDir/lock.json now (removals_confirmed, as apply --prune
+// does) and returns res with its held-back removes moved into the plan (see
+// IncludeDeferredRemoves). It is the frontend API for a yes on a reviewed
+// plan: apply the returned plan with ApplyOptions.RemovesConfirmed = true so
+// the list is not asked again. Callers hold the run lock.
+func OptInDeferredRemoves(stateDir string, res PlanResult) (PlanResult, error) {
+	if err := updateRemovalsDecision(stateDir, func(l *state.Lock) {
+		l.RemovalsConfirmed = true
+		l.RemovalsDeclinedSet = ""
+	}); err != nil {
+		return res, err
+	}
+	return IncludeDeferredRemoves(res), nil
+}
+
+// DeclineDeferredRemoves records a "no" to removing res.DeferredRemoves in
+// stateDir/lock.json (removals_declined_set), so later plans with the same
+// held-back set do not ask again (CanOptInDeferredRemoves is false); a
+// changed set is asked about again. --prune still opts in. A no-op when
+// nothing is held back. Callers hold the run lock.
+func DeclineDeferredRemoves(stateDir string, res PlanResult) error {
+	if len(res.DeferredRemoves) == 0 {
+		return nil
+	}
+	key := DeferredRemovesKey(res.DeferredRemoves)
+	return updateRemovalsDecision(stateDir, func(l *state.Lock) {
+		l.RemovalsDeclinedSet = key
+	})
+}
+
+func updateRemovalsDecision(stateDir string, set func(*state.Lock)) error {
+	if stateDir == "" {
+		var err error
+		if stateDir, err = paths.DefaultStateDir(); err != nil {
+			return fmt.Errorf("state directory: %w", err)
+		}
+	}
+	lock, err := state.LoadLock(stateDir)
+	if err != nil {
+		return fmt.Errorf("load lock: %w", err)
+	}
+	set(&lock)
+	if err := state.WriteJSONAtomic(paths.LockFile(stateDir), lock); err != nil {
+		return fmt.Errorf("write lock.json: %w", err)
+	}
+	return nil
+}
+
+// DeferredRemovesKey identifies a held-back remove set independent of order:
+// the SHA-256 of its sorted "type name value" lines.
+func DeferredRemovesKey(deferred []plan.Action) string {
+	lines := make([]string, 0, len(deferred))
+	for _, a := range deferred {
+		lines = append(lines, string(a.Type)+"\x00"+a.Name+"\x00"+a.Value)
+	}
+	sort.Strings(lines)
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+// DeferredRemovesPrompt is the opt-in question for held-back removes.
 func DeferredRemovesPrompt(deferred []plan.Action) string {
 	names := make([]string, 0, len(deferred))
 	for _, a := range deferred {
 		names = append(names, removeLabel(a))
 	}
-	return exec.FormatListPrompt("Remove installed packages that config does not declare? (asked once: yes is saved, and later applies remove undeclared packages per policy.uninstall_mode)", names)
+	return exec.FormatListPrompt("Remove these installed packages that your config does not declare? "+
+		"(asked once per list: the answer is saved. Yes also lets later applies remove undeclared packages per policy.uninstall_mode; "+
+		"no keeps them and is asked again only if this list changes; --prune opts in at any time)", names)
 }
 
 // removeLabel names a package remove for prompts ("formula wget").
@@ -422,6 +494,7 @@ func planGeneration(ctx context.Context, in generationPlanInput) (PlanResult, er
 	if (firstApply || !lock.RemovalsConfirmed) && !in.allowFirstApplyRemoves && mode != config.UninstallModeNonDestructive {
 		merged, deferred = splitPackageRemoves(merged)
 	}
+	declined := len(deferred) > 0 && lock.RemovalsDeclinedSet != "" && lock.RemovalsDeclinedSet == DeferredRemovesKey(deferred)
 	return PlanResult{
 		Plan:              merged,
 		GenerationID:      gen.ID,
@@ -429,6 +502,7 @@ func planGeneration(ctx context.Context, in generationPlanInput) (PlanResult, er
 		DeferredRemoves:   deferred,
 		FirstApply:        firstApply,
 		RemovalsConfirmed: lock.RemovalsConfirmed,
+		RemovalsDeclined:  declined,
 	}, nil
 }
 

@@ -1,6 +1,7 @@
 package configimport
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -143,8 +144,9 @@ type ImportOutcome struct {
 	// Link is the declaration for pourover.lua. It is the zero FileLink when
 	// the candidate must not be declared (see Note).
 	Link config.FileLink
-	// Skipped is set when no copy was made because the live path and the
-	// config copy are the same object or overlap; Note says why.
+	// Skipped is set when no copy was made: the live path and the config copy
+	// are the same object or overlap, the config copy already matches, or
+	// (without replace) the config copy differs. Note says why.
 	Skipped bool
 	Note    string
 }
@@ -153,9 +155,10 @@ type ImportOutcome struct {
 func (o ImportOutcome) Declared() bool { return o.Link.Target != "" }
 
 // ImportFile copies the candidate into cfgDir at c.RelSource and returns the
-// FileLink declaration for pourover.lua. Junk entries (.git, .DS_Store, ...)
-// are skipped in the copy. The live path at c.TargetPath is only read, never
-// modified or removed: apply reconciles it later.
+// FileLink declaration for pourover.lua, replacing any previous config copy.
+// Junk entries (.git, .DS_Store, ...) are skipped in the copy. The live path
+// at c.TargetPath is only read, never modified or removed: apply reconciles
+// it later.
 //
 // The copy is staged in a temp directory beside the destination and renamed
 // into place, so a failed copy leaves any previous config copy untouched.
@@ -166,57 +169,353 @@ func (o ImportOutcome) Declared() bool { return o.Link.Target != "" }
 // .git) or copy the config dir into itself. The same object is still
 // declared ("already in config dir"); the overlapping cases are not.
 func ImportFile(cfgDir string, c FileCandidate) (ImportOutcome, error) {
-	srcAbs := filepath.Join(cfgDir, filepath.FromSlash(c.RelSource))
-	parent := filepath.Dir(srcAbs)
-	link := config.FileLink{Source: c.RelSource, Target: c.TargetDecl}
-
-	if _, err := os.Lstat(c.TargetPath); err != nil {
-		return ImportOutcome{}, err
-	}
-	copyFrom, err := filepath.EvalSymlinks(c.TargetPath)
-	if err != nil {
-		return ImportOutcome{}, fmt.Errorf("resolve %s: %w", c.TargetPath, err)
-	}
-
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return ImportOutcome{}, err
-	}
-	switch overlap, err := pathOverlap(copyFrom, srcAbs); {
-	case err != nil:
-		return ImportOutcome{}, err
-	case overlap == overlapSame:
-		return ImportOutcome{Link: link, Skipped: true, Note: "already in config dir; skipped"}, nil
-	case overlap == overlapInside:
-		return ImportOutcome{Skipped: true, Note: fmt.Sprintf("resolves inside config copy %s; skipped", c.RelSource)}, nil
-	case overlap == overlapContains:
-		return ImportOutcome{Skipped: true, Note: fmt.Sprintf("contains config copy %s; skipped", c.RelSource)}, nil
-	}
-
-	// Stage the copy first so srcAbs stays intact until the new copy is
-	// complete.
-	stage, err := os.MkdirTemp(parent, "."+filepath.Base(srcAbs)+".pourover-import-")
+	st, err := StageImportFile(cfgDir, c, true)
 	if err != nil {
 		return ImportOutcome{}, err
 	}
-	keepStage := false
-	defer func() {
-		if !keepStage {
-			_ = os.RemoveAll(stage)
+	defer st.Cleanup()
+	if err := st.Install(); err != nil {
+		return ImportOutcome{}, err
+	}
+	return st.Outcome, nil
+}
+
+// PreviewImportFile reports what StageImportFile would do for c without
+// writing anything (dry run).
+func PreviewImportFile(cfgDir string, c FileCandidate, replace bool) (ImportOutcome, error) {
+	p, err := planImportFile(cfgDir, c, replace)
+	if err != nil {
+		return ImportOutcome{}, err
+	}
+	return p.outcome, nil
+}
+
+// StagedFile is a candidate copied aside but not yet moved into the config
+// dir. Install moves it into place, Revert undoes Install, and Cleanup
+// removes the stage (call it once, after Install/Revert, in every case).
+type StagedFile struct {
+	Outcome ImportOutcome
+
+	srcAbs    string
+	stageRoot string // temp dir holding the new copy and, after Install, the old one
+	created   string // first ancestor of srcAbs that Install created, if any
+	installed bool
+	hadOld    bool
+	keep      bool // stage holds the only copy of the previous source
+}
+
+// StageImportFile prepares c for import without touching c.RelSource. With
+// replace false, an existing config copy whose content differs from the live
+// path is left alone and the candidate is not declared (Note says so); an
+// identical one is declared without copying. With replace true the existing
+// copy is replaced on Install.
+func StageImportFile(cfgDir string, c FileCandidate, replace bool) (*StagedFile, error) {
+	p, err := planImportFile(cfgDir, c, replace)
+	if err != nil {
+		return nil, err
+	}
+	st := &StagedFile{Outcome: p.outcome, srcAbs: p.srcAbs}
+	if !p.copy {
+		return st, nil
+	}
+	// Stage under the nearest existing ancestor of the destination so the
+	// final rename stays on one filesystem without creating directories yet.
+	base, err := existingAncestor(filepath.Dir(p.srcAbs))
+	if err != nil {
+		return nil, err
+	}
+	stage, err := os.MkdirTemp(base, "."+filepath.Base(p.srcAbs)+".pourover-import-")
+	if err != nil {
+		return nil, err
+	}
+	st.stageRoot = stage
+	if err := copyPath(p.copyFrom, filepath.Join(stage, "new")); err != nil {
+		_ = os.RemoveAll(stage)
+		return nil, err
+	}
+	return st, nil
+}
+
+// Install moves the staged copy to its config path, keeping any previous copy
+// in the stage until Cleanup so Revert can restore it.
+func (s *StagedFile) Install() error {
+	if s.stageRoot == "" || s.installed {
+		return nil
+	}
+	parent := filepath.Dir(s.srcAbs)
+	if _, err := os.Stat(parent); os.IsNotExist(err) {
+		top := parent
+		for {
+			up := filepath.Dir(top)
+			if up == top {
+				break
+			}
+			if _, err := os.Stat(up); err == nil {
+				break
+			}
+			top = up
 		}
-	}()
-
-	staged := filepath.Join(stage, "new")
-	if err := copyPath(copyFrom, staged); err != nil {
-		return ImportOutcome{}, err
+		s.created = top
 	}
-	restored, err := swapIntoPlace(staged, srcAbs, filepath.Join(stage, "old"))
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		s.removeCreated()
+		return err
+	}
+	restored, hadOld, err := swapIntoPlace(filepath.Join(s.stageRoot, "new"), s.srcAbs, filepath.Join(s.stageRoot, "old"))
 	if err != nil {
 		// Keep the stage dir when the previous copy could not be moved back,
 		// since it is the only place that copy still exists.
-		keepStage = !restored
-		return ImportOutcome{}, err
+		s.keep = !restored
+		if !hadOld {
+			s.removeCreated()
+		}
+		return err
 	}
-	return ImportOutcome{Link: link}, nil
+	s.installed = true
+	s.hadOld = hadOld
+	return nil
+}
+
+// Revert undoes Install: the new copy is removed and the previous one (if
+// any) moved back. It is a no-op when nothing was installed.
+func (s *StagedFile) Revert() error {
+	if !s.installed {
+		return nil
+	}
+	if err := os.RemoveAll(s.srcAbs); err != nil {
+		s.keep = s.hadOld
+		return fmt.Errorf("revert %s: %w", s.srcAbs, err)
+	}
+	if s.hadOld {
+		old := filepath.Join(s.stageRoot, "old")
+		if err := os.Rename(old, s.srcAbs); err != nil {
+			s.keep = true
+			return fmt.Errorf("revert %s: %w (previous copy left at %s)", s.srcAbs, err, old)
+		}
+	} else {
+		s.removeCreated()
+	}
+	s.installed = false
+	return nil
+}
+
+// Cleanup removes the stage directory unless it holds the only copy of a
+// previous source.
+func (s *StagedFile) Cleanup() {
+	if s.stageRoot == "" || s.keep {
+		return
+	}
+	_ = os.RemoveAll(s.stageRoot)
+	s.stageRoot = ""
+}
+
+// removeCreated removes the (empty) directories Install created for srcAbs.
+func (s *StagedFile) removeCreated() {
+	if s.created == "" {
+		return
+	}
+	for dir := filepath.Dir(s.srcAbs); ; dir = filepath.Dir(dir) {
+		if os.Remove(dir) != nil || dir == s.created {
+			break
+		}
+	}
+	s.created = ""
+}
+
+type importPlan struct {
+	outcome  ImportOutcome
+	srcAbs   string
+	copyFrom string
+	copy     bool // a new copy must be staged and installed
+}
+
+func planImportFile(cfgDir string, c FileCandidate, replace bool) (importPlan, error) {
+	srcAbs := filepath.Join(cfgDir, filepath.FromSlash(c.RelSource))
+	link := config.FileLink{Source: c.RelSource, Target: c.TargetDecl}
+	p := importPlan{srcAbs: srcAbs}
+
+	if _, err := os.Lstat(c.TargetPath); err != nil {
+		return p, err
+	}
+	copyFrom, err := filepath.EvalSymlinks(c.TargetPath)
+	if err != nil {
+		return p, fmt.Errorf("resolve %s: %w", c.TargetPath, err)
+	}
+	p.copyFrom = copyFrom
+
+	switch overlap, err := pathOverlap(copyFrom, srcAbs); {
+	case err != nil:
+		return p, err
+	case overlap == overlapSame:
+		p.outcome = ImportOutcome{Link: link, Skipped: true, Note: "already in config dir; skipped"}
+		return p, nil
+	case overlap == overlapInside:
+		p.outcome = ImportOutcome{Skipped: true, Note: fmt.Sprintf("resolves inside config copy %s; skipped", c.RelSource)}
+		return p, nil
+	case overlap == overlapContains:
+		p.outcome = ImportOutcome{Skipped: true, Note: fmt.Sprintf("contains config copy %s; skipped", c.RelSource)}
+		return p, nil
+	}
+
+	if !replace {
+		if _, err := os.Lstat(srcAbs); err == nil {
+			same, err := matchesCopy(copyFrom, srcAbs)
+			if err != nil {
+				return p, err
+			}
+			if same {
+				p.outcome = ImportOutcome{Link: link, Skipped: true, Note: "config copy already up to date"}
+			} else {
+				p.outcome = ImportOutcome{Skipped: true, Note: fmt.Sprintf("%s already exists with different content; skipped, use --force to replace", c.RelSource)}
+			}
+			return p, nil
+		} else if !os.IsNotExist(err) {
+			return p, err
+		}
+	}
+	p.outcome = ImportOutcome{Link: link}
+	p.copy = true
+	return p, nil
+}
+
+// existingAncestor returns dir or its nearest ancestor that exists.
+func existingAncestor(dir string) (string, error) {
+	for {
+		if _, err := os.Stat(dir); err == nil {
+			return dir, nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		up := filepath.Dir(dir)
+		if up == dir {
+			return "", fmt.Errorf("no existing ancestor of %s", dir)
+		}
+		dir = up
+	}
+}
+
+// matchesCopy reports whether cfg already holds what copyPath(live, cfg)
+// would write: same tree shape, file contents and dangling symlink targets,
+// ignoring junk names and permission bits. A symlink cycle in live is
+// reported as a mismatch (conservative: it is then not treated as identical).
+func matchesCopy(live, cfg string) (bool, error) {
+	return (&treeMatcher{}).match(live, cfg)
+}
+
+type treeMatcher struct {
+	stack []os.FileInfo
+}
+
+func (tm *treeMatcher) match(live, cfg string) (bool, error) {
+	li, err := os.Stat(live)
+	if err != nil {
+		ll, lerr := os.Lstat(live)
+		if lerr != nil || ll.Mode()&os.ModeSymlink == 0 {
+			return false, err
+		}
+		// Dangling symlink: copyPath recreates the link itself.
+		ci, cerr := os.Lstat(cfg)
+		if cerr != nil || ci.Mode()&os.ModeSymlink == 0 {
+			return false, nil
+		}
+		a, aerr := os.Readlink(live)
+		b, berr := os.Readlink(cfg)
+		return aerr == nil && berr == nil && a == b, nil
+	}
+	ci, err := os.Lstat(cfg)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !li.IsDir() {
+		if !ci.Mode().IsRegular() || ci.Size() != li.Size() {
+			return false, nil
+		}
+		return sameFileContent(live, cfg)
+	}
+	if !ci.IsDir() {
+		return false, nil
+	}
+	for _, anc := range tm.stack {
+		if os.SameFile(anc, li) {
+			return false, nil
+		}
+	}
+	tm.stack = append(tm.stack, li)
+	defer func() { tm.stack = tm.stack[:len(tm.stack)-1] }()
+
+	liveNames, err := copiedNames(live)
+	if err != nil {
+		return false, err
+	}
+	cfgNames, err := copiedNames(cfg)
+	if err != nil {
+		return false, err
+	}
+	if len(liveNames) != len(cfgNames) {
+		return false, nil
+	}
+	for i, name := range liveNames {
+		if cfgNames[i] != name {
+			return false, nil
+		}
+		same, err := tm.match(filepath.Join(live, name), filepath.Join(cfg, name))
+		if err != nil || !same {
+			return same, err
+		}
+	}
+	return true, nil
+}
+
+// copiedNames lists the sorted entry names of dir that copyPath copies.
+func copiedNames(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if paths.SkipWalkDir(e.Name()) || paths.SkipFileName(e.Name()) {
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	return names, nil
+}
+
+func sameFileContent(a, b string) (bool, error) {
+	fa, err := os.Open(a)
+	if err != nil {
+		return false, err
+	}
+	defer fa.Close()
+	fb, err := os.Open(b)
+	if err != nil {
+		return false, err
+	}
+	defer fb.Close()
+	bufA := make([]byte, 32*1024)
+	bufB := make([]byte, 32*1024)
+	for {
+		na, errA := io.ReadFull(fa, bufA)
+		nb, errB := io.ReadFull(fb, bufB)
+		if na != nb || !bytes.Equal(bufA[:na], bufB[:nb]) {
+			return false, nil
+		}
+		doneA := errA == io.EOF || errA == io.ErrUnexpectedEOF
+		doneB := errB == io.EOF || errB == io.ErrUnexpectedEOF
+		if errA != nil && !doneA {
+			return false, errA
+		}
+		if errB != nil && !doneB {
+			return false, errB
+		}
+		if doneA || doneB {
+			return doneA == doneB, nil
+		}
+	}
 }
 
 type overlapKind int
@@ -229,7 +528,7 @@ const (
 )
 
 // pathOverlap compares the resolved live path src with the config copy dst
-// (which may not exist yet; its parent must). Comparison is by file identity
+// (which may not exist yet, nor may its parent). Comparison is by file identity
 // (os.SameFile) on each ancestor, so case-insensitive volumes, symlinked
 // ancestors, and hard links are all handled.
 func pathOverlap(src, dst string) (overlapKind, error) {
@@ -250,7 +549,13 @@ func pathOverlap(src, dst string) (overlapKind, error) {
 		return overlapNone, err
 	}
 	if srcInfo.IsDir() {
-		resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(dst))
+		// The parent may not exist yet (dry run, or staged before Install);
+		// its nearest existing ancestor decides containment the same way.
+		parent, err := existingAncestor(filepath.Dir(dst))
+		if err != nil {
+			return overlapNone, err
+		}
+		resolvedParent, err := filepath.EvalSymlinks(parent)
 		if err != nil {
 			return overlapNone, err
 		}
@@ -281,26 +586,26 @@ func hasAncestor(p string, dir os.FileInfo) bool {
 // swapIntoPlace renames staged to dst. An existing dst is first moved to
 // backup (same directory tree, so renames stay on one filesystem) and moved
 // back if the final rename fails. restored is false only when the previous
-// copy was moved to backup and could not be moved back.
-func swapIntoPlace(staged, dst, backup string) (restored bool, err error) {
-	hadOld := false
+// copy was moved to backup and could not be moved back; hadOld reports
+// whether dst existed.
+func swapIntoPlace(staged, dst, backup string) (restored, hadOld bool, err error) {
 	if _, err := os.Lstat(dst); err == nil {
 		if err := os.Rename(dst, backup); err != nil {
-			return true, fmt.Errorf("move aside %s: %w", dst, err)
+			return true, false, fmt.Errorf("move aside %s: %w", dst, err)
 		}
 		hadOld = true
 	} else if !os.IsNotExist(err) {
-		return true, err
+		return true, false, err
 	}
 	if err := os.Rename(staged, dst); err != nil {
 		if hadOld {
 			if rerr := os.Rename(backup, dst); rerr != nil {
-				return false, fmt.Errorf("install %s: %w (previous copy left at %s: %v)", dst, err, backup, rerr)
+				return false, true, fmt.Errorf("install %s: %w (previous copy left at %s: %v)", dst, err, backup, rerr)
 			}
 		}
-		return true, fmt.Errorf("install %s: %w", dst, err)
+		return true, hadOld, fmt.Errorf("install %s: %w", dst, err)
 	}
-	return true, nil
+	return true, hadOld, nil
 }
 
 // copyPath copies src to dst, following symlinks so the config copy is

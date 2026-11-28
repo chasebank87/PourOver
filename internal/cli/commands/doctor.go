@@ -134,9 +134,9 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("doctor found problems")
 	}
 	if fancy {
-		ui.Successf(out, "☕ All checks passed.")
+		ui.Successf(out, "☕ %s", report.Summary())
 	} else {
-		fmt.Fprintln(out, "All checks passed.")
+		fmt.Fprintln(out, report.Summary())
 	}
 	return nil
 }

@@ -104,7 +104,7 @@ func loadImportCandidates(configPath, home string, force bool) tea.Cmd {
 		managed := map[string]struct{}{}
 		if man, err := config.LoadManifest(configPath); err == nil {
 			for _, l := range man.Files.Links {
-				managed[l.Target] = struct{}{}
+				managed[configimport.NormalizeTargetDecl(l.Target)] = struct{}{}
 			}
 		}
 		if home == "" {

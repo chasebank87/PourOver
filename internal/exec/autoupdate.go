@@ -3,7 +3,6 @@ package exec
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/chasebank87/PourOver/internal/discovery"
@@ -47,7 +46,7 @@ func ApplyAutoUpdate(ctx context.Context, runner discovery.Runner, p plan.Plan, 
 // DeleteBrewAutoupdate runs `brew autoupdate delete`.
 func DeleteBrewAutoupdate(ctx context.Context, runner discovery.Runner) error {
 	if _, err := runner.Run(ctx, "autoupdate", "delete"); err != nil {
-		return fmt.Errorf("brew autoupdate delete: %w", err)
+		return wrapRunErr("brew autoupdate delete", err)
 	}
 	return nil
 }
@@ -62,7 +61,7 @@ func StartBrewAutoupdate(ctx context.Context, runner discovery.Runner, a plan.Ac
 		args = append(args, strings.Fields(flags)...)
 	}
 	if _, err := runner.Run(ctx, args...); err != nil {
-		return fmt.Errorf("brew %s: %w", strings.Join(args, " "), err)
+		return wrapRunErr("brew "+strings.Join(args, " "), err)
 	}
 	return nil
 }

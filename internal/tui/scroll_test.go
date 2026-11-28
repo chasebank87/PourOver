@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -105,18 +104,7 @@ func historyWithGens() HistoryModel {
 	}
 }
 
-func TestHistoryRollback_PreviewConfirmRuns(t *testing.T) {
-	var planned string
-	prev := rollbackPlanFn
-	rollbackPlanFn = func(_ context.Context, configPath, stateDir, id string) (engine.PlanResult, error) {
-		planned = id
-		return engine.PlanResult{
-			GenerationID: id,
-			Plan:         plan.Plan{Actions: []plan.Action{{Type: plan.ActionFormulaRemove, Name: "wget"}}},
-		}, nil
-	}
-	t.Cleanup(func() { rollbackPlanFn = prev })
-
+func TestHistoryRollback_OpensRollbackRun(t *testing.T) {
 	m := historyWithGens()
 	if v := m.View(); !strings.Contains(v, "20260815T000000Z-aaaa") || !strings.Contains(v, "(current)") {
 		t.Fatalf("generations tab:\n%s", v)
@@ -129,33 +117,13 @@ func TestHistoryRollback_PreviewConfirmRuns(t *testing.T) {
 		t.Fatalf("R on current: cmd=%v err=%q", cmd != nil, hm.err)
 	}
 
+	// R on an older one opens the rollback run, which plans under the run
+	// lock and shows the plan for review (no separate read-only preview).
 	next, _ = hm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	next, cmd = next.(HistoryModel).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
-	hm = next.(HistoryModel)
-	if !hm.planning || cmd == nil {
-		t.Fatalf("R: planning=%v cmd=%v", hm.planning, cmd != nil)
-	}
-	next, _ = hm.Update(cmd())
-	hm = next.(HistoryModel)
-	if planned != "20260815T000000Z-aaaa" || hm.preview == nil {
-		t.Fatalf("planned=%q preview=%v", planned, hm.preview)
-	}
-	view := hm.View()
-	if !strings.Contains(view, "Roll back to generation 20260815T000000Z-aaaa? (1 action(s))") || !strings.Contains(view, "wget") {
-		t.Fatalf("preview view:\n%s", view)
-	}
-
-	// n cancels back to the list.
-	next, _ = hm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
-	if next.(HistoryModel).preview != nil {
-		t.Fatal("n should drop the preview")
-	}
-
-	// y starts a rollback run for that generation.
-	next, cmd = hm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	rm, ok := next.(RunModel)
 	if !ok || cmd == nil {
-		t.Fatalf("y: got %T cmd=%v, want RunModel", next, cmd != nil)
+		t.Fatalf("R: got %T cmd=%v, want RunModel", next, cmd != nil)
 	}
 	if rm.kind != RunRollback || rm.generationID != "20260815T000000Z-aaaa" || rm.configPath != "/tmp/pourover.lua" {
 		t.Fatalf("run = kind %q gen %q config %q", rm.kind, rm.generationID, rm.configPath)
@@ -164,21 +132,6 @@ func TestHistoryRollback_PreviewConfirmRuns(t *testing.T) {
 		t.Fatalf("run view:\n%s", rm.View())
 	}
 	rm.cancel()
-}
-
-func TestHistoryRollback_EscWhilePlanningDropsResult(t *testing.T) {
-	m := historyWithGens()
-	m.planning = true
-	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	hm := next.(HistoryModel)
-	if hm.planning {
-		t.Fatal("esc should stop waiting for the rollback plan")
-	}
-	next, _ = hm.Update(rollbackPreviewMsg{preview: rollbackPreview{id: "x"}})
-	if next.(HistoryModel).preview != nil {
-		t.Fatal("a cancelled plan must not open the preview")
-	}
-	_, _ = hm.Update(rollbackPreviewMsg{err: errors.New("ignored")})
 }
 
 func TestHistoryUpdate_TabSwitchesAndScrolls(t *testing.T) {

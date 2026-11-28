@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/engine"
+	"github.com/chasebank87/PourOver/internal/generation"
 	"github.com/chasebank87/PourOver/internal/paths"
 	"github.com/chasebank87/PourOver/internal/plan"
 	"github.com/chasebank87/PourOver/internal/policy"
@@ -63,12 +65,13 @@ type RunModel struct {
 	logTop      int
 	logScrolled bool
 
-	// review is the apply plan awaiting confirmation (RunApply only). The
-	// engine goroutine holds the run lock and waits on approve, then applies
-	// exactly review.res: the plan the user saw.
+	// review is the plan awaiting confirmation (RunApply and RunRollback).
+	// The engine goroutine holds the run lock and waits on approve, then
+	// applies exactly review.res (plus the held-back removes when the user
+	// opted in with p): the plan the user saw.
 	review *applyReview
 	// approve carries the review answer to the engine goroutine (buffered).
-	approve chan bool
+	approve chan reviewAnswer
 	// decided: the review was answered; declined: the answer was no (return
 	// home once the run goroutine ends).
 	decided  bool
@@ -90,7 +93,7 @@ func NewRunModel(kind RunKind, configPath string, home HomeModel) RunModel {
 		home:       home,
 		confirmer:  confirmer,
 		events:     make(chan tea.Msg, 64),
-		approve:    make(chan bool, 1),
+		approve:    make(chan reviewAnswer, 1),
 		ctx:        ctx,
 		cancel:     cancel,
 		phase:      "starting",
@@ -126,6 +129,26 @@ type applyReview struct {
 	showDiff bool
 	top      int
 	diffTop  int
+	// canOptIn: p may include the held-back removes (see
+	// engine.CanOptInDeferredRemoves); optIn: the user toggled them in.
+	canOptIn bool
+	optIn    bool
+}
+
+// shown is the plan the review displays and, on a yes, applies: res with
+// the held-back removes moved in when the user opted in.
+func (r *applyReview) shown() engine.PlanResult {
+	if r.optIn {
+		return engine.IncludeDeferredRemoves(r.res)
+	}
+	return r.res
+}
+
+// reviewAnswer is the user's answer at the review: yes applies; optIn also
+// removes the held-back packages (saved like apply --prune).
+type reviewAnswer struct {
+	yes   bool
+	optIn bool
 }
 
 // applyReviewMsg hands the planned apply to the view for confirmation.
@@ -202,6 +225,9 @@ type runEnv struct {
 	line       func(string)
 	done       func(string, error)
 	beforeAuth func()
+	// removesConfirmed: the user opted in to the held-back removes at the
+	// review, so apply does not ask about them again.
+	removesConfirmed bool
 }
 
 func newRunEnv(m RunModel) *runEnv {
@@ -306,6 +332,7 @@ func (env *runEnv) applyAndFinalize(res engine.PlanResult, stateDir string, auto
 		env.beforeAuth,
 	)
 	opts.Warn = env.line
+	opts.RemovesConfirmed = env.removesConfirmed
 	result, applyErr := engine.Apply(env.ctx, env.runner, res.Plan, opts)
 	finalErr := engine.FinalizeApply(engine.FinalizeOptions{
 		StateDir:             stateDir,
@@ -318,6 +345,7 @@ func (env *runEnv) applyAndFinalize(res engine.PlanResult, stateDir string, auto
 		Warn:                 env.line,
 		Context:              env.ctx,
 		Kind:                 kind,
+		RemovalsConfirmed:    env.removesConfirmed,
 	}, res.Plan, applyErr)
 	if len(result.Backups) > 0 {
 		env.line(backupsRestoreHint)
@@ -331,24 +359,38 @@ func (env *runEnv) applyAndFinalize(res engine.PlanResult, stateDir string, auto
 // backupsRestoreHint follows the "backed up …" lines of a run.
 const backupsRestoreHint = "Restore replaced files from Backup/Restore → File backups (or `pourover backups restore <target>`)."
 
-// applyPlanForFn plans the apply (stored generation); applyPlanFn applies
-// and finalizes a reviewed plan. Tests replace both.
+// applyPlanForFn plans the apply (stored generation); rollbackPlanForFn
+// plans a rollback; applyPlanFn applies and finalizes a reviewed plan as a
+// kind run. Tests replace them.
 var (
 	applyPlanForFn = func(env *runEnv, stateDir string) (engine.PlanResult, error) {
 		return env.planFor(stateDir)
 	}
-	applyPlanFn = func(env *runEnv, res engine.PlanResult, stateDir string) (engine.ApplyResult, error) {
-		return env.applyAndFinalize(res, stateDir, true, state.HistoryKindApply)
+	rollbackPlanForFn = func(env *runEnv, stateDir string) (engine.PlanResult, error) {
+		return engine.BuildRollbackPlan(env.ctx, engine.RollbackOptions{
+			ConfigPath:     env.m.configPath,
+			StateDir:       stateDir,
+			GenerationID:   env.m.generationID,
+			Runner:         env.runner,
+			DefaultsRunner: discovery.NewExecDefaultsRunner(),
+		})
+	}
+	applyPlanFn = func(env *runEnv, res engine.PlanResult, stateDir string, kind state.HistoryKind) (engine.ApplyResult, error) {
+		// Rollback leaves config as is, so there is nothing to auto-push.
+		return env.applyAndFinalize(res, stateDir, kind != state.HistoryKindRollback, kind)
 	}
 )
 
 // awaitApproval blocks until the review is answered (or the run cancelled).
-func (env *runEnv) awaitApproval() bool {
+func (env *runEnv) awaitApproval() reviewAnswer {
 	select {
-	case yes := <-env.m.approve:
-		return yes && env.ctx.Err() == nil
+	case ans := <-env.m.approve:
+		if env.ctx.Err() != nil {
+			return reviewAnswer{}
+		}
+		return ans
 	case <-env.ctx.Done():
-		return false
+		return reviewAnswer{}
 	}
 }
 
@@ -367,47 +409,119 @@ func (env *runEnv) autoPush(manifest config.Manifest) {
 
 // runApplyFlow plans once (storing the generation), shows that plan for
 // review, and applies the same plan after a yes. The run lock is held from
-// planning to finalize, so no other run can change state in between.
+// planning to finalize, so no other run can change state in between. An
+// empty plan is not reviewed but still finalized, like the CLI (the
+// generation is activated and history recorded). A declined review removes
+// the generation the plan just stored.
 func runApplyFlow(env *runEnv, stateDir string) {
 	env.send(phaseMsg{phase: "planning"})
+	before := storedGenerationIDs(stateDir)
 	res, err := applyPlanForFn(env, stateDir)
 	if err != nil {
 		env.done("", err)
 		return
 	}
-	if len(res.Plan.Actions) == 0 {
+	if len(res.Plan.Actions) == 0 && !engine.CanOptInDeferredRemoves(res) {
 		env.reportPlanNotes(res)
-		env.done(nothingToApply, nil)
+		env.send(phaseMsg{phase: "apply"})
+		_, err := applyPlanFn(env, res, stateDir, state.HistoryKindApply)
+		env.done(nothingToApply, err)
 		return
 	}
-	diffs := planFileDiffsFn(res, stateDir, filepath.Dir(env.m.configPath))
-	env.send(applyReviewMsg{res: res, diffs: diffs})
-	if !env.awaitApproval() {
-		env.done("", env.ctx.Err())
-		return
-	}
-	env.send(phaseMsg{phase: "apply"})
-	result, err := applyPlanFn(env, res, stateDir)
-	env.done(formatApplySummary(result), err)
+	reviewAndApply(env, stateDir, res, state.HistoryKindApply, func() {
+		if err := discardNewGeneration(stateDir, res.GenerationID, before); err != nil {
+			env.line("warning: " + err.Error())
+		}
+	})
 }
 
+// runRollbackFlow plans the rollback once under the run lock, shows it for
+// review (always: confirming re-activates the generation even when nothing
+// changes) and applies exactly that plan after a yes.
 func runRollbackFlow(env *runEnv, stateDir string) {
-	res, err := engine.BuildRollbackPlan(env.ctx, engine.RollbackOptions{
-		ConfigPath:     env.m.configPath,
-		StateDir:       stateDir,
-		GenerationID:   env.m.generationID,
-		Runner:         env.runner,
-		DefaultsRunner: discovery.NewExecDefaultsRunner(),
-	})
+	env.send(phaseMsg{phase: "planning"})
+	res, err := rollbackPlanForFn(env, stateDir)
 	if err != nil {
 		env.done("", err)
 		return
 	}
 	env.line(fmt.Sprintf("Rolling back to generation %s (created %s); pourover.lua is not changed.", res.GenerationID, res.Generation.CreatedAt))
-	env.reportPlanNotes(res)
-	// Rollback leaves config as is, so there is nothing to auto-push.
-	result, err := env.applyAndFinalize(res, stateDir, false, state.HistoryKindRollback)
+	reviewAndApply(env, stateDir, res, state.HistoryKindRollback, nil)
+}
+
+// reviewAndApply sends res for review, waits for the answer and, on a yes,
+// records an opt-in to the held-back removes (engine.OptInDeferredRemoves,
+// as apply --prune does) and applies the reviewed plan as a kind run. On a
+// no it calls onDecline (when set) and ends the run without applying.
+func reviewAndApply(env *runEnv, stateDir string, res engine.PlanResult, kind state.HistoryKind, onDecline func()) {
+	diffs := planFileDiffsFn(res, stateDir, filepath.Dir(env.m.configPath))
+	env.send(applyReviewMsg{res: res, diffs: diffs})
+	ans := env.awaitApproval()
+	if !ans.yes {
+		if onDecline != nil {
+			onDecline()
+		}
+		env.done("", env.ctx.Err())
+		return
+	}
+	if ans.optIn && engine.CanOptInDeferredRemoves(res) {
+		opted, err := optInDeferredRemovesFn(stateDir, res)
+		if err != nil {
+			env.done("", fmt.Errorf("save removal opt-in: %w", err))
+			return
+		}
+		res = opted
+		env.removesConfirmed = true
+	}
+	env.send(phaseMsg{phase: "apply"})
+	result, err := applyPlanFn(env, res, stateDir, kind)
 	env.done(formatApplySummary(result), err)
+}
+
+// optInDeferredRemovesFn is engine.OptInDeferredRemoves; tests replace it.
+var optInDeferredRemovesFn = engine.OptInDeferredRemoves
+
+// storedGenerationIDs is the set of generation ids stored in stateDir (nil
+// when it cannot be read).
+func storedGenerationIDs(stateDir string) map[string]struct{} {
+	ids, err := generation.ListIDs(stateDir)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
+// discardNewGeneration removes generation id after a declined review when
+// the plan just created it: it was not stored before planning (before), is
+// not the current generation and no run ever activated it. A reused or
+// activated generation is kept. Callers hold the run lock.
+func discardNewGeneration(stateDir, id string, before map[string]struct{}) error {
+	if before == nil || id == "" || id != filepath.Base(id) || id == "." || id == ".." {
+		return nil
+	}
+	if _, ok := before[id]; ok {
+		return nil
+	}
+	if cur, err := generation.Current(stateDir); err != nil || cur == id {
+		return nil
+	}
+	acts, err := engine.ListActivations(stateDir)
+	if err != nil {
+		return nil
+	}
+	for _, a := range acts {
+		if a.GenerationID == id {
+			return nil
+		}
+	}
+	if err := os.RemoveAll(generation.Dir(stateDir, id)); err != nil {
+		return fmt.Errorf("remove unapplied generation %s: %w", id, err)
+	}
+	return nil
 }
 
 // selfUpdateFn and currentVersion are seams for the upgrade self-update step.
@@ -576,7 +690,7 @@ func (m RunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Cancelled while planning: the engine sees ctx and stops.
 			return m, waitRunEventCmd(m.events)
 		}
-		m.review = &applyReview{res: msg.res, diffs: msg.diffs}
+		m.review = &applyReview{res: msg.res, diffs: msg.diffs, canOptIn: engine.CanOptInDeferredRemoves(msg.res)}
 		m.phase = "review"
 		return m, waitRunEventCmd(m.events)
 
@@ -678,8 +792,9 @@ func (m RunModel) answerReview(yes bool) RunModel {
 	}
 	m.decided = true
 	m.declined = !yes
+	ans := reviewAnswer{yes: yes, optIn: yes && m.review != nil && m.review.canOptIn && m.review.optIn}
 	if m.approve != nil {
-		m.approve <- yes // buffered; read once by awaitApproval
+		m.approve <- ans // buffered; read once by awaitApproval
 	}
 	if yes {
 		m.phase = "apply"
@@ -687,14 +802,33 @@ func (m RunModel) answerReview(yes bool) RunModel {
 	return m
 }
 
-// updateReview handles keys on the apply review: y/enter apply, n/esc back,
-// d toggles file diffs, arrows scroll, q/ctrl+c quit without applying.
+// updateReview handles keys on the review: y/enter apply, n/esc back (esc
+// first closes the diff view), d toggles file diffs, p toggles the held-back
+// removes (when they may be opted in), arrows scroll, q/ctrl+c quit without
+// applying.
 func (m RunModel) updateReview(key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "y", "Y", "enter":
 		return m.answerReview(true), nil
-	case "n", "N", "esc":
+	case "esc":
+		if m.review.showDiff {
+			r := *m.review
+			r.showDiff = false
+			m.review = &r
+			return m, nil
+		}
 		return m.answerReview(false), nil
+	case "n", "N":
+		return m.answerReview(false), nil
+	case "p":
+		if !m.review.canOptIn {
+			return m, nil
+		}
+		r := *m.review
+		r.optIn = !r.optIn
+		r.top = 0
+		m.review = &r
+		return m, nil
 	case "q", "ctrl+c":
 		m = m.answerReview(false)
 		if m.cancel != nil {
@@ -729,15 +863,32 @@ func (m RunModel) reviewLines() []string {
 	if r.showDiff {
 		return diffLines(r.diffs)
 	}
-	lines := planActionLines(r.res.Plan)
-	if notes := planNoteLines(r.res.Warnings, r.res.DeferredRemoves); len(notes) > 0 {
+	res := r.shown()
+	var lines []string
+	if m.kind == RunRollback {
+		lines = append(lines, styleMuted.Render(fmt.Sprintf("generation %s (created %s)", res.GenerationID, res.Generation.CreatedAt)), "")
+		if len(res.Plan.Actions) == 0 {
+			lines = append(lines, styleSuccess.Render("no changes: live state already matches this generation; confirming re-activates it."))
+		}
+	}
+	lines = append(lines, planActionLines(res.Plan)...)
+	if notes := planNoteLines(res.Warnings, res.DeferredRemoves); len(notes) > 0 {
 		lines = append(lines, "")
 		for _, n := range notes {
 			lines = append(lines, styleWarning.Render(n))
 		}
 	}
+	if r.optIn {
+		lines = append(lines, "", styleWarning.Render(optInNote))
+	}
+	if m.kind == RunRollback {
+		lines = append(lines, "", styleMuted.Render(engine.RollbackLimitsNote))
+	}
 	return lines
 }
+
+// optInNote explains what p (include held-back removes) saves.
+const optInNote = "Held-back removals included. Applying saves the opt-in (like apply --prune): later applies remove undeclared packages per policy.uninstall_mode."
 
 func (m RunModel) scrolled(key string) (RunModel, bool) {
 	n := len(m.lines)
@@ -786,7 +937,7 @@ func (m RunModel) header() string {
 	b.WriteString(styleMuted.Render("phase: " + m.phase))
 	b.WriteString("\n\n")
 	if m.reviewing() {
-		label := fmt.Sprintf("Review — %d action(s)", len(m.review.res.Plan.Actions))
+		label := fmt.Sprintf("Review — %d action(s)", len(m.review.shown().Plan.Actions))
 		if m.review.showDiff {
 			label += " · file diffs"
 		}
@@ -802,17 +953,40 @@ func (m RunModel) footer() string {
 	var b strings.Builder
 	switch {
 	case m.reviewing():
+		r := m.review
+		shown := r.shown()
 		b.WriteString("\n")
-		b.WriteString(styleSummary.Render(planSummaryText(m.review.res.Plan)))
+		b.WriteString(styleSummary.Render(planSummaryText(shown.Plan)))
 		b.WriteString("\n")
-		if n := len(m.review.res.DeferredRemoves); n > 0 {
+		if n := len(shown.DeferredRemoves); n > 0 {
 			b.WriteString(styleWarning.Render(heldBackSummary(n)))
 			b.WriteString("\n")
 		}
+		if m.kind == RunRollback && shown.NeverActivated {
+			b.WriteString(styleWarning.Render(fmt.Sprintf("warning: generation %s was never applied successfully (built only, or its apply failed).", shown.GenerationID)))
+			b.WriteString("\n")
+		}
 		b.WriteString("\n")
-		b.WriteString(styleSummary.Render("Apply these changes?"))
+		question, yes := "Apply these changes?", "y/enter apply"
+		if m.kind == RunRollback {
+			question, yes = fmt.Sprintf("Roll back to generation %s?", shown.GenerationID), "y/enter roll back"
+		}
+		b.WriteString(styleSummary.Render(question))
 		b.WriteString("\n")
-		b.WriteString(styleMuted.Render("y/enter apply · n/esc back · " + diffToggleLabel(m.review.showDiff) + " · ↑/↓ scroll · q quit"))
+		keys := []string{yes, "n/esc back"}
+		if r.showDiff {
+			keys = []string{yes, "n back", "esc plan"}
+		}
+		keys = append(keys, diffToggleLabel(r.showDiff))
+		if r.canOptIn {
+			if r.optIn {
+				keys = append(keys, "p hold removals back")
+			} else {
+				keys = append(keys, "p include removals")
+			}
+		}
+		keys = append(keys, "↑/↓ scroll", "q quit")
+		b.WriteString(styleMuted.Render(strings.Join(keys, " · ")))
 		b.WriteString("\n")
 	case m.declined:
 		b.WriteString("\n")

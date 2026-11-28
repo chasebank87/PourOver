@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/chasebank87/PourOver/internal/generation"
@@ -26,6 +28,14 @@ const (
 	DiffNoteUnchanged   = "(content unchanged)"
 	DiffNoteDirectory   = "(target is a directory; diff skipped)"
 	DiffNoteUnavailable = "(new content unavailable; diff skipped)"
+	DiffNoteNotRegular  = "(not a regular file; diff skipped)"
+)
+
+// Header label suffixes: the live side is what is on disk now, the pourover
+// side is what apply would write.
+const (
+	diffLabelLive     = " (live)"
+	diffLabelPourOver = " (pourover)"
 )
 
 // FileDiffOptions says where FileDiffs finds the new content of each action.
@@ -93,34 +103,46 @@ func isFileWrite(t ActionType) bool {
 
 func fileDiff(a Action, opts FileDiffOptions) FileDiff {
 	d := FileDiff{Target: a.Name, Type: a.Type}
+	shown := displayPath(a.Name)
+	newLabel := shown + diffLabelPourOver
+	liveLabel := shown + diffLabelLive
 	note := func(oldLabel, n string) FileDiff {
 		d.Note = n
-		d.Diff = diffHeader(oldLabel, a.Name) + n + "\n"
+		d.Diff = diffHeader(oldLabel, newLabel) + n + "\n"
 		return d
 	}
 	if a.ModeOnly {
-		return note(a.Name, fmt.Sprintf("(mode only -> %s; content unchanged)", a.Kind))
+		return note(liveLabel, fmt.Sprintf("(mode only -> %s; content unchanged)", a.Kind))
 	}
 
 	target, err := normalizeFilePath(a.Name)
 	if err != nil || target == "" {
-		return note(a.Name, fmt.Sprintf("(target unavailable: %v; diff skipped)", err))
+		return note(liveLabel, fmt.Sprintf("(target unavailable: %v; diff skipped)", err))
 	}
-	oldLabel := a.Name
+	oldLabel := liveLabel
 	var live []byte
 	switch info, err := os.Stat(target); {
 	case err == nil && info.IsDir():
-		return note(a.Name, DiffNoteDirectory)
+		return note(liveLabel, DiffNoteDirectory)
+	case err == nil && !info.Mode().IsRegular():
+		return note(liveLabel, DiffNoteNotRegular)
 	case err == nil && info.Size() > int64(opts.MaxBytes):
-		return note(a.Name, DiffNoteSkipped)
+		return note(liveLabel, DiffNoteSkipped)
 	case err == nil:
-		if live, err = os.ReadFile(target); err != nil {
-			return note(a.Name, fmt.Sprintf("(read live file: %v; diff skipped)", err))
+		data, rerr := readRegularFile(target, opts.MaxBytes)
+		switch {
+		case errors.Is(rerr, errNotRegular):
+			return note(liveLabel, DiffNoteNotRegular)
+		case rerr != nil:
+			return note(liveLabel, fmt.Sprintf("(read live file: %v; diff skipped)", rerr))
+		case len(data) > opts.MaxBytes:
+			return note(liveLabel, DiffNoteSkipped)
 		}
+		live = data
 	case errors.Is(err, os.ErrNotExist):
 		oldLabel = "/dev/null"
 	default:
-		return note(a.Name, fmt.Sprintf("(read live file: %v; diff skipped)", err))
+		return note(liveLabel, fmt.Sprintf("(read live file: %v; diff skipped)", err))
 	}
 
 	next, ok := newFileContent(a, opts)
@@ -133,8 +155,32 @@ func fileDiff(a Action, opts FileDiffOptions) FileDiff {
 	if oldLabel != "/dev/null" && bytes.Equal(live, next) {
 		return note(oldLabel, DiffNoteUnchanged)
 	}
-	d.Diff = UnifiedDiff(oldLabel, a.Name, live, next, opts.Context)
+	d.Diff = UnifiedDiff(oldLabel, newLabel, live, next, opts.Context)
 	return d
+}
+
+// errNotRegular is returned by readRegularFile for FIFOs, sockets, devices
+// and other non-regular files.
+var errNotRegular = errors.New("not a regular file")
+
+// readRegularFile reads at most limit+1 bytes of path, so callers can tell an
+// over-limit file by len > limit. It opens with O_NONBLOCK so a FIFO (or a
+// file swapped for one after a Stat) cannot block the open, and refuses
+// anything that is not a regular file before reading.
+func readRegularFile(path string, limit int) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errNotRegular
+	}
+	return io.ReadAll(io.LimitReader(f, int64(limit)+1))
 }
 
 // newFileContent returns the bytes apply would write for a.
@@ -159,11 +205,16 @@ func newFileContent(a Action, opts FileDiffOptions) ([]byte, bool) {
 	if !filepath.IsAbs(src) {
 		src = filepath.Join(opts.ConfigDir, src)
 	}
-	data, err := os.ReadFile(filepath.Clean(src))
+	src = filepath.Clean(src)
+	if info, err := os.Stat(src); err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	data, err := readRegularFile(src, opts.MaxBytes)
 	if err != nil {
 		return nil, false
 	}
-	if a.Type != ActionTemplateWrite {
+	// Over the cap (len > MaxBytes): returned as is, so the caller skips it.
+	if a.Type != ActionTemplateWrite || len(data) > opts.MaxBytes {
 		return data, true
 	}
 	ctx, err := tmpl.DefaultContext()

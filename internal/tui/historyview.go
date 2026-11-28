@@ -1,18 +1,14 @@
 package tui
 
 import (
-	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/engine"
 	"github.com/chasebank87/PourOver/internal/paths"
-	"github.com/chasebank87/PourOver/internal/plan"
 	"github.com/chasebank87/PourOver/internal/state"
-	"github.com/chasebank87/PourOver/internal/ui"
 )
 
 type historyItem struct {
@@ -28,16 +24,9 @@ const (
 	historyTabGenerations
 )
 
-// rollbackPreview is a planned rollback awaiting confirmation.
-type rollbackPreview struct {
-	id      string
-	created string
-	plan    plan.Plan
-	notes   []string
-}
-
 // HistoryModel lists apply history entries (newest first) with optional
-// detail, and stored generations with rollback (R → plan preview → confirm).
+// detail, and stored generations with rollback (R opens the rollback run,
+// which plans under the run lock and shows the plan for review).
 type HistoryModel struct {
 	stateDir   string
 	configPath string
@@ -50,13 +39,10 @@ type HistoryModel struct {
 	detail  bool
 	dTop    int // detail scroll offset
 
-	gens     []engine.GenerationInfo
-	genCur   int
-	genTop   int
-	preview  *rollbackPreview
-	pTop     int // preview scroll offset
-	planning bool
-	genErr   string
+	gens   []engine.GenerationInfo
+	genCur int
+	genTop int
+	genErr string
 
 	err     string
 	loading bool
@@ -89,11 +75,6 @@ type historyLoadedMsg struct {
 	genErr  error
 }
 
-type rollbackPreviewMsg struct {
-	preview rollbackPreview
-	err     error
-}
-
 func (m HistoryModel) Init() tea.Cmd {
 	return loadHistoryCmd(m.stateDir)
 }
@@ -120,32 +101,6 @@ func loadHistoryEntries(stateDir string) ([]historyItem, error) {
 		items = append(items, historyItem{name: r.File, path: filepath.Join(dir, r.File), entry: r.Entry})
 	}
 	return items, nil
-}
-
-// rollbackPlanFn plans a rollback (read-only); tests replace it.
-var rollbackPlanFn = func(ctx context.Context, configPath, stateDir, id string) (engine.PlanResult, error) {
-	return engine.BuildRollbackPlan(ctx, engine.RollbackOptions{
-		ConfigPath:     configPath,
-		StateDir:       stateDir,
-		GenerationID:   id,
-		Runner:         discovery.NewExecRunner(),
-		DefaultsRunner: discovery.NewExecDefaultsRunner(),
-	})
-}
-
-func planRollbackCmd(configPath, stateDir, id string) tea.Cmd {
-	return func() tea.Msg {
-		res, err := rollbackPlanFn(context.Background(), configPath, stateDir, id)
-		if err != nil {
-			return rollbackPreviewMsg{err: err}
-		}
-		return rollbackPreviewMsg{preview: rollbackPreview{
-			id:      res.GenerationID,
-			created: res.Generation.CreatedAt,
-			plan:    res.Plan,
-			notes:   planNoteLines(res.Warnings, res.DeferredRemoves),
-		}}
-	}
 }
 
 func (m HistoryModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -178,35 +133,10 @@ func (m HistoryModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.genTop = ensureVisible(m.genTop, m.genCur, len(m.gens), m.bodyRows())
 		return m, nil
 
-	case rollbackPreviewMsg:
-		if !m.planning {
-			return m, nil // cancelled with esc
-		}
-		m.planning = false
-		if msg.err != nil {
-			m.err = friendlyErr(msg.err)
-			return m, nil
-		}
-		p := msg.preview
-		m.preview = &p
-		m.pTop = 0
-		m.err = ""
-		return m, nil
-
 	case tea.KeyMsg:
 		key := msg.String()
 		if key == "ctrl+c" {
 			return m, tea.Quit
-		}
-		if m.planning {
-			if key == "esc" {
-				// Planning is read-only; drop the pending result.
-				m.planning = false
-			}
-			return m, nil
-		}
-		if m.preview != nil {
-			return m.updatePreview(key)
 		}
 		if m.detail {
 			switch key {
@@ -276,28 +206,10 @@ func (m HistoryModel) startRollback() (tea.Model, tea.Cmd) {
 		m.err = "that generation is already current; pick an older one"
 		return m, nil
 	}
-	m.planning = true
 	m.err = ""
-	return m, planRollbackCmd(m.configPath, m.stateDir, g.ID)
-}
-
-func (m HistoryModel) updatePreview(key string) (tea.Model, tea.Cmd) {
-	switch key {
-	case "y", "Y":
-		id := m.preview.id
-		rm := NewRollbackRunModel(m.configPath, id, m.home)
-		rm.width, rm.height = m.width, m.height
-		return rm, rm.Init()
-	case "n", "N", "esc":
-		m.preview = nil
-		return m, nil
-	case "q":
-		return m, tea.Quit
-	}
-	if top, ok := scrollKey(key, m.pTop, len(m.previewLines()), m.bodyRows()); ok {
-		m.pTop = top
-	}
-	return m, nil
+	rm := NewRollbackRunModel(m.configPath, g.ID, m.home)
+	rm.width, rm.height = m.width, m.height
+	return rm, rm.Init()
 }
 
 func clampIndex(i, n int) int {
@@ -318,7 +230,7 @@ func (m HistoryModel) header() string {
 	b.WriteString("\n")
 	b.WriteString(styleSummary.Render("History"))
 	b.WriteString("\n")
-	if m.detail || m.preview != nil {
+	if m.detail {
 		b.WriteString("\n")
 		return b.String()
 	}
@@ -335,26 +247,18 @@ func (m HistoryModel) header() string {
 
 func (m HistoryModel) footer() string {
 	var b strings.Builder
-	if m.err != "" && !m.loading && (m.tab == historyTabGenerations || m.preview != nil) {
+	if m.err != "" && !m.loading && m.tab == historyTabGenerations {
 		b.WriteString("\n")
 		b.WriteString(styleFail.Render("error: " + m.err))
 		b.WriteString("\n")
 	}
 	b.WriteString("\n")
 	switch {
-	case m.planning:
-		b.WriteString(styleMuted.Render("planning rollback… · esc cancel"))
-	case m.preview != nil:
-		b.WriteString(styleSummary.Render(planSummaryText(m.preview.plan)))
-		b.WriteString("\n")
-		b.WriteString(styleSummary.Render(fmt.Sprintf("Roll back to generation %s? (%d action(s))", m.preview.id, len(m.preview.plan.Actions))))
-		b.WriteString("\n")
-		b.WriteString(styleMuted.Render("Packages are reconciled to that generation's list; pourover.lua is not changed."))
-		b.WriteString("\n")
-		b.WriteString(styleMuted.Render("y roll back · n/esc cancel · ↑/↓ scroll"))
 	case m.detail:
 		b.WriteString(styleMuted.Render("↑/↓ scroll · esc back · q quit"))
 	case m.tab == historyTabGenerations:
+		b.WriteString(styleMuted.Render(generationsLegend))
+		b.WriteString("\n")
 		b.WriteString(styleMuted.Render("↑/↓ · R roll back · tab applies · r refresh · esc back · q quit"))
 	default:
 		b.WriteString(styleMuted.Render("↑/↓ or j/k · enter detail · tab generations · r refresh · esc back · q quit"))
@@ -372,8 +276,6 @@ func (m HistoryModel) View() string {
 	b.WriteString(m.header())
 	rows := m.bodyRows()
 	switch {
-	case m.preview != nil:
-		b.WriteString(renderWindow(m.previewLines(), m.pTop, rows, m.width))
 	case m.detail && len(m.entries) > 0:
 		b.WriteString(renderWindow(m.detailLines(), m.dTop, rows, m.width))
 	case m.loading:
@@ -415,33 +317,14 @@ func (m HistoryModel) renderGenerations(rows int) string {
 	}
 	lines := make([]string, len(m.gens))
 	for i, g := range m.gens {
-		text := fmt.Sprintf("%s  %s — %d formulae, %d casks, %d taps, %d mas, %d files",
-			g.ID, g.CreatedAt, g.Formulae, g.Casks, g.Taps, g.Mas, g.Files)
+		text := fmt.Sprintf("%s %s  %s — %d formulae, %d casks, %d taps, %d mas, %d files",
+			generationMark(g), g.ID, g.CreatedAt, g.Formulae, g.Casks, g.Taps, g.Mas, g.Files)
 		if g.Current {
 			text += " (current)"
 		}
 		lines[i] = cursorLine(i == m.genCur, text)
 	}
 	return renderWindow(lines, ensureVisible(m.genTop, m.genCur, len(lines), rows), rows, m.width)
-}
-
-func (m HistoryModel) previewLines() []string {
-	p := m.preview
-	if p == nil {
-		return nil
-	}
-	lines := []string{styleMuted.Render(fmt.Sprintf("generation %s (created %s)", p.id, p.created)), ""}
-	if len(p.plan.Actions) == 0 {
-		lines = append(lines, styleSuccess.Render("no changes: live state already matches this generation."))
-	}
-	for _, a := range p.plan.Actions {
-		line := strings.TrimSuffix(plan.RenderText(plan.Plan{Actions: []plan.Action{a}}), "\n")
-		lines = append(lines, ui.PlanActionStyle(a).Render(line))
-	}
-	for _, n := range p.notes {
-		lines = append(lines, styleWarning.Render(n))
-	}
-	return lines
 }
 
 func (m HistoryModel) detailLines() []string {
@@ -460,6 +343,10 @@ func (m HistoryModel) detailLines() []string {
 		lines = append(lines, styleSuccess.Render(statusLine))
 	} else {
 		lines = append(lines, styleFail.Render(statusLine))
+	}
+	lines = append(lines, "kind: "+historyKind(e))
+	if e.GenerationID != "" {
+		lines = append(lines, "generation: "+e.GenerationID)
 	}
 	lines = append(lines, fmt.Sprintf("actions: %d", e.ActionCount))
 	if e.ManifestHash != "" {
@@ -484,5 +371,33 @@ func formatHistorySummary(e state.HistoryEntry) string {
 	if !e.Success {
 		status = "FAIL"
 	}
-	return fmt.Sprintf("[%s] %s — %d action(s)", status, e.Timestamp, e.ActionCount)
+	line := fmt.Sprintf("[%s] %s  %-8s %d action(s)", status, e.Timestamp, historyKind(e), e.ActionCount)
+	if e.GenerationID != "" {
+		line += "  gen " + e.GenerationID
+	}
+	return line
+}
+
+// historyKind is the record's command (apply when unset, as in older records).
+func historyKind(e state.HistoryEntry) string {
+	if e.Kind == "" {
+		return string(state.HistoryKindApply)
+	}
+	return string(e.Kind)
+}
+
+// generationsLegend explains the marks in the generations list (as
+// pourover generations list does).
+const generationsLegend = "* current · - never applied successfully (built only, or its apply failed)"
+
+// generationMark is "*" for the current generation, "-" for one no
+// successful run activated, else " ".
+func generationMark(g engine.GenerationInfo) string {
+	switch {
+	case g.Current:
+		return "*"
+	case !g.Activated:
+		return "-"
+	}
+	return " "
 }

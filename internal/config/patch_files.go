@@ -8,17 +8,32 @@ import (
 
 // PatchFilesLinksFile replaces files.links in pourover.lua and validates the result.
 func PatchFilesLinksFile(path string, links []FileLink) error {
-	src, err := os.ReadFile(path)
+	out, err := PrepareFilesLinksPatch(path, links)
 	if err != nil {
 		return err
+	}
+	return writeFileAtomic(path, out)
+}
+
+// PrepareFilesLinksPatch returns pourover.lua at path with files.links
+// replaced by links, after checking that the patched source loads and decodes
+// to exactly links. It does not write; callers that must stage other changes
+// first (import) write the result with WriteFileAtomic once those succeed.
+func PrepareFilesLinksPatch(path string, links []FileLink) ([]byte, error) {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
 	out, err := PatchFilesLinks(string(src), links)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return writePatchedConfig(path, []byte(out), func(m Manifest) error {
+	if err := checkPatchedConfig(path, []byte(out), func(m Manifest) error {
 		return verifyLinks(m.Files.Links, links)
-	})
+	}); err != nil {
+		return nil, err
+	}
+	return []byte(out), nil
 }
 
 // verifyLinks reports an error unless got is exactly want (same entries in the

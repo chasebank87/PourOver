@@ -57,6 +57,7 @@ func Run(args []string) int {
 	}()
 
 	root := NewRootCommand()
+	setupCompletionCmd(root)
 	root.SetArgs(args)
 	return exitCode(ctx, root.ExecuteContext(ctx))
 }
@@ -71,7 +72,7 @@ func exitCode(ctx context.Context, err error) int {
 		return codeErr.Code
 	}
 	if ctx.Err() != nil {
-		ui.Errorf(os.Stderr, fmt.Errorf("interrupted: %w", err))
+		ui.Errorf(os.Stderr, interruptedErr(err))
 		return ExitInterrupted
 	}
 	ui.Errorf(os.Stderr, err)
@@ -79,6 +80,15 @@ func exitCode(ctx context.Context, err error) int {
 		return ExitInvalidUsage
 	}
 	return ExitFailure
+}
+
+// interruptedErr labels err as an interruption unless it already says so
+// (engine errors read "apply interrupted before <phase>: ...").
+func interruptedErr(err error) error {
+	if strings.Contains(err.Error(), "interrupted") {
+		return err
+	}
+	return fmt.Errorf("interrupted: %w", err)
 }
 
 func isInteractive() bool {
@@ -170,6 +180,28 @@ dotfiles from ~/.pourover via an activation generation: pourover apply.`,
 	)
 	markUsageErrors(cmd)
 	return cmd
+}
+
+// setupCompletionCmd adds cobra's completion command now (cobra otherwise
+// adds it lazily inside Execute) so an unknown shell (pourover completion
+// foo) is a usage error (exit 2) like other group commands. Only Run calls
+// it: cobra's shell commands write to the root's output as set when they are
+// added, so roots that tests redirect with SetOut keep the lazy command.
+func setupCompletionCmd(root *cobra.Command) {
+	root.InitDefaultCompletionCmd()
+	for _, c := range root.Commands() {
+		if c.Name() != "completion" {
+			continue
+		}
+		c.Args = cobra.ArbitraryArgs
+		c.RunE = func(cmd *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				return commands.NewUsageError(fmt.Errorf("unknown command %q for %q", args[0], cmd.CommandPath()))
+			}
+			return cmd.Help()
+		}
+		markUsageErrors(c)
+	}
 }
 
 // launchTUI starts the TUI; tests replace it.

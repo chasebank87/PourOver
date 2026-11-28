@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -178,5 +179,197 @@ func TestImport_FilesLeaveLiveTreeUntouched(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cfgDir, "config", "nvim", ".git")); !os.IsNotExist(err) {
 		t.Fatalf("config copy has .git, err=%v", err)
+	}
+}
+
+// importFixture sets up a temp home with ~/.zshrc and a config dir whose
+// config/home/zshrc holds an older copy.
+func importFixture(t *testing.T, root string) (home, cfgDir, configPath, srcPath string) {
+	t.Helper()
+	home = t.TempDir()
+	cfgDir = filepath.Join(home, ".pourover")
+	configPath = writeImportConfig(t, cfgDir, "return { formulae = { \"git\" }, casks = {} }\n")
+	if root != "" {
+		if err := os.WriteFile(configPath, []byte(root), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("# live\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srcPath = filepath.Join(cfgDir, "config", "home", "zshrc")
+	if err := os.MkdirAll(filepath.Dir(srcPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcPath, []byte("# previous\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return home, cfgDir, configPath, srcPath
+}
+
+func snapshotDir(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, p)
+		if info.IsDir() {
+			out[rel+"/"] = ""
+			return nil
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		out[rel] = string(data)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func assertDirUnchanged(t *testing.T, dir string, before map[string]string) {
+	t.Helper()
+	after := snapshotDir(t, dir)
+	for k, v := range before {
+		if got, ok := after[k]; !ok || got != v {
+			t.Errorf("%s changed: %q -> %q (present=%v)", k, v, got, ok)
+		}
+	}
+	for k := range after {
+		if _, ok := before[k]; !ok {
+			t.Errorf("unexpected new entry %s", k)
+		}
+	}
+}
+
+func TestImport_PatchFailureKeepsPreviousSources(t *testing.T) {
+	cases := map[string]struct {
+		root, want string
+		module     bool
+	}{
+		"not inline": {
+			root:   "local packages = require(\"packages\")\nreturn {\n  packages = packages,\n  files = require(\"files\"),\n}\n",
+			want:   "files is not an inline table in pourover.lua; edit it by hand",
+			module: true,
+		},
+		"verify": {
+			root: "local packages = require(\"packages\")\nlocal cfg = { packages = packages, files = { links = {} } }\ncfg.files.links = {}\nreturn cfg\n",
+			want: "did not take effect",
+		},
+	}
+	for name, tc := range cases {
+		for _, force := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/force=%v", name, force), func(t *testing.T) {
+				home, cfgDir, configPath, srcPath := importFixture(t, tc.root)
+				if tc.module {
+					if err := os.WriteFile(filepath.Join(cfgDir, "files.lua"), []byte("return { links = {} }\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// A brand-new source must not be left behind either.
+				if err := os.MkdirAll(filepath.Join(home, ".config", "nvim"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(home, ".config", "nvim", "init.lua"), []byte("-- nvim\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if !force {
+					// Without --force a differing zshrc is skipped, so make it
+					// identical to reach the patch with a new nvim source.
+					if err := os.WriteFile(srcPath, []byte("# live\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before := snapshotDir(t, cfgDir)
+
+				_, err := Import(context.Background(), &stubBrewRunner{formulae: "git\nripgrep\n"}, ImportOptions{
+					ConfigDir:   cfgDir,
+					ConfigPath:  configPath,
+					Packages:    true,
+					Files:       true,
+					Force:       force,
+					Home:        home,
+					FileTargets: []string{"~/.zshrc", "~/.config/nvim"},
+					MasRunner:   &stubMasRunner{err: &exec.Error{Name: "mas", Err: exec.ErrNotFound}},
+				})
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("err = %v, want %q", err, tc.want)
+				}
+				assertDirUnchanged(t, cfgDir, before)
+			})
+		}
+	}
+}
+
+func TestImport_NoForceSkipsDifferingSource(t *testing.T) {
+	home, cfgDir, configPath, srcPath := importFixture(t, "")
+	for _, dry := range []bool{true, false} {
+		result, err := Import(context.Background(), nil, ImportOptions{
+			ConfigDir:   cfgDir,
+			ConfigPath:  configPath,
+			Files:       true,
+			DryRun:      dry,
+			Home:        home,
+			FileTargets: []string{"~/.zshrc"},
+		})
+		if err != nil {
+			t.Fatalf("dry=%v: %v", dry, err)
+		}
+		if len(result.FileLines) != 1 || !strings.Contains(result.FileLines[0].Note, "use --force to replace") {
+			t.Fatalf("dry=%v lines = %+v", dry, result.FileLines)
+		}
+		if len(result.AddedLinks) != 0 || result.WroteRoot {
+			t.Fatalf("dry=%v declared a skipped source: %+v wrote=%v", dry, result.AddedLinks, result.WroteRoot)
+		}
+	}
+	if data, _ := os.ReadFile(srcPath); string(data) != "# previous\n" {
+		t.Fatalf("source overwritten: %q", data)
+	}
+	m, err := config.LoadManifest(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Files.Links) != 0 {
+		t.Fatalf("links = %+v", m.Files.Links)
+	}
+
+	// --force replaces it.
+	if _, err := Import(context.Background(), nil, ImportOptions{
+		ConfigDir: cfgDir, ConfigPath: configPath, Files: true, Force: true,
+		Home: home, FileTargets: []string{"~/.zshrc"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(srcPath); string(data) != "# live\n" {
+		t.Fatalf("source after --force = %q", data)
+	}
+}
+
+func TestImport_NoForceDeclaresIdenticalSource(t *testing.T) {
+	home, cfgDir, configPath, srcPath := importFixture(t, "")
+	if err := os.WriteFile(srcPath, []byte("# live\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Import(context.Background(), nil, ImportOptions{
+		ConfigDir: cfgDir, ConfigPath: configPath, Files: true,
+		Home: home, FileTargets: []string{"~/.zshrc"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.AddedLinks) != 1 || result.AddedLinks[0].Target != "~/.zshrc" {
+		t.Fatalf("AddedLinks = %+v", result.AddedLinks)
+	}
+	m, err := config.LoadManifest(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Files.Links) != 1 || m.Files.Links[0].Source != "config/home/zshrc" {
+		t.Fatalf("links = %+v", m.Files.Links)
 	}
 }

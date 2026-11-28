@@ -11,6 +11,16 @@ import (
 // intended setting, then atomically replaces path with it. On any failure the
 // original file is left untouched.
 func writePatchedConfig(path string, patched []byte, verify func(Manifest) error) error {
+	if err := checkPatchedConfig(path, patched, verify); err != nil {
+		return err
+	}
+	return writeFileAtomic(path, patched)
+}
+
+// checkPatchedConfig evaluates patched Lua source as if it were the file at
+// path and checks with verify (when non-nil) that the decoded manifest holds
+// the intended setting. It never writes.
+func checkPatchedConfig(path string, patched []byte, verify func(Manifest) error) error {
 	res, err := loadSource(path, patched, LoadOptions{})
 	if err != nil {
 		return fmt.Errorf("patched config invalid (left %s unchanged): %w", filepath.Base(path), err)
@@ -20,7 +30,7 @@ func writePatchedConfig(path string, patched []byte, verify func(Manifest) error
 			return fmt.Errorf("patch did not take effect (left %s unchanged; edit it by hand): %w", filepath.Base(path), err)
 		}
 	}
-	return writeFileAtomic(path, patched)
+	return nil
 }
 
 // WriteFileAtomic writes data to a temp file in path's directory, fsyncs it,

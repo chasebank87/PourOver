@@ -305,8 +305,9 @@ func ensureRealDirs(base, rel string) (bool, error) {
 	return true, nil
 }
 
-// copyTree copies src to dst (which must not exist), preserving permission
-// bits. Symlinks are recreated, not followed.
+// copyTree copies src to dst (which must not exist), preserving the exact
+// mode, modification time and extended attributes of every entry (see
+// finishCopy). Symlinks are recreated, not followed.
 func copyTree(src, dst string) error {
 	info, err := os.Lstat(src)
 	if err != nil {
@@ -318,7 +319,10 @@ func copyTree(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		return os.Symlink(link, dst)
+		if err := os.Symlink(link, dst); err != nil {
+			return err
+		}
+		return finishCopy(src, dst, info)
 	case info.IsDir():
 		if err := os.Mkdir(dst, 0o700); err != nil {
 			return err
@@ -332,15 +336,16 @@ func copyTree(src, dst string) error {
 				return err
 			}
 		}
-		return os.Chmod(dst, info.Mode().Perm())
+		// After the entries: writing them changes dst's mtime.
+		return finishCopy(src, dst, info)
 	case info.Mode().IsRegular():
-		return copyRegularFile(src, dst, info.Mode().Perm())
+		return copyRegularFile(src, dst, info)
 	default:
 		return fmt.Errorf("%s: unsupported file type %s", src, info.Mode().Type())
 	}
 }
 
-func copyRegularFile(src, dst string, perm os.FileMode) error {
+func copyRegularFile(src, dst string, info os.FileInfo) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -357,7 +362,7 @@ func copyRegularFile(src, dst string, perm os.FileMode) error {
 	if err := out.Close(); err != nil {
 		return err
 	}
-	return os.Chmod(dst, perm)
+	return finishCopy(src, dst, info)
 }
 
 func resolveLinkSource(source, configDir string) (string, error) {

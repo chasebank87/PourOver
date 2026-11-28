@@ -111,6 +111,15 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 
 	links := existingLinks
 	filesChanged := false
+	// Nothing is written until every file copy is staged and the patched
+	// pourover.lua has been verified; see commitImport.
+	var packagesBody []byte
+	var staged []*configimport.StagedFile
+	defer func() {
+		for _, st := range staged {
+			st.Cleanup()
+		}
+	}()
 
 	if opts.Packages {
 		if runner == nil {
@@ -147,12 +156,7 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 		}
 
 		pkgPath := filepath.Join(opts.ConfigDir, "packages.lua")
-		body := configimport.FormatPackagesLuaFullWithAutoUpdate(taps, formulae, casks, masForFormat, existingAuto)
-		if !opts.DryRun {
-			if err := config.WriteFileAtomic(pkgPath, []byte(body)); err != nil {
-				return ImportResult{}, fmt.Errorf("write %s: %w", pkgPath, err)
-			}
-		}
+		packagesBody = []byte(configimport.FormatPackagesLuaFullWithAutoUpdate(taps, formulae, casks, masForFormat, existingAuto))
 		result.PackagesDone = true
 		result.PackagesPath = pkgPath
 		result.Taps = configimport.TapSpecNames(taps)
@@ -214,12 +218,17 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 
 		for _, c := range chosen {
 			line := ImportFileLine{TargetDecl: c.TargetDecl, RelSource: c.RelSource}
+			var outcome configimport.ImportOutcome
 			if opts.DryRun {
-				lines = append(lines, line)
-				imported = append(imported, config.FileLink{Source: c.RelSource, Target: c.TargetDecl})
-				continue
+				outcome, err = configimport.PreviewImportFile(opts.ConfigDir, c, opts.Force)
+			} else {
+				var st *configimport.StagedFile
+				st, err = configimport.StageImportFile(opts.ConfigDir, c, opts.Force)
+				if st != nil {
+					staged = append(staged, st)
+					outcome = st.Outcome
+				}
 			}
-			outcome, err := configimport.ImportFile(opts.ConfigDir, c)
 			if err != nil {
 				return ImportResult{}, fmt.Errorf("import %s: %w", c.TargetPath, err)
 			}
@@ -252,16 +261,72 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 		filesChanged = len(imported) > 0 || (opts.Force && opts.FilesAll && len(opts.FileTargets) == 0 && opts.FileSelect == nil)
 	}
 
+	var rootBody []byte
 	if filesChanged {
 		result.WroteRoot = true
 		if !opts.DryRun {
-			if err := config.PatchFilesLinksFile(opts.ConfigPath, links); err != nil {
+			var err error
+			rootBody, err = config.PrepareFilesLinksPatch(opts.ConfigPath, links)
+			if err != nil {
 				return ImportResult{}, err
 			}
 		}
 	}
 
+	if !opts.DryRun {
+		if err := commitImport(opts, packagesBody, staged, rootBody); err != nil {
+			return ImportResult{}, err
+		}
+	}
 	return result, nil
+}
+
+// commitImport writes packages.lua (when packagesBody is non-nil), moves the
+// staged file copies into the config dir, and writes the verified root config
+// (when rootBody is non-nil). If any step fails, the steps already done are
+// undone so the config dir is left as it was.
+func commitImport(opts ImportOptions, packagesBody []byte, staged []*configimport.StagedFile, rootBody []byte) (err error) {
+	var undo []func() error
+	defer func() {
+		if err == nil {
+			return
+		}
+		for i := len(undo) - 1; i >= 0; i-- {
+			if uerr := undo[i](); uerr != nil {
+				err = fmt.Errorf("%w; rollback: %v", err, uerr)
+			}
+		}
+	}()
+
+	if packagesBody != nil {
+		pkgPath := filepath.Join(opts.ConfigDir, "packages.lua")
+		prev, readErr := os.ReadFile(pkgPath)
+		hadPrev := readErr == nil
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return fmt.Errorf("read %s: %w", pkgPath, readErr)
+		}
+		if err := config.WriteFileAtomic(pkgPath, packagesBody); err != nil {
+			return fmt.Errorf("write %s: %w", pkgPath, err)
+		}
+		undo = append(undo, func() error {
+			if hadPrev {
+				return config.WriteFileAtomic(pkgPath, prev)
+			}
+			return os.Remove(pkgPath)
+		})
+	}
+	for _, st := range staged {
+		if err := st.Install(); err != nil {
+			return fmt.Errorf("import %s: %w", st.Outcome.Link.Source, err)
+		}
+		undo = append(undo, st.Revert)
+	}
+	if rootBody != nil {
+		if err := config.WriteFileAtomic(opts.ConfigPath, rootBody); err != nil {
+			return fmt.Errorf("write %s: %w", opts.ConfigPath, err)
+		}
+	}
+	return nil
 }
 
 func selectFileCandidates(opts ImportOptions, selectable []configimport.FileCandidate) ([]configimport.FileCandidate, error) {

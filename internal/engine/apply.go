@@ -149,7 +149,9 @@ func Apply(ctx context.Context, runner discovery.Runner, p plan.Plan, opts Apply
 	interrupted := false
 	for _, ph := range phases {
 		if err := ctx.Err(); err != nil {
-			errs = append(errs, fmt.Errorf("apply interrupted before %s: %w", ph.name, err))
+			// The phase that saw the cancel may have returned a bare
+			// "context canceled"; this line says it once.
+			errs = append(dropCtxErrs(errs, err), fmt.Errorf("apply interrupted before %s: %w", ph.name, err))
 			interrupted = true
 			break
 		}
@@ -217,6 +219,24 @@ func countPackageRemoves(p plan.Plan) int {
 }
 
 // errorsIsCtx reports whether some error in errs already wraps ctxErr.
+// dropCtxErrs flattens joined phase errors and drops the ones that are only
+// ctxErr's message (e.g. "context canceled"), keeping real failures.
+func dropCtxErrs(errs []error, ctxErr error) []error {
+	var out []error
+	for _, e := range errs {
+		parts := []error{e}
+		if j, ok := e.(interface{ Unwrap() []error }); ok {
+			parts = j.Unwrap()
+		}
+		for _, p := range parts {
+			if p != nil && p.Error() != ctxErr.Error() {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
 func errorsIsCtx(errs []error, ctxErr error) bool {
 	for _, e := range errs {
 		if errors.Is(e, ctxErr) {

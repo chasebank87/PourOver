@@ -124,6 +124,11 @@ func ensureNestedTable(src string, path []string) (string, error) {
 			curStart, curEnd = bodyStart, bodyEnd
 			continue
 		}
+		if _, _, assigned := findAssign(src, curStart, curEnd, key); assigned {
+			// e.g. files = require("files"): inserting a second key would
+			// shadow or duplicate it, and the patch cannot see inside it.
+			return "", notInlineTableError(prefix)
+		}
 		insert := formatNestedInsert(prefix[len(prefix)-1:], 1)
 		// Insert before the closing brace of the current table.
 		grown := insertField(src, curStart, curEnd, insert)
@@ -223,14 +228,24 @@ func locateTable(src string, tablePath []string) (start, end int, err error) {
 		return 0, 0, err
 	}
 	start, end = rootStart, rootEnd
-	for _, key := range tablePath {
+	for i, key := range tablePath {
 		bodyStart, bodyEnd, ok := findTableField(src, start, end, key)
 		if !ok {
+			if _, _, assigned := findAssign(src, start, end, key); assigned {
+				return 0, 0, notInlineTableError(tablePath[:i+1])
+			}
 			return 0, 0, fmt.Errorf("missing table %s", strings.Join(tablePath, "."))
 		}
 		start, end = bodyStart, bodyEnd
 	}
 	return start, end, nil
+}
+
+// notInlineTableError reports a table path whose value is not a table
+// constructor in the root config (a require, a local, a function call), which
+// the text patcher cannot edit.
+func notInlineTableError(tablePath []string) error {
+	return fmt.Errorf("%s is not an inline table in pourover.lua; edit it by hand", strings.Join(tablePath, "."))
 }
 
 // findReturnTable locates the body of the manifest table: the chunk's own

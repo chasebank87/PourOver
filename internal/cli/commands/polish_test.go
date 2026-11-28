@@ -199,8 +199,15 @@ func TestHistoryAndGenerationsOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 3 || !strings.HasPrefix(lines[0], "* g2") || !strings.HasPrefix(lines[1], "  g1") || !strings.HasPrefix(lines[2], "- g0") {
+	if len(lines) != 4 || !strings.HasPrefix(lines[0], "* g2") || !strings.HasPrefix(lines[1], "  g1") || !strings.HasPrefix(lines[2], "- g0") || lines[3] != generationsLegend {
 		t.Fatalf("generations text = %q", out.String())
+	}
+	out.Reset()
+	if err := printGenerations(&out, gens[1:2], false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), generationsLegend) {
+		t.Fatalf("legend printed without markers: %q", out.String())
 	}
 	out.Reset()
 	if err := printGenerations(&out, nil, true); err != nil {

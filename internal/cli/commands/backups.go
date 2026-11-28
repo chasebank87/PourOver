@@ -2,8 +2,11 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -240,22 +243,44 @@ func backupsPruneOptions(keepSet bool, keep int, olderThan string) (engine.FileB
 	return opts, nil
 }
 
+// durationSyntax matches what time.ParseDuration accepts (unsigned).
+var durationSyntax = regexp.MustCompile(`^(([0-9]+(\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+$`)
+
 // parseAge parses a duration with optional d (days) and w (weeks) units:
-// "90d", "2w", "36h", "1h30m".
+// "90d", "2w", "36h", "1h30m". NaN, infinite, negative and out-of-range
+// values are rejected.
 func parseAge(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
 	for suffix, unit := range map[string]time.Duration{"d": 24 * time.Hour, "w": 7 * 24 * time.Hour} {
 		if n, ok := strings.CutSuffix(s, suffix); ok {
 			v, err := strconv.ParseFloat(n, 64)
-			if err != nil || v < 0 {
-				return 0, fmt.Errorf("invalid duration %q", s)
+			switch {
+			case err != nil && !errors.Is(err, strconv.ErrRange), math.IsNaN(v), err == nil && math.IsInf(v, 0):
+				// Not a number, or a literal NaN/Inf.
+				return 0, fmt.Errorf("invalid duration %q (use e.g. 90d, 2w, 12h)", s)
+			case v < 0:
+				return 0, fmt.Errorf("invalid duration %q: must not be negative", s)
+			case err != nil, v*float64(unit) >= math.MaxInt64: // ErrRange is ±Inf
+				// float64(math.MaxInt64) rounds up to 2^63, one past the
+				// largest Duration, so >= rejects every overflow.
+				return 0, fmt.Errorf("invalid duration %q: too large (max %dd)", s, int64(math.MaxInt64)/int64(24*time.Hour))
 			}
 			return time.Duration(v * float64(unit)), nil
 		}
 	}
+	if strings.HasPrefix(s, "-") {
+		return 0, fmt.Errorf("invalid duration %q: must not be negative", s)
+	}
 	d, err := time.ParseDuration(s)
-	if err != nil || d < 0 {
+	if err != nil {
+		if durationSyntax.MatchString(s) {
+			// Well formed, so time.ParseDuration failed on overflow.
+			return 0, fmt.Errorf("invalid duration %q: too large (max %dd)", s, int64(math.MaxInt64)/int64(24*time.Hour))
+		}
 		return 0, fmt.Errorf("invalid duration %q (use e.g. 90d, 2w, 12h)", s)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("invalid duration %q: must not be negative", s)
 	}
 	return d, nil
 }

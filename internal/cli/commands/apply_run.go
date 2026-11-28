@@ -93,9 +93,11 @@ func runApply(cmd *cobra.Command, flags applyFlags) error {
 	printConfigWarnings(cmd.ErrOrStderr(), res.Warnings)
 
 	if flags.dryRun {
-		return printPlan(cmd, newPlanView(res, stateDir, filepath.Dir(configPath), flags.diff), asJSON)
+		v := newPlanView(res, stateDir, filepath.Dir(configPath), flags.diff)
+		v.Title = "apply (dry run)"
+		return printPlan(cmd, v, asJSON)
 	}
-	res, optedIn, err := resolveDeferredRemoves(cmd, res, flags.autoYes)
+	res, optedIn, err := resolveDeferredRemoves(cmd, stateDir, res, flags.autoYes)
 	if err != nil {
 		return err
 	}
@@ -124,25 +126,49 @@ var stdinInteractive = func(cmd *cobra.Command) bool {
 }
 
 // resolveDeferredRemoves handles removes the plan held back. On an
-// interactive terminal (not --yes, not the first apply) it asks once whether
-// to remove them now; a yes moves them into the plan (optedIn, saved in
-// lock.json by finalize). Otherwise it lists them with how to remove them.
-// A Ctrl-C at the prompt is returned as the context error.
-func resolveDeferredRemoves(cmd *cobra.Command, res engine.PlanResult, autoYes bool) (engine.PlanResult, bool, error) {
+// interactive terminal (not --yes, not the first apply, not a set the user
+// already declined) it asks once whether to remove them now; a yes moves
+// them into the plan (optedIn, saved in lock.json by finalize) and a no is
+// saved in stateDir's lock.json so the same set is not asked about again.
+// Otherwise it lists them with how to remove them. A Ctrl-C at the prompt is
+// returned as the context error.
+func resolveDeferredRemoves(cmd *cobra.Command, stateDir string, res engine.PlanResult, autoYes bool) (engine.PlanResult, bool, error) {
 	if len(res.DeferredRemoves) == 0 {
 		return res, false, nil
 	}
 	errOut := cmd.ErrOrStderr()
-	if !autoYes && engine.CanOptInDeferredRemoves(res) && stdinInteractive(cmd) {
-		if exec.ConfirmYesContext(cmd.Context(), exec.SharedReader(cmd.InOrStdin()), errOut, engine.DeferredRemovesPrompt(res.DeferredRemoves)) {
-			return engine.IncludeDeferredRemoves(res), true, nil
-		}
-		if err := cmd.Context().Err(); err != nil {
-			return res, false, err
-		}
+	optedIn, err := askDeferredRemoves(cmd, stateDir, res, autoYes)
+	if err != nil {
+		return res, false, err
+	}
+	if optedIn {
+		return engine.IncludeDeferredRemoves(res), true, nil
 	}
 	printDeferredRemoves(errOut, res)
 	return res, false, nil
+}
+
+// askDeferredRemoves asks the one-time removal opt-in when it may be asked
+// (see engine.CanOptInDeferredRemoves) and reports a yes. A no is recorded in
+// stateDir's lock.json (engine.DeclineDeferredRemoves); failing to record it
+// is a warning. A Ctrl-C at the prompt is returned as the context error.
+func askDeferredRemoves(cmd *cobra.Command, stateDir string, res engine.PlanResult, autoYes bool) (bool, error) {
+	if autoYes || !engine.CanOptInDeferredRemoves(res) || !stdinInteractive(cmd) {
+		return false, nil
+	}
+	errOut := cmd.ErrOrStderr()
+	if exec.ConfirmYesContext(cmd.Context(), exec.SharedReader(cmd.InOrStdin()), errOut, engine.DeferredRemovesPrompt(res.DeferredRemoves)) {
+		return true, nil
+	}
+	if err := cmd.Context().Err(); err != nil {
+		return false, err
+	}
+	if stateDir != "" {
+		if err := engine.DeclineDeferredRemoves(stateDir, res); err != nil {
+			ui.Warnf(errOut, "warning: could not save your answer: %v", err)
+		}
+	}
+	return false, nil
 }
 
 // printDeferredRemoves tells the user which removes were held back and how
@@ -157,8 +183,8 @@ func printDeferredRemoves(w io.Writer, res engine.PlanResult) {
 	} else {
 		ui.Warnf(w, "%d removal(s) of undeclared packages held back. Run with --prune to remove them (the opt-in is saved for later applies).", n)
 	}
-	for _, line := range deferredLines(res.DeferredRemoves) {
-		fmt.Fprintf(w, "  %s\n", line)
+	for _, line := range heldBackLines(res.DeferredRemoves) {
+		fmt.Fprintln(w, line)
 	}
 }
 
@@ -190,6 +216,10 @@ func executeApply(cmd *cobra.Command, runner discovery.Runner, p plan.Plan, opts
 func runApplyActions(cmd *cobra.Command, runner discovery.Runner, p plan.Plan, opts applyOptions) (engine.ApplyResult, error) {
 	out := cmd.ErrOrStderr()
 	if len(p.Actions) == 0 {
+		if opts.planShown {
+			// The plan above already said "No changes." (rollback).
+			return engine.ApplyResult{Plan: p}, nil
+		}
 		if ui.Enabled(out, opts.quiet) {
 			ui.Header(out, "apply")
 			ui.Mutedf(out, "☕ No changes.")

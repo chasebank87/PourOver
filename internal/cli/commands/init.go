@@ -1,6 +1,8 @@
 package commands
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/chasebank87/PourOver/internal/paths"
@@ -43,9 +45,16 @@ func runInit(cmd *cobra.Command, force bool) error {
 		}
 	}
 
+	if !force {
+		// Checked here (scaffold checks again) so the message shows ~/...
+		rootPath := filepath.Join(cfgDir, paths.ConfigFileName)
+		if _, err := os.Stat(rootPath); err == nil {
+			return fmt.Errorf("config already exists at %s (use --force to overwrite)", paths.DisplayHome(rootPath))
+		}
+	}
 	if err := scaffold.InitConfigDir(cfgDir, force); err != nil {
 		return err
 	}
-	ui.Successf(cmd.OutOrStdout(), "☕ Initialized PourOver config in %s", cfgDir)
+	ui.Successf(cmd.OutOrStdout(), "☕ Initialized PourOver config in %s", paths.DisplayHome(cfgDir))
 	return nil
 }

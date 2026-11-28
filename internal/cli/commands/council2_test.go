@@ -124,7 +124,7 @@ func TestResolveDeferredRemoves(t *testing.T) {
 	stubInteractive(t, true)
 
 	cmd, _, errOut := bufferedCmd("y\n")
-	res, optedIn, err := resolveDeferredRemoves(cmd, heldBackResult(false), false)
+	res, optedIn, err := resolveDeferredRemoves(cmd, "", heldBackResult(false), false)
 	if err != nil || !optedIn || len(res.DeferredRemoves) != 0 || len(plan.ActionNames(res.Plan, plan.ActionFormulaRemove)) != 1 {
 		t.Fatalf("yes: optedIn=%v res=%+v err=%v", optedIn, res, err)
 	}
@@ -133,24 +133,24 @@ func TestResolveDeferredRemoves(t *testing.T) {
 	}
 
 	cmd, _, errOut = bufferedCmd("n\n")
-	res, optedIn, err = resolveDeferredRemoves(cmd, heldBackResult(false), false)
-	if err != nil || optedIn || len(res.DeferredRemoves) != 1 || !strings.Contains(errOut.String(), "run with --prune") {
+	res, optedIn, err = resolveDeferredRemoves(cmd, "", heldBackResult(false), false)
+	if err != nil || optedIn || len(res.DeferredRemoves) != 1 || !strings.Contains(errOut.String(), "Run with --prune") {
 		t.Fatalf("no: optedIn=%v deferred=%v err=%v out=%q", optedIn, res.DeferredRemoves, err, errOut.String())
 	}
 
 	// --yes never opts in: it lists what is held back.
 	cmd, _, errOut = bufferedCmd("y\n")
-	res, optedIn, err = resolveDeferredRemoves(cmd, heldBackResult(false), true)
+	res, optedIn, err = resolveDeferredRemoves(cmd, "", heldBackResult(false), true)
 	if err != nil || optedIn || len(res.DeferredRemoves) != 1 {
 		t.Fatalf("--yes: optedIn=%v err=%v", optedIn, err)
 	}
-	if got := errOut.String(); strings.Contains(got, "Remove installed packages") || !strings.Contains(got, "would remove formula wget") {
+	if got := errOut.String(); strings.Contains(got, "Remove installed packages") || !strings.Contains(got, "  remove formula wget\n") || strings.Contains(got, "would remove") {
 		t.Fatalf("--yes output = %q", got)
 	}
 
 	// The first apply is never asked.
 	cmd, _, errOut = bufferedCmd("y\n")
-	_, optedIn, _ = resolveDeferredRemoves(cmd, heldBackResult(true), false)
+	_, optedIn, _ = resolveDeferredRemoves(cmd, "", heldBackResult(true), false)
 	if optedIn || !strings.Contains(errOut.String(), "First apply") {
 		t.Fatalf("first apply: optedIn=%v out=%q", optedIn, errOut.String())
 	}
@@ -158,7 +158,7 @@ func TestResolveDeferredRemoves(t *testing.T) {
 	// Not a terminal: listed, not asked.
 	stubInteractive(t, false)
 	cmd, _, _ = bufferedCmd("y\n")
-	if _, optedIn, _ := resolveDeferredRemoves(cmd, heldBackResult(false), false); optedIn {
+	if _, optedIn, _ := resolveDeferredRemoves(cmd, "", heldBackResult(false), false); optedIn {
 		t.Fatal("non-interactive stdin opted in")
 	}
 }
@@ -169,7 +169,7 @@ func TestResolveDeferredRemoves_CancelAtPrompt(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	cmd.SetContext(ctx)
-	if _, _, err := resolveDeferredRemoves(cmd, heldBackResult(false), false); !errors.Is(err, context.Canceled) {
+	if _, _, err := resolveDeferredRemoves(cmd, "", heldBackResult(false), false); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }

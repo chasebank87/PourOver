@@ -99,6 +99,12 @@ func inspectFile(e FileEntry, roots []string) (FileStatus, error) {
 		st.Kind = FileStatusDiffer
 		return st, nil
 	}
+	if !info.Mode().IsRegular() {
+		// FIFO, socket or device: never read it (a FIFO would block), and
+		// treat it like a directory: replaced only under file_replace=backup.
+		st.Kind = FileStatusBlocked
+		return st, nil
+	}
 	// Nested path under a legacy directory symlink (e.g. ~/.config/nvim ->
 	// ~/.pourover/config/nvim): the bytes match the blob, but the path is
 	// still the live config tree.

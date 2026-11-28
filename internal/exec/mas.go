@@ -52,7 +52,7 @@ func RemoveMasApps(ctx context.Context, runner discovery.MasRunner, ids []string
 	}
 	args := append([]string{"uninstall"}, ids...)
 	if _, err := runner.Run(ctx, args...); err != nil {
-		return fmt.Errorf("mas uninstall %s: %w", strings.Join(ids, " "), err)
+		return wrapRunErr("mas uninstall "+strings.Join(ids, " "), err)
 	}
 	return nil
 }

@@ -263,7 +263,8 @@ func TestPersistApplyState_RecordsAppliedHashes(t *testing.T) {
 	home := t.TempDir()
 	target := filepath.Join(home, "zshrc")
 	other := filepath.Join(home, "other")
-	if err := os.WriteFile(target, []byte("applied\n"), 0o644); err != nil {
+	// Edited after the write, before finalize: the payload hash is recorded.
+	if err := os.WriteFile(target, []byte("edited during the run\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	prev := Lock{OwnedFiles: []string{other}, AppliedHashes: map[string]string{other: "other-hash"}}
@@ -271,7 +272,7 @@ func TestPersistApplyState_RecordsAppliedHashes(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := plan.Plan{Actions: []plan.Action{
-		{Type: plan.ActionManagedCopy, Name: target},
+		{Type: plan.ActionManagedCopy, Name: target, Value: generation.HashBytes([]byte("applied\n"))},
 		{Type: plan.ActionFormulaInstall, Name: "git"},
 	}}
 	owned := []string{other, target}

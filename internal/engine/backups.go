@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +32,10 @@ type FileBackupRecord struct {
 	CreatedAt time.Time `json:"created_at"` // when the backup was made
 	Size      int64     `json:"size"`       // bytes (total of regular files for a directory)
 	Dir       bool      `json:"dir,omitempty"`
+
+	// slotSeq is the slot's "-N" suffix (0 for none): it orders backups
+	// taken in the same instant.
+	slotSeq int
 }
 
 // FileBackupGroup is every backup of one target, newest first.
@@ -55,20 +59,22 @@ func fileBackupIndexPath(stateDir string) string {
 // backupSlotLayouts are the slot directory name formats (UTC).
 var backupSlotLayouts = []string{"20060102T150405.000000000Z", "20060102T150405Z"}
 
-func parseBackupSlot(name string) (time.Time, bool) {
+// parseBackupSlot parses a slot name: a stamp in one of backupSlotLayouts,
+// optionally followed by "-N" (N >= 1) when an earlier slot with the same
+// stamp was taken. seq is N, or 0 without a suffix.
+func parseBackupSlot(name string) (at time.Time, seq int, ok bool) {
 	stamp := name
 	if i := strings.LastIndex(name, "-"); i > 0 {
-		stamp = name[:i]
+		if n, err := strconv.Atoi(name[i+1:]); err == nil && n > 0 && name[i+1] != '+' {
+			stamp, seq = name[:i], n
+		}
 	}
 	for _, layout := range backupSlotLayouts {
-		if t, err := time.Parse(layout, name); err == nil {
-			return t, true
-		}
 		if t, err := time.Parse(layout, stamp); err == nil {
-			return t, true
+			return t, seq, true
 		}
 	}
-	return time.Time{}, false
+	return time.Time{}, 0, false
 }
 
 // RecordFileBackup adds b to the backups index so ListFileBackups knows the
@@ -170,7 +176,7 @@ func listFileBackupRecords(stateDir string) ([]FileBackupRecord, error) {
 		if !slot.IsDir() {
 			continue
 		}
-		slotTime, slotOK := parseBackupSlot(slot.Name())
+		slotTime, slotSeq, slotOK := parseBackupSlot(slot.Name())
 		slotDir := filepath.Join(root, slot.Name())
 		err := filepath.WalkDir(slotDir, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -184,7 +190,7 @@ func listFileBackupRecords(stateDir string) ([]FileBackupRecord, error) {
 			if !indexed && d.IsDir() {
 				return nil // intermediate dir of some backup
 			}
-			rec := FileBackupRecord{Path: p, Dir: d.IsDir()}
+			rec := FileBackupRecord{Path: p, Dir: d.IsDir(), slotSeq: slotSeq}
 			if indexed {
 				rec.Target = entry.Target
 				rec.CreatedAt = entry.CreatedAt
@@ -279,10 +285,16 @@ func ListFileBackups(stateDir, target string) ([]FileBackupGroup, error) {
 	return groups, nil
 }
 
+// sortBackupsNewestFirst orders backups by time, then by slot suffix (a
+// "-10" slot was taken after a "-2" slot with the same stamp), then by path
+// so the order is stable. Listing, prune and restore by target all use it.
 func sortBackupsNewestFirst(rs []FileBackupRecord) {
 	sort.SliceStable(rs, func(i, j int) bool {
 		if !rs[i].CreatedAt.Equal(rs[j].CreatedAt) {
 			return rs[i].CreatedAt.After(rs[j].CreatedAt)
+		}
+		if rs[i].slotSeq != rs[j].slotSeq {
+			return rs[i].slotSeq > rs[j].slotSeq
 		}
 		return rs[i].Path > rs[j].Path
 	})
@@ -320,24 +332,43 @@ func ResolveFileBackup(stateDir, selector string) (FileBackupRecord, error) {
 		return FileBackupRecord{}, err
 	}
 	root := exec.BackupDir(stateDir)
-	if within(p, root) || within(evalOrSelf(p), evalOrSelf(root)) {
+	// The selected entry itself is never followed: it may be a symlink that
+	// was backed up as a symlink. Only its parent directories are resolved.
+	resolved := evalParent(p)
+	if within(p, root) || within(resolved, evalOrSelf(root)) {
 		for _, r := range recs {
 			if samePath(r.Path, p) {
 				return r, nil
 			}
 		}
 		for _, r := range recs {
-			if r.Dir && (within(p, r.Path) || within(evalOrSelf(p), evalOrSelf(r.Path))) {
-				rel, err := filepath.Rel(evalOrSelf(r.Path), evalOrSelf(p))
-				if err != nil {
-					continue
-				}
-				sub := FileBackupRecord{Target: filepath.Join(r.Target, rel), Path: p, CreatedAt: r.CreatedAt, Size: treeSize(p)}
-				if info, err := os.Lstat(p); err == nil {
-					sub.Dir = info.IsDir()
-					return sub, nil
-				}
+			if !r.Dir {
+				continue
 			}
+			dir := evalOrSelf(r.Path)
+			if !within(resolved, dir) {
+				continue
+			}
+			rel, err := filepath.Rel(dir, resolved)
+			if err != nil {
+				continue
+			}
+			// rel has no symlinks before its last element (its parents are
+			// resolved), so it is both where the entry sits in the backup
+			// and where it goes under the target.
+			entry := filepath.Join(r.Path, rel)
+			info, err := os.Lstat(entry)
+			if err != nil {
+				continue
+			}
+			return FileBackupRecord{
+				Target:    filepath.Join(r.Target, rel),
+				Path:      entry,
+				CreatedAt: r.CreatedAt,
+				Size:      treeSize(entry),
+				Dir:       info.IsDir(),
+				slotSeq:   r.slotSeq,
+			}, nil
 		}
 		return FileBackupRecord{}, fmt.Errorf("%s is not a stored backup (see pourover backups list)", selector)
 	}
@@ -459,96 +490,116 @@ func RestoreFileBackup(stateDir string, b FileBackupRecord, now time.Time) (File
 	if err != nil {
 		return res, fmt.Errorf("restore %s: %w", b.Target, err)
 	}
-	defer os.RemoveAll(stage)
+	keepStage := false
+	defer func() {
+		if !keepStage {
+			_ = removeTree(stage)
+		}
+	}()
 	item := filepath.Join(stage, "item")
-	if err := copyBackupTree(b.Path, item); err != nil {
+	if err := exec.CopyTree(b.Path, item); err != nil {
 		return res, fmt.Errorf("restore %s: copy backup: %w", b.Target, err)
 	}
-	if err := swapIntoPlace(item, b.Target, filepath.Join(stage, "old")); err != nil {
+	// Moving a directory to another parent needs write permission on it
+	// (its ".." entry changes), so a read-only directory is made writable
+	// for the rename and gets its exact mode and times back afterwards.
+	itemInfo, err := os.Lstat(item)
+	if err != nil {
 		return res, fmt.Errorf("restore %s: %w", b.Target, err)
+	}
+	readOnlyDir := itemInfo.IsDir() && itemInfo.Mode().Perm()&0o700 != 0o700
+	if readOnlyDir {
+		if err := os.Chmod(item, itemInfo.Mode().Perm()|0o700); err != nil {
+			return res, fmt.Errorf("restore %s: %w", b.Target, err)
+		}
+	}
+	restored, err := swapIntoPlace(item, b.Target, filepath.Join(stage, "old"))
+	if err != nil {
+		// When the live copy could not be moved back, the stage dir holds
+		// the only copy of it that the error message points at.
+		keepStage = !restored
+		return res, fmt.Errorf("restore %s: %w", b.Target, err)
+	}
+	if itemInfo.IsDir() {
+		// The exact mode, and the mtime in case the rename touched it.
+		if err := os.Chmod(b.Target, itemInfo.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky)); err != nil {
+			return res, fmt.Errorf("restore %s: set mode: %w", b.Target, err)
+		}
+		if err := os.Chtimes(b.Target, time.Time{}, itemInfo.ModTime()); err != nil {
+			return res, fmt.Errorf("restore %s: set times: %w", b.Target, err)
+		}
 	}
 	return res, nil
 }
 
 // swapIntoPlace renames item onto target. A file or symlink replaces a file
 // or symlink in one rename; when either side is a directory the live path is
-// first moved to old (and moved back if the second rename fails).
-func swapIntoPlace(item, target, old string) error {
+// first moved to old (and moved back if the second rename fails). restored
+// is false only when the live path was moved to old and could not be moved
+// back, so old must be kept.
+func swapIntoPlace(item, target, old string) (restored bool, err error) {
 	itemInfo, err := os.Lstat(item)
 	if err != nil {
-		return err
+		return true, err
 	}
 	liveInfo, err := os.Lstat(target)
 	if os.IsNotExist(err) {
-		return os.Rename(item, target)
+		return true, swapRename(item, target)
 	}
 	if err != nil {
-		return err
+		return true, err
 	}
 	if !itemInfo.IsDir() && !liveInfo.IsDir() {
-		return os.Rename(item, target)
+		return true, swapRename(item, target)
 	}
-	if err := os.Rename(target, old); err != nil {
-		return err
-	}
-	if err := os.Rename(item, target); err != nil {
-		if rerr := os.Rename(old, target); rerr != nil {
-			return fmt.Errorf("%w (the previous copy is at %s: %v)", err, old, rerr)
+	// A read-only live directory needs owner write to be moved to another
+	// parent; its mode is put back if it stays.
+	liveMode := liveInfo.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+	unlocked := liveInfo.IsDir() && liveMode&0o700 != 0o700
+	if unlocked {
+		if err := os.Chmod(target, liveMode|0o700); err != nil {
+			return true, err
 		}
-		return err
 	}
-	return os.RemoveAll(old)
+	if err := swapRename(target, old); err != nil {
+		if unlocked {
+			_ = os.Chmod(target, liveMode)
+		}
+		return true, err
+	}
+	if err := swapRename(item, target); err != nil {
+		if rerr := swapRename(old, target); rerr != nil {
+			return false, fmt.Errorf("%w (the previous copy is at %s: %v)", err, old, rerr)
+		}
+		if unlocked {
+			_ = os.Chmod(target, liveMode)
+		}
+		return true, err
+	}
+	return true, removeTree(old)
 }
 
-// copyBackupTree copies src to dst: regular files with their permission
-// bits, directories recursively, symlinks recreated (not followed).
-func copyBackupTree(src, dst string) error {
-	info, err := os.Lstat(src)
-	if err != nil {
-		return err
+// swapRename is os.Rename; a variable so tests can make it fail.
+var swapRename = os.Rename
+
+// removeTree is os.RemoveAll that also removes read-only directories inside
+// p (backups keep exact modes, so a backed-up tree can have them): when the
+// first attempt fails, directories under p are made writable and it is tried
+// again. Symlinks are not followed.
+func removeTree(p string) error {
+	err := os.RemoveAll(p)
+	if err == nil {
+		return nil
 	}
-	switch {
-	case info.Mode()&os.ModeSymlink != 0:
-		link, err := os.Readlink(src)
-		if err != nil {
-			return err
-		}
-		return os.Symlink(link, dst)
-	case info.IsDir():
-		if err := os.Mkdir(dst, 0o700); err != nil {
-			return err
-		}
-		ents, err := os.ReadDir(src)
-		if err != nil {
-			return err
-		}
-		for _, e := range ents {
-			if err := copyBackupTree(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
-				return err
+	_ = filepath.WalkDir(p, func(path string, d fs.DirEntry, werr error) error {
+		if werr == nil && d.IsDir() {
+			if info, ierr := d.Info(); ierr == nil && info.Mode().Perm()&0o700 != 0o700 {
+				_ = os.Chmod(path, info.Mode().Perm()|0o700)
 			}
 		}
-		return os.Chmod(dst, info.Mode().Perm()|0o700)
-	case info.Mode().IsRegular():
-		in, err := os.Open(src)
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(out, in); err != nil {
-			_ = out.Close()
-			return err
-		}
-		if err := out.Close(); err != nil {
-			return err
-		}
-		return os.Chmod(dst, info.Mode().Perm())
-	default:
-		return fmt.Errorf("%s: unsupported file type %s", src, info.Mode().Type())
-	}
+		return nil
+	})
+	return os.RemoveAll(p)
 }
 
 // sameTree reports whether a and b hold the same tree: same types, file
@@ -675,7 +726,7 @@ func PruneFileBackups(stateDir string, opts FileBackupPruneOptions) (FileBackupP
 	root := exec.BackupDir(stateDir)
 	var errs []error
 	for _, v := range victims {
-		if err := os.RemoveAll(v.Path); err != nil {
+		if err := removeTree(v.Path); err != nil {
 			errs = append(errs, fmt.Errorf("remove backup %s: %w", v.Path, err))
 			continue
 		}

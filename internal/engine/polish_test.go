@@ -381,13 +381,17 @@ func TestApply_CancelStopsBetweenActions(t *testing.T) {
 func TestFinalizeApply_PartialApplyRecordsAppliedHashes(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(t.TempDir(), "zshrc")
-	if err := os.WriteFile(target, []byte("written\n"), 0o644); err != nil {
+	// The live file was edited after apply wrote it (e.g. at a prompt): the
+	// payload hash is recorded, not the live bytes.
+	if err := os.WriteFile(target, []byte("edited during the run\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	p := plan.Plan{Actions: []plan.Action{{Type: plan.ActionLinkCreate, Name: target}}}
+	payload := generation.HashBytes([]byte("written\n"))
+	p := plan.Plan{Actions: []plan.Action{{Type: plan.ActionLinkCreate, Name: target, Value: payload}}}
 	applyErr := errors.New("brew install failed")
 	err := FinalizeApply(FinalizeOptions{
 		StateDir:             dir,
+		GenerationID:         "g1",
 		SucceededFileTargets: []string{target},
 	}, p, applyErr)
 	if !errors.Is(err, applyErr) {
@@ -397,9 +401,8 @@ func TestFinalizeApply_PartialApplyRecordsAppliedHashes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, _ := generation.HashFile(target)
-	if lock.AppliedHashes[target] != want {
-		t.Fatalf("applied hashes = %v, want %s for %s", lock.AppliedHashes, want, target)
+	if lock.AppliedHashes[target] != payload {
+		t.Fatalf("applied hashes = %v, want payload %s for %s", lock.AppliedHashes, payload, target)
 	}
 }
 

@@ -18,9 +18,12 @@ import (
 // Retention limits, applied automatically after every successful apply (see
 // ApplyRetention). Keep every retention number here.
 const (
-	// RetainGenerations is how many stored generations apply keeps (the
-	// current one is always kept).
+	// RetainGenerations is how many activated generations apply keeps
+	// besides the current one (see generation.Prune).
 	RetainGenerations = generation.DefaultKeep
+	// RetainUnactivatedGenerations is how many never-activated generations
+	// (build-only, failed or declined applies) apply keeps.
+	RetainUnactivatedGenerations = generation.DefaultKeepUnactivated
 	// RetainSnapshots is how many local state snapshots are kept.
 	RetainSnapshots = 20
 	// RetainHistory is how many apply/rollback/upgrade history records are kept.

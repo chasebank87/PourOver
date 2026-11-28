@@ -317,7 +317,7 @@ func (m DoctorModel) footer() string {
 	if !m.loading && !m.fixing && m.err == "" && len(m.report.Checks) > 0 {
 		b.WriteString("\n")
 		if m.report.OK() {
-			b.WriteString(styleSuccess.Render("All checks passed."))
+			b.WriteString(styleSuccess.Render(m.report.Summary()))
 		} else {
 			b.WriteString(styleFail.Render("Doctor found problems."))
 		}

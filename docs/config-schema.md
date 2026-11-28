@@ -160,6 +160,8 @@ Each entry:
 
 `pourover import --files` discovers home dotfiles and top-level `~/.config/<name>` entries. On a TTY you **choose** which paths to manage (home dots pre-selected; `~/.config/*` is **opt-in** — apps like Cursor store worktrees and caches there, and a directory link owns the whole tree on apply). Scripts use `--target ~/.config/nvim` (repeatable) or `--files-all`. Use `pourover files unmanage ~/.config/cursor` to drop a link and clear ownership without deleting the live folder. After apply, live paths are regular files activated from the generation, not symlinks.
 
+Import changes the config dir only when every step succeeds: it stages all file copies and checks the patched `pourover.lua` first, and if a later write fails it undoes the earlier ones.
+
 ### `files.managed`
 
 Each entry:
@@ -276,7 +278,7 @@ Backup destination:
 
 Example: `~/Library/Application Support/PourOver/state/backups/files/20260815T053000.123456789Z/Users/chase/.zshrc`
 
-The timestamp has nanosecond precision. An existing backup is never overwritten: if a slot is taken, PourOver uses `<timestamp>-1`, `<timestamp>-2`, and so on. Local-edit, existing-file and prune backups (below) use the same layout, and `backups/files-index.jsonl` records which path in each slot is the backup. List, restore and prune them with `pourover backups list`, `pourover backups restore` and `pourover backups prune`. After each successful apply, backups older than 90 days are removed, keeping the newest backup of each path.
+The timestamp has nanosecond precision. An existing backup is never overwritten: if a slot is taken, PourOver uses `<timestamp>-1`, `<timestamp>-2`, and so on. Local-edit, existing-file and prune backups (below) use the same layout, and `backups/files-index.jsonl` records which path in each slot is the backup. A backup keeps the exact mode (including setuid, setgid and sticky bits), modification time and extended attributes of every file it holds, and symlinks stay symlinks; a restore puts them back the same way. List, restore and prune them with `pourover backups list`, `pourover backups restore` and `pourover backups prune`. After each successful apply, backups older than 90 days are removed, keeping the newest backup of each path.
 
 ```lua
 policy = {
@@ -295,8 +297,9 @@ After each apply, `lock.json` in the state directory records the following (a pa
 | `applied_at` | Time of the last fully successful apply; failed or partial applies leave it unchanged |
 | `owned_files` | Absolute targets PourOver manages (drives `file_prune`) |
 | `applied_hashes` | Map of owned target → SHA-256 of the content PourOver last wrote there. A successful apply also records owned targets that were already in sync |
-| `generation_id` | The generation that apply activated |
+| `generation_id` | The generation that apply activated (each activation is also recorded in `activations.json`, which rollback reads) |
 | `removals_confirmed` | `true` once the user opted in to removing undeclared packages (`--prune`, or yes at the interactive prompt) |
+| `removals_declined_set` | Key of the held-back set the user last answered no to; the prompt is not shown again until the set changes. Cleared by an opt-in |
 
 On the next plan, a write action that would replace an existing regular file whose content differs from the new generation blob is flagged when the file is not what PourOver last wrote:
 

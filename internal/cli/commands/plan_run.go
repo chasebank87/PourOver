@@ -104,6 +104,17 @@ type planView struct {
 	// ShowDiff prints Diffs (text) or adds "diff" to file actions (JSON).
 	ShowDiff bool
 	Diffs    []plan.FileDiff // plan order of file write actions
+	// Title is the terminal header mode, e.g. "upgrade (dry run)"
+	// (empty → "plan").
+	Title string
+}
+
+// title returns the terminal header mode for v.
+func (v planView) title() string {
+	if v.Title == "" {
+		return "plan"
+	}
+	return v.Title
 }
 
 // newPlanView builds the view of res; with diff it computes file diffs.
@@ -170,20 +181,6 @@ func planSummaryLine(s engine.PlanSummary) string {
 	return fmt.Sprintf("Plan: %d to add, %d to change, %d to remove.", s.Add, s.Change, s.Remove)
 }
 
-// deferredLines renders held-back removes, e.g.
-// "would remove formula wget (held back: run with --prune to remove)".
-func deferredLines(deferred []plan.Action) []string {
-	out := make([]string, 0, len(deferred))
-	for _, a := range deferred {
-		line := strings.TrimSuffix(plan.RenderText(plan.Plan{Actions: []plan.Action{a}}), "\n")
-		if line == "" {
-			continue
-		}
-		out = append(out, fmt.Sprintf("would %s (%s)", line, engine.FirstApplyRemoveNote))
-	}
-	return out
-}
-
 // heldBackLines renders held-back removes under a "Held back" heading
 // (one per line, e.g. "  remove formula wget").
 func heldBackLines(deferred []plan.Action) []string {
@@ -222,7 +219,7 @@ func printPlan(cmd *cobra.Command, v planView, asJSON bool) error {
 	if len(v.Plan.Actions) == 0 && len(v.Deferred) > 0 {
 		line := noChangesHeldBackLine(len(v.Deferred))
 		if fancy {
-			ui.Header(out, "plan")
+			ui.Header(out, v.title())
 			ui.Mutedf(out, "☕ %s", line)
 		} else {
 			fmt.Fprintln(out, line)
@@ -234,7 +231,7 @@ func printPlan(cmd *cobra.Command, v planView, asJSON bool) error {
 		return nil
 	}
 	if fancy {
-		ui.WritePlan(out, v.Plan)
+		writeFancyPlan(out, v.title(), v.Plan)
 	} else {
 		fmt.Fprint(out, plan.RenderText(v.Plan))
 	}
@@ -257,6 +254,23 @@ func printPlan(cmd *cobra.Command, v planView, asJSON bool) error {
 		}
 	}
 	return nil
+}
+
+// writeFancyPlan is ui.WritePlan with the header naming the command (e.g.
+// "upgrade (dry run)") instead of always "plan".
+func writeFancyPlan(out io.Writer, title string, p plan.Plan) {
+	ui.Header(out, title)
+	if len(p.Actions) == 0 {
+		ui.Mutedf(out, "☕ No changes.")
+		return
+	}
+	for _, a := range p.Actions {
+		line := strings.TrimSuffix(plan.RenderText(plan.Plan{Actions: []plan.Action{a}}), "\n")
+		if line == "" {
+			continue
+		}
+		fmt.Fprintln(out, ui.PlanActionStyle(a).Render(line))
+	}
 }
 
 // diffColor reports whether diffs on out get ANSI color: only on a terminal

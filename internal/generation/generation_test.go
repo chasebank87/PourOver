@@ -164,7 +164,7 @@ func TestCurrentAndPrune(t *testing.T) {
 	if err != nil || cur != ids[len(ids)-1] {
 		t.Fatalf("current = %q, err=%v", cur, err)
 	}
-	if err := generation.Prune(stateDir, 3); err != nil {
+	if err := generation.Prune(stateDir, generation.PruneOptions{KeepUnactivated: 2}); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(generation.GenerationsDir(stateDir))
@@ -172,7 +172,7 @@ func TestCurrentAndPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(entries) != 3 {
-		t.Fatalf("after prune got %d gens, want 3", len(entries))
+		t.Fatalf("after prune got %d gens, want 3 (current + 2 unactivated)", len(entries))
 	}
 }
 
@@ -354,7 +354,7 @@ func TestPrune_KeepsNewestAcrossFormats(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := generation.Prune(stateDir, 2); err != nil {
+	if err := generation.Prune(stateDir, generation.PruneOptions{KeepUnactivated: 2}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := generation.ListIDs(stateDir)
@@ -387,5 +387,52 @@ func TestBuild_IdenticalContentSharesContentKey(t *testing.T) {
 	}
 	if generation.ContentKey(r1.Manifest.ID) != generation.ContentKey(r2.Manifest.ID) {
 		t.Fatalf("content keys differ: %s vs %s", r1.Manifest.ID, r2.Manifest.ID)
+	}
+}
+
+func TestPrune_KeepsActivatedOverBuildOnly(t *testing.T) {
+	stateDir := t.TempDir()
+	t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	mk := func(i int) string {
+		id := generation.NewID(t0.Add(time.Duration(i)*time.Minute), fmt.Sprintf("k%02d", i))
+		if err := os.MkdirAll(generation.Dir(stateDir, id), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	// Oldest first: 6 activated, then 5 build-only, then the current one.
+	activated := map[string]struct{}{}
+	var acts, builds []string
+	for i := 0; i < 6; i++ {
+		id := mk(i)
+		acts = append(acts, id)
+		activated[id] = struct{}{}
+	}
+	for i := 6; i < 11; i++ {
+		builds = append(builds, mk(i))
+	}
+	current := mk(11)
+	if err := generation.SetCurrent(stateDir, current); err != nil {
+		t.Fatal(err)
+	}
+	if err := generation.Prune(stateDir, generation.PruneOptions{Activated: activated}); err != nil {
+		t.Fatal(err)
+	}
+	ents, err := os.ReadDir(generation.GenerationsDir(stateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	have := map[string]bool{}
+	for _, e := range ents {
+		have[e.Name()] = true
+	}
+	want := append(append(append([]string{}, acts[1:]...), builds[2:]...), current)
+	if len(have) != len(want) {
+		t.Fatalf("kept %v, want %v", have, want)
+	}
+	for _, id := range want {
+		if !have[id] {
+			t.Fatalf("%s deleted; kept %v", id, have)
+		}
 	}
 }

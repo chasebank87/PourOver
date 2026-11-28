@@ -138,7 +138,7 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 			managed := map[string]struct{}{}
 			if m, err := config.LoadManifest(configPath); err == nil {
 				for _, l := range m.Files.Links {
-					managed[l.Target] = struct{}{}
+					managed[configimport.NormalizeTargetDecl(l.Target)] = struct{}{}
 				}
 			}
 			opts.FileSelect = func(cands []configimport.FileCandidate) ([]configimport.FileCandidate, error) {

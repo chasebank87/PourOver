@@ -3,7 +3,6 @@ package exec
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/plan"
@@ -12,7 +11,7 @@ import (
 // UpgradeFormula runs `brew upgrade <name>`.
 func UpgradeFormula(ctx context.Context, runner discovery.Runner, name string) error {
 	if _, err := runner.Run(ctx, "upgrade", name); err != nil {
-		return fmt.Errorf("brew upgrade %s: %w", name, err)
+		return wrapRunErr("brew upgrade "+name, err)
 	}
 	return nil
 }
@@ -20,7 +19,7 @@ func UpgradeFormula(ctx context.Context, runner discovery.Runner, name string) e
 // UpgradeCask runs `brew upgrade --cask <name>`.
 func UpgradeCask(ctx context.Context, runner discovery.Runner, name string) error {
 	if _, err := runner.Run(ctx, "upgrade", "--cask", name); err != nil {
-		return fmt.Errorf("brew upgrade --cask %s: %w", name, err)
+		return wrapRunErr("brew upgrade --cask "+name, err)
 	}
 	return nil
 }
@@ -28,7 +27,7 @@ func UpgradeCask(ctx context.Context, runner discovery.Runner, name string) erro
 // UpgradeMas runs `mas upgrade <id>`.
 func UpgradeMas(ctx context.Context, runner discovery.MasRunner, id string) error {
 	if _, err := runner.Run(ctx, "upgrade", id); err != nil {
-		return fmt.Errorf("mas upgrade %s: %w", id, err)
+		return wrapRunErr("mas upgrade "+id, err)
 	}
 	return nil
 }
