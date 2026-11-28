@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"golang.org/x/text/unicode/norm"
 	"os"
 	"path/filepath"
 	"strings"
@@ -296,6 +297,7 @@ type declaredTarget struct {
 	raw      string // as written
 	norm     string // see normalizeTarget
 	resolved string // norm with symlinked parent directories resolved; see resolveTargetParent
+	dirLink  string // when the target itself is a symlink to a directory, where it points (writes go beneath it)
 	field    string // e.g. "links[2]"
 }
 
@@ -321,6 +323,7 @@ func validateFileTargetOverlaps(f Files) []error {
 			raw:      target,
 			norm:     norm,
 			resolved: resolveTargetParent(norm),
+			dirLink:  resolveDirLink(norm),
 			field:    fmt.Sprintf("%s[%d]", section, i+1),
 		})
 	}
@@ -341,6 +344,15 @@ func validateFileTargetOverlaps(f Files) []error {
 			rel := targetRelation(a.norm, b.norm)
 			if rel == "" {
 				rel = targetRelation(a.resolved, b.resolved)
+			}
+			// A directory declared at a symlink writes beneath where the link
+			// points, so compare that location too.
+			for _, pa := range []string{a.resolved, a.dirLink} {
+				for _, pb := range []string{b.resolved, b.dirLink} {
+					if rel == "" && pa != "" && pb != "" {
+						rel = targetRelation(pa, pb)
+					}
+				}
 			}
 			switch rel {
 			case "":
@@ -397,12 +409,35 @@ func resolveTargetParent(target string) string {
 	}
 }
 
+// resolveDirLink returns where target points when target itself is an
+// existing symlink to a directory (a directory declaration there writes into
+// that directory), else "".
+func resolveDirLink(target string) string {
+	if !filepath.IsAbs(target) {
+		return ""
+	}
+	info, err := os.Lstat(target)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return ""
+	}
+	if st, err := os.Stat(target); err != nil || !st.IsDir() {
+		return ""
+	}
+	real, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return ""
+	}
+	return real
+}
+
 // targetRelation compares two clean absolute targets case-insensitively (as
 // configimport.pathRelation does) and returns "and" when they are the same
 // path, "contains" when a is a strict ancestor of b, "inside" when b is a
 // strict ancestor of a, and "" otherwise.
 func targetRelation(a, b string) string {
-	la, lb := strings.ToLower(a), strings.ToLower(b)
+	// APFS treats Unicode-equivalent names (NFC vs NFD) as one file, so
+	// normalize before comparing.
+	la, lb := strings.ToLower(norm.NFC.String(a)), strings.ToLower(norm.NFC.String(b))
 	switch {
 	case la == lb:
 		return "and"

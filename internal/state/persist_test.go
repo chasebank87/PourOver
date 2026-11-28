@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -367,5 +368,17 @@ func TestPersistApplyState_RecordsInSyncTargets(t *testing.T) {
 	}
 	if want := generation.HashBytes([]byte("in sync\n")); lock.AppliedHashes[target] != want {
 		t.Fatalf("AppliedHashes = %v, want %s for in-sync target", lock.AppliedHashes, want)
+	}
+}
+
+func TestAddOwnedPaths_NewSpellingReplacesCaseVariant(t *testing.T) {
+	got := AddOwnedPaths([]string{"/Users/me/Foo", "/Users/me/bar"}, []string{"/Users/me/foo"})
+	want := []string{"/Users/me/bar", "/Users/me/foo"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("owned = %v, want %v", got, want)
+	}
+	hashes := RecordWrittenHashes(map[string]string{"/Users/me/Foo": "v1"}, map[string]string{"/Users/me/foo": "v2"}, got)
+	if len(hashes) != 1 || hashes["/Users/me/foo"] != "v2" {
+		t.Fatalf("hashes = %v, want only the new spelling", hashes)
 	}
 }

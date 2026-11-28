@@ -326,7 +326,11 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 	var rootBody []byte
 	if filesChanged {
 		result.WroteRoot = true
-		if !opts.DryRun {
+		// A dry run validates the patched config too (target overlaps and
+		// format), so it refuses exactly what the real import would refuse.
+		// A fresh import has no pourover.lua yet; the real run scaffolds it.
+		_, statErr := os.Stat(opts.ConfigPath)
+		if !opts.DryRun || statErr == nil {
 			var err error
 			rootBody, err = config.PrepareFilesLinksPatch(opts.ConfigPath, links)
 			if err != nil {

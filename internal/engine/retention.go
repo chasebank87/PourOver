@@ -45,6 +45,11 @@ const (
 // rollback target is never pruned as "never activated". Callers hold the
 // run lock.
 func PruneGenerations(stateDir string) error {
+	// An interrupted activations.json repair means the log may not know every
+	// activated generation yet; only the next apply finishes the repair.
+	if activationRepairPending(stateDir) {
+		return fmt.Errorf("skipped: activation log repair is pending (finished by the next apply)")
+	}
 	activated, order, err := pruneActivations(stateDir)
 	if err != nil {
 		return fmt.Errorf("skipped: cannot tell which generations were activated: %w", err)

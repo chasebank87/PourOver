@@ -488,20 +488,7 @@ func incompleteGenerationError(id, target string, damaged bool, hint string) err
 }
 
 // tildePath shows path under $HOME as ~/...
-func tildePath(path string) string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return path
-	}
-	home = filepath.Clean(home)
-	if path == home {
-		return "~"
-	}
-	if rest, ok := strings.CutPrefix(path, home+string(filepath.Separator)); ok {
-		return "~/" + rest
-	}
-	return path
-}
+func tildePath(path string) string { return paths.DisplayHome(path) }
 
 type generationPlanInput struct {
 	gen generation.Manifest
@@ -555,8 +542,17 @@ func planGeneration(ctx context.Context, in generationPlanInput) (PlanResult, er
 		if in.historical {
 			hint = blobHintHistorical
 		}
-		if err := planBlobError(in.stateDir, gen.ID, filePlan, hint); err != nil {
-			return PlanResult{}, err
+		// A rollback re-activates the whole generation, so every frozen file
+		// must be intact, not just the ones this plan writes: otherwise a
+		// damaged generation could become current after packages changed.
+		var blobErr error
+		if in.historical {
+			blobErr = generationBlobError(in.stateDir, gen.ID, gen.Files, hint)
+		} else {
+			blobErr = planBlobError(in.stateDir, gen.ID, filePlan, hint)
+		}
+		if blobErr != nil {
+			return PlanResult{}, blobErr
 		}
 	}
 

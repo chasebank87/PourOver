@@ -46,6 +46,8 @@ func Apply(ctx context.Context, runner discovery.Runner, p plan.Plan, opts Apply
 	// anything rather than at the file phase.
 	if opts.StateDir != "" && opts.GenerationID != "" {
 		if err := planBlobError(opts.StateDir, opts.GenerationID, p, blobHintApply); err != nil {
+			// Count it so summaries report a failure, not "No changes."
+			result.Failures++
 			return result, err
 		}
 	}

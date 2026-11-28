@@ -334,7 +334,7 @@ func TestBuildRollbackPlan_IncompleteGeneration(t *testing.T) {
 
 // Files already in place need no blob: a rollback whose plan writes nothing
 // is not blocked by a missing blob.
-func TestBuildRollbackPlan_MissingBlobNotNeeded(t *testing.T) {
+func TestBuildRollbackPlan_MissingBlobRefusedEvenWhenLiveMatches(t *testing.T) {
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
 	configPath, target := managedFixture(t, root, "same\n")
@@ -355,11 +355,11 @@ func TestBuildRollbackPlan_MissingBlobNotNeeded(t *testing.T) {
 	if err := os.Remove(generation.BlobPath(stateDir, a.Manifest.ID, a.Manifest.Files[0].Hash)); err != nil {
 		t.Fatal(err)
 	}
-	res, err := BuildRollbackPlan(context.Background(), RollbackOptions{ConfigPath: configPath, StateDir: stateDir, Runner: &stubBrewRunner{formulae: "git\n"}})
-	if err != nil {
-		t.Fatalf("rollback plan: %v", err)
-	}
-	if names := plan.ActionNames(res.Plan, plan.ActionManagedCopy); len(names) != 0 {
-		t.Fatalf("managed copies = %v, want none", names)
+	// A rollback re-activates the whole generation: a missing blob refuses
+	// it before brew runs, even though the live file already matches.
+	runner := &stubBrewRunner{formulae: "git\n"}
+	_, err = BuildRollbackPlan(context.Background(), RollbackOptions{ConfigPath: configPath, StateDir: stateDir, Runner: runner})
+	if err == nil || !strings.Contains(err.Error(), "is incomplete") {
+		t.Fatalf("rollback plan err = %v, want incomplete-generation refusal", err)
 	}
 }

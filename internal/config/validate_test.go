@@ -340,3 +340,35 @@ func TestValidate_TargetFormat(t *testing.T) {
 		t.Fatalf("validateTargetFormat(~) = %v, want nil", err)
 	}
 }
+
+func TestValidate_FileTargetsOverlapDirectorySymlinkTarget(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(home, "real"), filepath.Join(home, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	// A directory declared at ~/alias writes beneath ~/real.
+	err := Validate(&Manifest{Files: Files{
+		Links:   []FileLink{{Source: "dir", Target: "~/alias"}},
+		Managed: []ManagedFile{{Source: "b", Target: "~/real/item"}},
+	}})
+	if err == nil || !strings.Contains(err.Error(), "file targets overlap: ~/alias (links[1]) contains ~/real/item (managed[1])") {
+		t.Fatalf("Validate = %v, want overlap through a directory symlink target", err)
+	}
+}
+
+func TestValidate_FileTargetsOverlapUnicodeEquivalent(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	nfc := "~/café"
+	nfd := "~/café"
+	err := Validate(&Manifest{Files: Files{
+		Links:   []FileLink{{Source: "a", Target: nfc}},
+		Managed: []ManagedFile{{Source: "b", Target: nfd}},
+	}})
+	if err == nil || !strings.Contains(err.Error(), "file targets overlap") {
+		t.Fatalf("Validate = %v, want NFC/NFD names to overlap", err)
+	}
+}

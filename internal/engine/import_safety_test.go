@@ -224,3 +224,37 @@ func TestImport_TargetAlreadyDeclaredIsSkippedNotError(t *testing.T) {
 		t.Fatalf("added=%v wroteRoot=%v", result.AddedLinks, result.WroteRoot)
 	}
 }
+
+func TestImport_DryRunRefusesWhatRealImportRefuses(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfgDir := filepath.Join(home, ".pourover")
+	if err := os.MkdirAll(filepath.Join(home, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "real", "item"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// ~/.config/app is a symlink to ~/real, which already holds a declared target.
+	if err := os.Symlink(filepath.Join(home, "real"), filepath.Join(home, ".config", "app")); err != nil {
+		t.Fatal(err)
+	}
+	configPath := writeImportConfig(t, cfgDir, "return { formulae = {}, casks = {} }\n")
+	if err := os.WriteFile(configPath, []byte(`return { files = { links = { { source = "item", target = "~/real/item" } } } }`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts := ImportOptions{ConfigDir: cfgDir, ConfigPath: configPath, Files: true, Home: home, FileTargets: []string{"~/.config/app"}, DryRun: true}
+	_, err := Import(context.Background(), nil, opts)
+	if err == nil {
+		t.Fatal("dry run accepted an import the real run refuses")
+	}
+	if !strings.Contains(err.Error(), "overlap") && !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("dry-run err = %v, want an overlap refusal", err)
+	}
+	if testing.Verbose() {
+		t.Log(err)
+	}
+}

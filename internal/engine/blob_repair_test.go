@@ -205,6 +205,10 @@ func TestFinalizeApply_RepairAfterFailedRepairRun(t *testing.T) {
 	if !activationRepairPending(stateDir) {
 		t.Fatal("repair not pending after a failed repair run")
 	}
+	// build's prune (and any other) must wait for the repair to finish.
+	if err := PruneGenerations(stateDir); err == nil || !strings.Contains(err.Error(), "repair is pending") {
+		t.Fatalf("PruneGenerations during pending repair = %v, want skipped", err)
+	}
 	if err := os.RemoveAll(lastPlan); err != nil {
 		t.Fatal(err)
 	}

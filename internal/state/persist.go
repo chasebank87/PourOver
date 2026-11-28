@@ -181,6 +181,7 @@ func RecordWrittenHashes(prev map[string]string, written map[string]string, owne
 			continue
 		}
 		path = filepath.Clean(path)
+		dropCaseVariants(out, path)
 		if sum == "" {
 			delete(out, path)
 			continue
@@ -355,6 +356,16 @@ func ComputeOwnedFiles(prev []string, p plan.Plan, configDir string) ([]string, 
 	return paths.FilterOwnedPaths(out), nil
 }
 
+// dropCaseVariants deletes keys of m that equal path ignoring case but are
+// spelled differently.
+func dropCaseVariants[V any](m map[string]V, path string) {
+	for k := range m {
+		if k != path && strings.EqualFold(k, path) {
+			delete(m, k)
+		}
+	}
+}
+
 // AddOwnedPaths merges absolute paths into the owned set. Returns a sorted copy.
 func AddOwnedPaths(owned []string, add []string) []string {
 	set := make(map[string]struct{}, len(owned)+len(add))
@@ -368,7 +379,11 @@ func AddOwnedPaths(owned []string, add []string) []string {
 		if path == "" {
 			continue
 		}
-		set[filepath.Clean(path)] = struct{}{}
+		path = filepath.Clean(path)
+		// macOS volumes are case-insensitive by default: the newly written
+		// spelling replaces an older one for the same file (~/Foo -> ~/foo).
+		dropCaseVariants(set, path)
+		set[path] = struct{}{}
 	}
 	out := make([]string, 0, len(set))
 	for path := range set {
