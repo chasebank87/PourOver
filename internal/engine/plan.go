@@ -313,6 +313,7 @@ func PlanFor(ctx context.Context, opts PlanOptions) (PlanResult, error) {
 
 	res, err := planGeneration(ctx, generationPlanInput{
 		gen:                    gen,
+		stored:                 opts.Persist,
 		configDir:              configDir,
 		stateDir:               stateDir,
 		runner:                 opts.Runner,
@@ -361,7 +362,10 @@ func buildPlanGeneration(stateDir, configDir string, m config.Manifest, at time.
 		return generation.Manifest{}, err
 	}
 	id := res.Manifest.ID
-	if cur, err := generation.Current(stateDir); err == nil && cur != "" && generation.ContentKey(cur) == generation.ContentKey(id) {
+	// Reuse a stored copy only when it still holds every blob the fresh
+	// build references; else store the fresh generation, so apply never
+	// activates a generation with missing frozen content.
+	if cur, err := generation.Current(stateDir); err == nil && cur != "" && generation.ContentKey(cur) == generation.ContentKey(id) && hasFreshBlobs(stateDir, cur, tmp, res.Manifest) {
 		if man, err := generation.Load(stateDir, cur); err == nil {
 			return man, nil
 		}
@@ -369,7 +373,14 @@ func buildPlanGeneration(stateDir, configDir string, m config.Manifest, at time.
 	dest := generation.Dir(stateDir, id)
 	if _, err := os.Stat(dest); err == nil {
 		// Same timestamp and same content: the stored copy is identical.
-		return generation.Load(stateDir, id)
+		if hasFreshBlobs(stateDir, id, tmp, res.Manifest) {
+			if man, err := generation.Load(stateDir, id); err == nil {
+				return man, nil
+			}
+		}
+		if err := os.RemoveAll(dest); err != nil {
+			return generation.Manifest{}, fmt.Errorf("replace incomplete generation %s: %w", id, err)
+		}
 	}
 	if err := os.MkdirAll(generation.GenerationsDir(stateDir), 0o755); err != nil {
 		return generation.Manifest{}, fmt.Errorf("generation mkdir: %w", err)
@@ -380,8 +391,110 @@ func buildPlanGeneration(stateDir, configDir string, m config.Manifest, at time.
 	return res.Manifest, nil
 }
 
+// blobVerifyMaxBytes is the largest blob whose content hasFreshBlobs
+// hashes; larger blobs are checked by type and size only.
+const blobVerifyMaxBytes = 1 << 20
+
+// hasFreshBlobs reports whether stored generation id holds every blob that
+// fresh (built under freshStateDir) references, each a regular file of the
+// fresh blob's size and, when small, with the expected hash.
+func hasFreshBlobs(stateDir, id, freshStateDir string, fresh generation.Manifest) bool {
+	checked := map[string]struct{}{}
+	for _, f := range fresh.Files {
+		if f.Hash == "" {
+			continue
+		}
+		if _, ok := checked[f.Hash]; ok {
+			continue
+		}
+		checked[f.Hash] = struct{}{}
+		want, err := os.Stat(generation.BlobPath(freshStateDir, fresh.ID, f.Hash))
+		if err != nil {
+			return false
+		}
+		if !blobOK(generation.BlobPath(stateDir, id, f.Hash), f.Hash, want.Size()) {
+			return false
+		}
+	}
+	return true
+}
+
+// blobOK reports whether the blob at path can be applied: a regular file
+// (symlinks followed, as apply opens it). With size >= 0 it must also have
+// that size and, when at most blobVerifyMaxBytes, hash to hash.
+func blobOK(path, hash string, size int64) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if size < 0 {
+		return true
+	}
+	if info.Size() != size {
+		return false
+	}
+	if size > blobVerifyMaxBytes {
+		return true
+	}
+	got, err := generation.HashFile(path)
+	return err == nil && got == hash
+}
+
+// missingGenerationBlob returns the target of the first entry in files
+// whose blob is missing from stored generation id (or is not a regular
+// file), or "" when every blob is there.
+func missingGenerationBlob(stateDir, id string, files []generation.FileEntry) string {
+	for _, f := range files {
+		if f.Hash == "" {
+			continue
+		}
+		if !blobOK(generation.BlobPath(stateDir, id, f.Hash), f.Hash, -1) {
+			return f.Target
+		}
+	}
+	return ""
+}
+
+// missingPlanBlob is missingGenerationBlob for the file writes in p (the
+// only blobs an apply of p reads).
+func missingPlanBlob(stateDir, id string, p plan.Plan) string {
+	var files []generation.FileEntry
+	for _, a := range p.Actions {
+		switch a.Type {
+		case plan.ActionLinkCreate, plan.ActionLinkUpdate, plan.ActionLinkReplace, plan.ActionManagedCopy, plan.ActionTemplateWrite:
+			files = append(files, generation.FileEntry{Target: a.Name, Hash: a.Value})
+		}
+	}
+	return missingGenerationBlob(stateDir, id, files)
+}
+
+// incompleteGenerationError reports a stored generation missing the frozen
+// content for target.
+func incompleteGenerationError(id, target string) error {
+	return fmt.Errorf("generation %s is incomplete: missing frozen content for %s (run pourover build or pick another generation)", id, tildePath(target))
+}
+
+// tildePath shows path under $HOME as ~/...
+func tildePath(path string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return path
+	}
+	home = filepath.Clean(home)
+	if path == home {
+		return "~"
+	}
+	if rest, ok := strings.CutPrefix(path, home+string(filepath.Separator)); ok {
+		return "~/" + rest
+	}
+	return path
+}
+
 type generationPlanInput struct {
-	gen                    generation.Manifest
+	gen generation.Manifest
+	// stored is true when gen is a stored generation (not a discarded
+	// preview build): its file blobs must exist for the plan to apply.
+	stored                 bool
 	configDir              string
 	stateDir               string
 	runner                 discovery.Runner
@@ -479,6 +592,11 @@ func planGeneration(ctx context.Context, in generationPlanInput) (PlanResult, er
 	filePlan, err := plan.BuildGenerationFilePlanWithHashes(genStatuses, replaceMode, lock.AppliedHashes)
 	if err != nil {
 		return PlanResult{}, err
+	}
+	if in.stored {
+		if target := missingPlanBlob(in.stateDir, gen.ID, filePlan); target != "" {
+			return PlanResult{}, incompleteGenerationError(gen.ID, target)
+		}
 	}
 
 	unlinkStatuses, err := discovery.DiscoverUnlinkPaths(gen.Unlink, in.configDir)

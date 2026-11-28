@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// MaxActivations is how many distinct generations activations.json keeps
-// records for (the newest activated ones).
+// MaxActivations is how many generations activations.json keeps a record
+// for (the most recently activated ones, one record each).
 const MaxActivations = 100
 
 // ActivationRecord is one successful run that activated a generation. The
@@ -20,6 +20,12 @@ type ActivationRecord struct {
 	At           string      `json:"at"` // RFC 3339 with nanoseconds, UTC
 	Kind         HistoryKind `json:"kind,omitempty"`
 	ManifestHash string      `json:"manifest_hash,omitempty"`
+	// Recovered marks a generation that was stored when a corrupt
+	// activations.json was rebuilt and is not in what history still
+	// records: it may have been activated, so pruning treats it as
+	// activated, but it is never a rollback target or shown as applied. At
+	// is its creation time. A later real activation replaces the record.
+	Recovered bool `json:"recovered,omitempty"`
 }
 
 // ActivationsFile is stateDir/activations.json.
@@ -44,12 +50,13 @@ func LoadActivations(stateDir string) (recs []ActivationRecord, exists bool, err
 	return recs, true, nil
 }
 
-// AppendActivations appends recs (oldest first) to activations.json. A
-// record for the same generation as the newest one already listed (a no-op
-// re-apply) replaces that record's time, kind and manifest hash instead of
-// adding a row, and the file keeps the records of the newest MaxActivations
-// distinct generations, so repeated applies of one generation never age the
-// earlier generations out. Callers hold the run lock.
+// AppendActivations appends recs (oldest first) to activations.json. The
+// file keeps only the latest record of each generation id (a re-activation,
+// such as a no-op re-apply or an A/B/A rollback, moves the generation's
+// record to the end with the new time, kind and manifest hash), ordered by
+// most recent activation, and at most the newest MaxActivations of them, so
+// repeated applies or rollbacks never grow it or age earlier generations
+// out. Callers hold the run lock.
 func AppendActivations(stateDir string, recs ...ActivationRecord) error {
 	if len(recs) == 0 {
 		return nil
@@ -58,36 +65,32 @@ func AppendActivations(stateDir string, recs ...ActivationRecord) error {
 	if err != nil {
 		return err
 	}
-	for _, r := range recs {
-		if n := len(all); n > 0 && all[n-1].GenerationID == r.GenerationID {
-			all[n-1] = r
-			continue
-		}
-		all = append(all, r)
-	}
-	all = capDistinctActivations(all, MaxActivations)
+	all = append(all, recs...)
+	all = latestPerGeneration(all, MaxActivations)
 	if err := WriteJSONAtomic(ActivationsFile(stateDir), all); err != nil {
 		return fmt.Errorf("write activations.json: %w", err)
 	}
 	return nil
 }
 
-// capDistinctActivations keeps the records (oldest first) of the newest max
-// distinct generation ids: it drops every record older than the newest
-// record of the (max+1)th most recently activated generation.
-func capDistinctActivations(all []ActivationRecord, max int) []ActivationRecord {
-	seen := make(map[string]struct{}, max)
-	for i := len(all) - 1; i >= 0; i-- {
+// latestPerGeneration keeps the last record (by position: records are
+// appended oldest first) of each generation id, in that order, and only the
+// newest max of them.
+func latestPerGeneration(all []ActivationRecord, max int) []ActivationRecord {
+	seen := make(map[string]struct{}, len(all))
+	out := make([]ActivationRecord, 0, len(all))
+	for i := len(all) - 1; i >= 0 && len(out) < max; i-- {
 		id := all[i].GenerationID
 		if _, ok := seen[id]; ok {
 			continue
 		}
-		if len(seen) == max {
-			return append([]ActivationRecord(nil), all[i+1:]...)
-		}
 		seen[id] = struct{}{}
+		out = append(out, all[i])
 	}
-	return all
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
 }
 
 // ActivationStamp formats an activation time for ActivationRecord.At.

@@ -14,12 +14,31 @@ func plural(n int, one, many string) string {
 	return fmt.Sprintf("%d %s", n, many)
 }
 
+// shellPathHint opens the doctor's PATH fix, export PATH="dir:$PATH". A ~
+// inside the double quotes would not expand, so tildeHome keeps it verbatim.
+const shellPathHint = `export PATH="`
+
 // tildeHome replaces each $HOME path in free text (e.g. a doctor detail)
 // with ~: "/Users/me/x" becomes "~/x". Only whole path prefixes are
 // replaced: the home path must start the text or follow a character that
 // cannot be part of a path, and end it or be followed by a separator or a
-// non-path character.
+// non-path character. An export PATH="..." hint is left as is, so it can
+// be pasted into a shell (as the CLI doctor prints it).
 func tildeHome(s string) string {
+	i := strings.Index(s, shellPathHint)
+	if i < 0 {
+		return tildeHomeWords(s)
+	}
+	end := len(s)
+	start := i + len(shellPathHint)
+	if j := strings.IndexByte(s[start:], '"'); j >= 0 {
+		end = start + j + 1
+	}
+	return tildeHomeWords(s[:i]) + s[i:end] + tildeHome(s[end:])
+}
+
+// tildeHomeWords is tildeHome without the export PATH exception.
+func tildeHomeWords(s string) string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" || home == "/" {
 		return s

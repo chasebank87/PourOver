@@ -1,6 +1,7 @@
 package generation_test
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,30 +28,54 @@ func TestReadBlob_FIFOIsAnErrorNotAHang(t *testing.T) {
 	})
 }
 
-func TestReadBlob_RegularAndTooLarge(t *testing.T) {
+func TestReadBlob_RegularAndHashMismatch(t *testing.T) {
 	stateDir := t.TempDir()
-	path := generation.BlobPath(stateDir, "g1", "small")
+	hash := generation.HashBytes([]byte("hello"))
+	path := generation.BlobPath(stateDir, "g1", hash)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if data, err := generation.ReadBlob(stateDir, "g1", "small"); err != nil || string(data) != "hello" {
+	if data, err := generation.ReadBlob(stateDir, "g1", hash); err != nil || string(data) != "hello" {
 		t.Fatalf("ReadBlob = %q, %v", data, err)
 	}
-	big := generation.BlobPath(stateDir, "g1", "big")
-	f, err := os.Create(big)
+	// A blob whose bytes do not match its name is corrupt.
+	if err := os.WriteFile(path, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := generation.ReadBlob(stateDir, "g1", hash); err == nil || !strings.Contains(err.Error(), "hash mismatch") {
+		t.Fatalf("err = %v, want a hash mismatch", err)
+	}
+}
+
+// Blobs over the old 64 MiB read cap stream through CopyBlob.
+func TestCopyBlob_LargerThan64MiB(t *testing.T) {
+	stateDir := t.TempDir()
+	const size = 64<<20 + 1
+	f, err := os.CreateTemp(t.TempDir(), "big")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Sparse file one byte over the cap.
-	if err := f.Truncate(generation.MaxBlobSize + 1); err != nil {
+	if err := f.Truncate(size); err != nil { // sparse: all zero bytes
 		t.Fatal(err)
 	}
 	_ = f.Close()
-	if _, err := generation.ReadBlob(stateDir, "g1", "big"); err == nil || !strings.Contains(err.Error(), "larger than") {
-		t.Fatalf("err = %v, want a size error", err)
+	hash, err := generation.HashFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := generation.BlobPath(stateDir, "g1", hash)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		t.Fatal(err)
+	}
+	n, err := generation.CopyBlob(io.Discard, stateDir, "g1", hash)
+	if err != nil || n != size {
+		t.Fatalf("CopyBlob = %d, %v; want %d bytes", n, err, size)
 	}
 }
 

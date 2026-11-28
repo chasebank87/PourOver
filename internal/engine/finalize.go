@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/backup"
@@ -98,34 +99,50 @@ func FinalizeApply(opts FinalizeOptions, p plan.Plan, applyErr error) error {
 	var warns []error
 	// A corrupt activations.json is moved aside so it is rebuilt from
 	// history (the seed below) instead of failing every activation write.
+	var aside corruptActivations
 	if opts.GenerationID != "" {
-		if err := setAsideCorruptActivations(opts.StateDir, at); err != nil {
-			warns = append(warns, err)
+		aside = setAsideCorruptActivations(opts.StateDir, at)
+		if aside.moveErr != nil {
+			warns = append(warns, aside.moveErr)
 		}
 	}
 	// Read before this run changes lock.json, so a first activations.json
 	// write keeps what older state says was activated.
 	seed := activationSeed(opts)
+	if aside.moved {
+		seed = append(recoveredActivations(opts.StateDir, opts.GenerationID, seed), seed...)
+	}
 	if err := mergeOwnedFiles(opts, p); err != nil {
-		emitWarnings(opts, warns)
+		emitWarnings(opts, append(warns, aside.warning(false)...))
 		return failFinalize(opts, p, at, err)
 	}
 	if err := persistApplyState(opts, p, at); err != nil {
-		emitWarnings(opts, warns)
+		emitWarnings(opts, append(warns, aside.warning(false)...))
 		return failFinalize(opts, p, at, err)
 	}
 
 	// Committed: record the activation, then the successful run.
+	rebuilt := false
 	if opts.GenerationID != "" {
 		if err := appendActivation(opts, at, seed); err != nil {
 			warns = append(warns, fmt.Errorf("record activation: %w", err))
+		} else {
+			rebuilt = true
 		}
 	}
+	warns = append(warns, aside.warning(rebuilt)...)
 	if err := appendApplyHistory(opts, p, at, nil); err != nil {
+		emitWarnings(opts, warns)
 		return err
 	}
 	if opts.GenerationID != "" {
-		if err := PruneGenerations(opts.StateDir); err != nil {
+		if aside.moved {
+			// The rebuilt log only knows what history still records; the
+			// stored generations it cannot vouch for were written as
+			// Recovered (see recoveredActivations), which keeps later
+			// prunes from deleting them. This run skips pruning too.
+			warns = append(warns, errors.New("skipped generation prune: activation log was rebuilt this run"))
+		} else if err := PruneGenerations(opts.StateDir); err != nil {
 			warns = append(warns, fmt.Errorf("prune generations: %w", err))
 		}
 	}
@@ -144,9 +161,7 @@ func FinalizeApply(opts FinalizeOptions, p plan.Plan, applyErr error) error {
 		return nil
 	}
 	if opts.Warn != nil {
-		for _, w := range warns {
-			opts.Warn("warning: " + w.Error())
-		}
+		emitWarnings(opts, warns)
 		return nil
 	}
 	return &WarningError{Err: errors.Join(warns...)}
@@ -163,21 +178,60 @@ func emitWarnings(opts FinalizeOptions, warns []error) {
 	}
 }
 
+// keepCorruptActivations is how many activations.json.corrupt-* copies are
+// kept (the newest); older ones are removed when another is set aside.
+const keepCorruptActivations = 3
+
+// corruptActivations reports what setAsideCorruptActivations did.
+type corruptActivations struct {
+	parseErr error  // why activations.json did not parse
+	moved    bool   // it was renamed to path
+	path     string // where it was moved
+	moveErr  error  // it could not be moved (a complete warning)
+}
+
+// warning is the one-line warning for a moved file: it claims a rebuild
+// only when rebuilt (this run's activation write committed).
+func (c corruptActivations) warning(rebuilt bool) []error {
+	if !c.moved {
+		return nil
+	}
+	if rebuilt {
+		return []error{fmt.Errorf("%v; moved it to %s and rebuilt it from history", c.parseErr, c.path)}
+	}
+	return []error{fmt.Errorf("%v; moved aside to %s; it will be rebuilt on the next successful apply", c.parseErr, c.path)}
+}
+
 // setAsideCorruptActivations renames an activations.json that does not parse
 // to activations.json.corrupt-<stamp>, so the next activation write rebuilds
-// it from history and lock.json (see activationSeed). It returns a one-line
-// warning when it moved the file, or when the file could not be moved.
-func setAsideCorruptActivations(stateDir string, at time.Time) error {
+// it from history and lock.json (see activationSeed), and keeps only the
+// newest keepCorruptActivations such copies.
+func setAsideCorruptActivations(stateDir string, at time.Time) corruptActivations {
 	_, exists, err := state.LoadActivations(stateDir)
 	if !exists || err == nil {
-		return nil
+		return corruptActivations{}
 	}
 	src := state.ActivationsFile(stateDir)
 	dst := src + ".corrupt-" + at.UTC().Format("20060102T150405.000000000Z")
 	if rerr := os.Rename(src, dst); rerr != nil {
-		return fmt.Errorf("%v; could not move it aside: %w", err, rerr)
+		return corruptActivations{parseErr: err, moveErr: fmt.Errorf("%v; could not move it aside: %w", err, rerr)}
 	}
-	return fmt.Errorf("%v; moved it to %s and rebuilt it from history", err, filepath.Base(dst))
+	pruneCorruptActivations(src)
+	return corruptActivations{parseErr: err, moved: true, path: dst}
+}
+
+// pruneCorruptActivations removes all but the newest keepCorruptActivations
+// <src>.corrupt-<stamp> files (the fixed-width UTC stamps sort by time).
+// Best effort: a copy that cannot be removed is left.
+func pruneCorruptActivations(src string) {
+	matches, err := filepath.Glob(src + ".corrupt-*")
+	if err != nil || len(matches) <= keepCorruptActivations {
+		return
+	}
+	sort.Strings(matches)
+	for _, m := range matches[:len(matches)-keepCorruptActivations] {
+		_ = os.Remove(m)
+	}
 }
 
 // failFinalize records a run whose apply succeeded but whose state could not
@@ -203,6 +257,45 @@ func activationSeed(opts FinalizeOptions) []state.ActivationRecord {
 	out := make([]state.ActivationRecord, 0, len(acts))
 	for i := len(acts) - 1; i >= 0; i-- {
 		out = append(out, state.ActivationRecord{GenerationID: acts[i].GenerationID, At: acts[i].At, Kind: acts[i].Kind})
+	}
+	return out
+}
+
+// recoveredActivations returns a Recovered record (oldest first, at its
+// creation time) for each stored generation that is neither in seed nor
+// activeID. They are written when a corrupt activations.json is rebuilt:
+// the lost file may have been the only record that such a generation was
+// activated (history retention forgets old runs), so pruning must keep
+// treating it as activated on later runs too (see pruneActivations).
+func recoveredActivations(stateDir, activeID string, seed []state.ActivationRecord) []state.ActivationRecord {
+	ids, err := generation.ListIDs(stateDir)
+	if err != nil {
+		return nil
+	}
+	known := make(map[string]struct{}, len(seed)+1)
+	for _, r := range seed {
+		known[r.GenerationID] = struct{}{}
+	}
+	known[activeID] = struct{}{}
+	type timedID struct {
+		id string
+		t  time.Time
+	}
+	var found []timedID
+	for _, id := range ids {
+		if _, ok := known[id]; ok {
+			continue
+		}
+		t, _, ok := generation.ParseID(id)
+		if !ok {
+			continue
+		}
+		found = append(found, timedID{id, t})
+	}
+	sort.SliceStable(found, func(i, j int) bool { return found[i].t.Before(found[j].t) })
+	out := make([]state.ActivationRecord, 0, len(found))
+	for _, f := range found {
+		out = append(out, state.ActivationRecord{GenerationID: f.id, At: state.ActivationStamp(f.t), Recovered: true})
 	}
 	return out
 }

@@ -111,13 +111,19 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 		defer release()
 	}
 
+	// A missing config is scaffolded only once the import has passed its
+	// checks (BeforeWrite), so a refused import leaves nothing behind.
+	needScaffold := false
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
 		if flags.dryRun {
 			fmt.Fprintf(cmd.OutOrStdout(), "would scaffold config in %s\n", paths.DisplayHome(cfgDir))
-		} else if err := scaffold.InitConfigDir(cfgDir, false); err != nil {
-			return err
+		} else {
+			needScaffold = true
 		}
+	} else if err != nil {
+		return fmt.Errorf("stat config %s: %w", configPath, err)
 	}
+	scaffolded := false
 
 	var runner discovery.Runner
 	if flags.packages {
@@ -132,6 +138,15 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 		Force:       flags.force,
 		FilesAll:    flags.filesAll,
 		FileTargets: flags.targets,
+	}
+	if needScaffold {
+		opts.BeforeWrite = func() error {
+			if err := scaffold.InitConfigDir(cfgDir, false); err != nil {
+				return err
+			}
+			scaffolded = true
+			return nil
+		}
 	}
 	if flags.files && len(flags.targets) == 0 && !flags.filesAll {
 		if ui.CanPickFiles() {
@@ -154,6 +169,9 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 		if err == ui.ErrPickAborted {
 			ui.Mutedf(cmd.ErrOrStderr(), "Import cancelled.")
 			return nil
+		}
+		if scaffolded {
+			return fmt.Errorf("%w\n(only the config scaffold in %s was created)", err, paths.DisplayHome(cfgDir))
 		}
 		return err
 	}
@@ -185,12 +203,12 @@ func printImportResult(out, errOut io.Writer, verbose bool, result engine.Import
 	if result.PackagesDone {
 		dest := importDest(result.DryRun, result.PackagesPath)
 		if result.ForceReplace {
-			fmt.Fprintf(out, "packages: replace with %d taps, %d formulae, %d casks, %d mas %s\n",
-				len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas), dest)
+			fmt.Fprintf(out, "packages: replace with %s %s\n",
+				packageCounts("", len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas)), dest)
 		} else {
-			fmt.Fprintf(out, "packages: +%d taps, +%d formulae, +%d casks, +%d mas (total %d taps, %d formulae, %d casks, %d mas) %s\n",
-				len(result.AddedTaps), len(result.AddedFormulae), len(result.AddedCasks), len(result.AddedMas),
-				len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas), dest)
+			fmt.Fprintf(out, "packages: %s (total %s) %s\n",
+				packageCounts("+", len(result.AddedTaps), len(result.AddedFormulae), len(result.AddedCasks), len(result.AddedMas)),
+				packageCounts("", len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas)), dest)
 			for _, name := range result.AddedTaps {
 				fmt.Fprintf(out, "  + tap %s\n", name)
 			}
@@ -235,6 +253,17 @@ func printImportResult(out, errOut io.Writer, verbose bool, result engine.Import
 			fmt.Fprintf(out, "wrote %s\n", paths.DisplayHome(result.ConfigPath))
 		}
 	}
+}
+
+// packageCounts formats "1 tap, 2 formulae, 0 casks, 1 mas app", each count
+// prefixed with prefix (e.g. "+").
+func packageCounts(prefix string, taps, formulae, casks, mas int) string {
+	return strings.Join([]string{
+		prefix + plural(taps, "tap", "taps"),
+		prefix + plural(formulae, "formula", "formulae"),
+		prefix + plural(casks, "cask", "casks"),
+		prefix + plural(mas, "mas app", "mas apps"),
+	}, ", ")
 }
 
 type importMacOSFlags struct {

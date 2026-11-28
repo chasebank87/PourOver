@@ -27,9 +27,9 @@ func TestAppendActivations_SameGenerationUpdatesNewest(t *testing.T) {
 	}
 }
 
-// The cap counts distinct generations: alternating between two generations
-// never drops either, and only generations beyond the newest MaxActivations
-// distinct ones are dropped.
+// Alternating between two generations keeps one record each (the latest),
+// so the file does not grow; the cap drops only generations beyond the
+// newest MaxActivations distinct ones.
 func TestAppendActivations_CapsByDistinctGenerations(t *testing.T) {
 	dir := t.TempDir()
 	n := 0
@@ -46,10 +46,19 @@ func TestAppendActivations_CapsByDistinctGenerations(t *testing.T) {
 		add("y")
 	}
 	recs, _, _ := LoadActivations(dir)
-	if len(recs) != 2*MaxActivations+1 || recs[0].GenerationID != "old" {
-		t.Fatalf("got %d records starting %+v, want all %d kept", len(recs), recs[0], 2*MaxActivations+1)
+	if len(recs) != 3 || recs[0].GenerationID != "old" || recs[1].GenerationID != "x" || recs[2].GenerationID != "y" {
+		t.Fatalf("records = %+v, want old, x, y", recs)
 	}
-	for i := 0; i < MaxActivations-1; i++ {
+	if recs[2].At != ActivationStamp(time.Unix(int64(n), 0)) || recs[1].At != ActivationStamp(time.Unix(int64(n-1), 0)) {
+		t.Fatalf("records = %+v, want the latest time of x and y", recs)
+	}
+	// Re-activating x moves it to the end (most recent).
+	add("x")
+	recs, _, _ = LoadActivations(dir)
+	if len(recs) != 3 || recs[1].GenerationID != "y" || recs[2].GenerationID != "x" {
+		t.Fatalf("records = %+v, want old, y, x", recs)
+	}
+	for i := 0; i < MaxActivations-2; i++ {
 		add(fmt.Sprintf("g%03d", i))
 	}
 	recs, _, _ = LoadActivations(dir)
@@ -57,7 +66,29 @@ func TestAppendActivations_CapsByDistinctGenerations(t *testing.T) {
 	for _, r := range recs {
 		distinct[r.GenerationID] = true
 	}
-	if len(distinct) != MaxActivations || distinct["old"] || distinct["x"] || !distinct["y"] {
-		t.Fatalf("distinct = %d (old %v, x %v, y %v), want %d without old and x", len(distinct), distinct["old"], distinct["x"], distinct["y"], MaxActivations)
+	if len(recs) != MaxActivations || len(distinct) != MaxActivations || distinct["old"] || !distinct["x"] || !distinct["y"] {
+		t.Fatalf("got %d records, %d distinct (old %v, x %v, y %v), want %d without old", len(recs), len(distinct), distinct["old"], distinct["x"], distinct["y"], MaxActivations)
+	}
+	if recs[0].GenerationID != "y" || recs[1].GenerationID != "x" {
+		t.Fatalf("oldest records = %+v, want y then x", recs[:2])
+	}
+}
+
+// Records appended in one call (a rebuild seed plus the new activation) are
+// deduplicated the same way.
+func TestAppendActivations_DedupesWithinOneCall(t *testing.T) {
+	dir := t.TempDir()
+	at := func(s int64) string { return ActivationStamp(time.Unix(s, 0)) }
+	if err := AppendActivations(dir,
+		ActivationRecord{GenerationID: "a", At: at(1)},
+		ActivationRecord{GenerationID: "b", At: at(2)},
+		ActivationRecord{GenerationID: "a", At: at(3)},
+		ActivationRecord{GenerationID: "b", At: at(4)},
+	); err != nil {
+		t.Fatal(err)
+	}
+	recs, _, _ := LoadActivations(dir)
+	if len(recs) != 2 || recs[0].GenerationID != "a" || recs[0].At != at(3) || recs[1].GenerationID != "b" || recs[1].At != at(4) {
+		t.Fatalf("records = %+v, want a@3 then b@4", recs)
 	}
 }

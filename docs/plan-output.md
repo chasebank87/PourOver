@@ -143,15 +143,17 @@ Some actions get a note in place of hunks:
 
 | Note | Meaning |
 |------|---------|
-| `(binary or large file; diff skipped)` | Either side contains a NUL byte or invalid UTF-8, or is over 256 KiB |
+| `(binary or large file; diff skipped)` | Either side contains a NUL byte or invalid UTF-8, or is over 256 KiB. This includes a rollback's stored file content when it is over the limit |
 | `(mode only -> 0600; content unchanged)` | Mode-only action |
 | `(target is a directory; diff skipped)` | The target is a directory (`link_replace`) |
 | `(not a regular file; diff skipped)` | The target is a FIFO, socket or device; it is never read |
 | `(content unchanged)` | The bytes already match |
 | `(new content unavailable; diff skipped)` | The new content could not be read (or its source is not a regular file) |
-| `(frozen content unavailable; diff skipped)` | Rollback only: the file content stored in the generation is missing, unreadable, not a regular file or too large |
+| `(frozen content unavailable; diff skipped)` | Rollback only: the file content stored in the generation is missing or cannot be read |
 
 With `--json`, each file write action carries the same text in `diff` (same `~/…` labels); `name` keeps the absolute path. The `--diff` flag never changes the plan's actions.
+
+The 256 KiB limit applies to diffs only. Apply has no size limit: it writes stored file content of any size.
 
 ## Text (default)
 

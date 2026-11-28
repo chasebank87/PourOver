@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/chasebank87/PourOver/internal/config"
+	"github.com/chasebank87/PourOver/internal/paths"
 	"github.com/chasebank87/PourOver/internal/ui"
 	"github.com/spf13/cobra"
 )
@@ -73,7 +74,7 @@ func runConfigValidate(cmd *cobra.Command, strict bool) error {
 func printValidateReport(cmd *cobra.Command, report configValidateReport) {
 	errOut := cmd.ErrOrStderr()
 	for _, e := range report.Errors {
-		ui.Failf(errOut, "error: %s", e)
+		ui.Failf(errOut, "error: %s", tildeHomeText(e))
 	}
 	for _, w := range report.Warnings {
 		if report.Strict {
@@ -83,7 +84,7 @@ func printValidateReport(cmd *cobra.Command, report configValidateReport) {
 		}
 	}
 	if report.Valid {
-		ui.Successf(cmd.OutOrStdout(), "☕ %s is valid%s", report.Config, warningSuffix(len(report.Warnings)))
+		ui.Successf(cmd.OutOrStdout(), "☕ %s is valid%s", paths.DisplayHome(report.Config), warningSuffix(len(report.Warnings)))
 	}
 }
 

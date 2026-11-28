@@ -113,6 +113,9 @@ func ListActivations(stateDir string) ([]Activation, error) {
 	// it (doctor warns about it meanwhile).
 	stored, exists, loadErr := state.LoadActivations(stateDir)
 	for _, r := range stored {
+		if r.Recovered {
+			continue // not a known activation (see pruneActivations)
+		}
 		t, err := time.Parse(time.RFC3339Nano, r.At)
 		if err != nil {
 			continue
@@ -235,21 +238,44 @@ func legacyActivations(stateDir string, recs []HistoryRecord, seen map[string]st
 
 // pruneActivations returns what generation pruning needs: the set of
 // activated ids and the ids most recently activated first (see
-// ListActivations). An error means the activated set is not known (history
-// or activations.json unreadable), and callers must not prune.
+// ListActivations), plus the generations a rebuild of a corrupt
+// activations.json recorded as Recovered (they may have been activated), at
+// their creation time. An error means the activated set is not known
+// (history or activations.json unreadable), and callers must not prune.
 func pruneActivations(stateDir string) (map[string]struct{}, []string, error) {
-	if _, _, err := state.LoadActivations(stateDir); err != nil {
+	stored, _, err := state.LoadActivations(stateDir)
+	if err != nil {
 		return nil, nil, err
 	}
 	acts, err := ListActivations(stateDir)
 	if err != nil {
 		return nil, nil, err
 	}
-	set := make(map[string]struct{}, len(acts))
-	order := make([]string, 0, len(acts))
+	type timedID struct {
+		id string
+		t  time.Time
+	}
+	all := make([]timedID, 0, len(acts)+len(stored))
 	for _, a := range acts {
-		set[a.GenerationID] = struct{}{}
-		order = append(order, a.GenerationID)
+		t, _ := time.Parse(time.RFC3339Nano, a.At)
+		all = append(all, timedID{a.GenerationID, t})
+	}
+	for _, r := range stored {
+		if !r.Recovered {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339Nano, r.At)
+		if err != nil {
+			continue
+		}
+		all = append(all, timedID{r.GenerationID, t})
+	}
+	sort.SliceStable(all, func(i, j int) bool { return all[i].t.After(all[j].t) })
+	set := make(map[string]struct{}, len(all))
+	order := make([]string, 0, len(all))
+	for _, a := range all {
+		set[a.id] = struct{}{}
+		order = append(order, a.id)
 	}
 	return set, order, nil
 }
@@ -369,6 +395,7 @@ func BuildRollbackPlan(ctx context.Context, opts RollbackOptions) (PlanResult, e
 	}
 	res, err := planGeneration(ctx, generationPlanInput{
 		gen:                    gen,
+		stored:                 true,
 		configDir:              configDir,
 		stateDir:               stateDir,
 		runner:                 opts.Runner,

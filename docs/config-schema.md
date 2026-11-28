@@ -135,6 +135,8 @@ You can also put `auto_update` in `packages.lua`. Package import preserves it.
 | `templates` | array of tables | **supported** | Render text/template source → target (`source`, `target`) |
 | `unlink` | array of strings | **supported** | Target paths to remove when safe (`~` ok) |
 
+Two declarations under `links`, `managed` and `templates` may not have the same target, and one target may not sit inside another (for example a directory link to `~/.config/nvim` and a managed file at `~/.config/nvim/init.lua`). Validation reports this as an error naming both entries, because the result would depend on apply order. `~`, `$HOME` and absolute home paths are compared as the same path.
+
 Import, generation, and activation **skip** Finder junk, bytecode, and volatile caches: `.DS_Store`, AppleDouble `._*`, `__pycache__`, `.pyc` / `.pyo`, `.git` / `.svn`, `Thumbs.db`, `desktop.ini`, `statsig-cache.json`, `*.log`, and directories named `Cache`, `CachedData`, `Code Cache`, `GPUCache`, `logs`, `Crashpad`. Those names are never copied into a generation or planned as file actions; if they appear in `owned_files` they are dropped without prune.
 
 ### `files.links`

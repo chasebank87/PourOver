@@ -41,6 +41,11 @@ type FileBackupRecord struct {
 	// real directories (not symlinks) when the backup was made. Restore
 	// refuses to write through any of them that is now a symlink.
 	realDirs []string
+	// resolvedParent is filepath.EvalSymlinks(filepath.Dir(Target)) when the
+	// backup was made ("" for backups recorded before it was kept, or when
+	// the parent could not be resolved). Restore refuses when the parent now
+	// resolves somewhere else.
+	resolvedParent string
 }
 
 // FileBackupGroup is every backup of one target, newest first.
@@ -58,6 +63,9 @@ type fileBackupIndexEntry struct {
 	// outermost first, that were real directories when the backup was
 	// recorded (it stops at the first that was not). Absent in older lines.
 	RealParents []string `json:"real_parents,omitempty"`
+	// ResolvedParent is the target's parent directory with every symlink
+	// resolved, when the backup was recorded. Absent in older lines.
+	ResolvedParent string `json:"resolved_parent,omitempty"`
 }
 
 // fileBackupIndexPath is stateDir/backups/files-index.jsonl.
@@ -94,9 +102,13 @@ func RecordFileBackup(stateDir string, b exec.FileBackup, at time.Time) error {
 	}
 	rel, err := filepath.Rel(exec.BackupDir(stateDir), b.Path)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-		return fmt.Errorf("backup %s is outside %s", b.Path, exec.BackupDir(stateDir))
+		return fmt.Errorf("backup %s is outside %s", paths.DisplayHome(b.Path), paths.DisplayHome(exec.BackupDir(stateDir)))
 	}
-	line, err := json.Marshal(fileBackupIndexEntry{Target: b.Target, Path: rel, CreatedAt: at.UTC(), RealParents: realParentDirs(b.Target)})
+	entry := fileBackupIndexEntry{Target: b.Target, Path: rel, CreatedAt: at.UTC(), RealParents: realParentDirs(b.Target)}
+	if r, err := filepath.EvalSymlinks(filepath.Dir(filepath.Clean(b.Target))); err == nil {
+		entry.ResolvedParent = r
+	}
+	line, err := json.Marshal(entry)
 	if err != nil {
 		return err
 	}
@@ -235,6 +247,7 @@ func listFileBackupRecords(stateDir string) ([]FileBackupRecord, error) {
 				rec.Target = entry.Target
 				rec.CreatedAt = entry.CreatedAt
 				rec.realDirs = entry.RealParents
+				rec.resolvedParent = entry.ResolvedParent
 			} else {
 				inSlot, _ := filepath.Rel(slotDir, p)
 				rec.Target = targetFromSlotPath(inSlot)
@@ -407,20 +420,28 @@ func ResolveFileBackup(stateDir, selector string) (FileBackupRecord, error) {
 			// backup holds them as directories).
 			realDirs := append(append([]string(nil), r.realDirs...), r.Target)
 			cur := r.Target
-			if relDir := filepath.Dir(rel); relDir != "." {
+			relDir := filepath.Dir(rel)
+			if relDir != "." {
 				for _, part := range strings.Split(relDir, string(filepath.Separator)) {
 					cur = filepath.Join(cur, part)
 					realDirs = append(realDirs, cur)
 				}
 			}
+			// The same real directories sat under the recorded resolved
+			// parent of r.Target.
+			resolvedParent := ""
+			if r.resolvedParent != "" {
+				resolvedParent = filepath.Join(r.resolvedParent, filepath.Base(r.Target), relDir)
+			}
 			return FileBackupRecord{
-				Target:    filepath.Join(r.Target, rel),
-				Path:      entry,
-				CreatedAt: r.CreatedAt,
-				Size:      treeSize(entry),
-				Dir:       info.IsDir(),
-				slotSeq:   r.slotSeq,
-				realDirs:  realDirs,
+				Target:         filepath.Join(r.Target, rel),
+				Path:           entry,
+				CreatedAt:      r.CreatedAt,
+				Size:           treeSize(entry),
+				Dir:            info.IsDir(),
+				slotSeq:        r.slotSeq,
+				realDirs:       realDirs,
+				resolvedParent: resolvedParent,
 			}, nil
 		}
 		return FileBackupRecord{}, fmt.Errorf("%s is not a stored backup (see pourover backups list)", selector)
@@ -484,7 +505,7 @@ type FileRestorePreview struct {
 func PreviewFileRestore(b FileBackupRecord) (FileRestorePreview, error) {
 	pv := FileRestorePreview{Backup: b}
 	if _, err := os.Lstat(b.Path); err != nil {
-		return pv, fmt.Errorf("backup %s: %w", b.Path, err)
+		return pv, fmt.Errorf("backup %s: %w", paths.DisplayHome(b.Path), err)
 	}
 	if err := exec.CopyTreeSupported(b.Path); err != nil {
 		return pv, fmt.Errorf("cannot restore %s: %w; restore it manually", paths.DisplayHome(b.Target), err)
@@ -507,20 +528,116 @@ func PreviewFileRestore(b FileBackupRecord) (FileRestorePreview, error) {
 	return pv, nil
 }
 
-// checkRestoreParents fails when one of b.realDirs (outermost first) is now
-// a symlink. A missing one ends the check: nothing below it exists, and
-// restore creates it as a real directory.
+// checkRestoreParents fails when restoring b would write through a parent
+// directory that leads somewhere other than it did at backup time:
+//   - one of b.realDirs (outermost first) is now a symlink (a missing one
+//     ends this part: nothing below it exists, and restore creates it as a
+//     real directory);
+//   - b.Target's parent now resolves to a different directory than the one
+//     recorded at backup time;
+//   - for backups recorded without the resolved parent, a target outside
+//     $HOME has a parent component that is a symlink to anywhere but its
+//     standard macOS location (/tmp, /var and /etc lead to /private/...).
 func checkRestoreParents(b FileBackupRecord) error {
 	for _, d := range b.realDirs {
 		info, err := os.Lstat(d)
 		if os.IsNotExist(err) {
-			return nil
+			break
 		}
 		if err != nil {
 			return fmt.Errorf("restore %s: %w", paths.DisplayHome(b.Target), err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("restore %s: %s is now a symlink; restore manually or move it aside", paths.DisplayHome(b.Target), paths.DisplayHome(d))
+		}
+	}
+	if b.resolvedParent != "" {
+		return checkResolvedParent(b)
+	}
+	return checkLegacyParentSymlinks(b)
+}
+
+// checkResolvedParent compares where b.Target's parent resolves now with
+// b.resolvedParent. Missing trailing directories (restore creates them) are
+// resolved through their nearest existing ancestor.
+func checkResolvedParent(b FileBackupRecord) error {
+	parent := filepath.Dir(filepath.Clean(b.Target))
+	dir, tail := parent, ""
+	for {
+		_, err := os.Lstat(dir)
+		if err == nil {
+			break
+		}
+		if !os.IsNotExist(err) || dir == filepath.Dir(dir) {
+			return fmt.Errorf("restore %s: %w", paths.DisplayHome(b.Target), err)
+		}
+		tail = filepath.Join(filepath.Base(dir), tail)
+		dir = filepath.Dir(dir)
+	}
+	r, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		// It exists but does not resolve (a dangling or looping symlink).
+		return fmt.Errorf("restore %s: %s does not resolve (%v); restore manually", paths.DisplayHome(b.Target), paths.DisplayHome(dir), err)
+	}
+	if now := filepath.Join(r, tail); now != filepath.Clean(b.resolvedParent) {
+		return fmt.Errorf("restore %s: %s now resolves to %s (was %s); restore manually", paths.DisplayHome(b.Target), paths.DisplayHome(parent), paths.DisplayHome(now), paths.DisplayHome(b.resolvedParent))
+	}
+	return nil
+}
+
+// systemSymlinks are the standard macOS top-level symlinks and where they
+// lead.
+var systemSymlinks = map[string]string{"/tmp": "/private/tmp", "/var": "/private/var", "/etc": "/private/etc"}
+
+// systemLocation is where p is expected to resolve when only the standard
+// macOS symlinks (systemSymlinks) are followed.
+func systemLocation(p string) string {
+	for link, dest := range systemSymlinks {
+		if p == link {
+			return dest
+		}
+		if rest, ok := strings.CutPrefix(p, link+"/"); ok {
+			return filepath.Join(dest, rest)
+		}
+	}
+	return p
+}
+
+// checkLegacyParentSymlinks is the parent check for backups recorded without
+// a resolved parent. Below $HOME, b.realDirs (from the index) decide; a
+// target outside $HOME fails when one of its existing parent components is
+// a symlink that resolves anywhere but its systemLocation. Resolved paths
+// are compared, so /tmp, /var and /etc never trip it.
+func checkLegacyParentSymlinks(b FileBackupRecord) error {
+	target := filepath.Clean(b.Target)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if h := filepath.Clean(home); target == h || within(target, h) {
+			return nil
+		}
+	}
+	parent := filepath.Dir(target)
+	cur := string(filepath.Separator)
+	for _, part := range strings.Split(strings.TrimPrefix(parent, cur), string(filepath.Separator)) {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			return nil // restore creates the rest as real directories
+		}
+		if err != nil {
+			return fmt.Errorf("restore %s: %w", paths.DisplayHome(b.Target), err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		r, err := filepath.EvalSymlinks(cur)
+		if err != nil {
+			return fmt.Errorf("restore %s: %s does not resolve (%v); restore manually", paths.DisplayHome(b.Target), paths.DisplayHome(cur), err)
+		}
+		if want := systemLocation(cur); r != want {
+			return fmt.Errorf("restore %s: %s is a symlink to %s; restore manually or move it aside", paths.DisplayHome(b.Target), paths.DisplayHome(cur), paths.DisplayHome(r))
 		}
 	}
 	return nil
@@ -555,13 +672,23 @@ func RestoreFileBackup(stateDir string, b FileBackupRecord, now time.Time) (File
 		res.Unchanged = true
 		return res, nil
 	}
+	shown := paths.DisplayHome(b.Target)
+	// fail wraps a restore error; once the live path has been backed up the
+	// message says where that copy is, since the backup list now has it.
+	fail := func(format string, args ...any) error {
+		err := fmt.Errorf("restore %s: "+format, append([]any{shown}, args...)...)
+		if res.LiveBackup != "" {
+			err = fmt.Errorf("%w (the previous %s was backed up to %s first)", err, shown, paths.DisplayHome(res.LiveBackup))
+		}
+		return err
+	}
 	parent := filepath.Dir(b.Target)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return res, fmt.Errorf("restore %s: %w", b.Target, err)
+		return res, fail("%w", err)
 	}
 	stage, err := os.MkdirTemp(parent, "."+filepath.Base(b.Target)+".pourover-restore-")
 	if err != nil {
-		return res, fmt.Errorf("restore %s: %w", b.Target, err)
+		return res, fail("%w", err)
 	}
 	keepStage := false
 	defer func() {
@@ -571,30 +698,30 @@ func RestoreFileBackup(stateDir string, b FileBackupRecord, now time.Time) (File
 	}()
 	item := filepath.Join(stage, "item")
 	if err := exec.CopyTree(b.Path, item); err != nil {
-		return res, fmt.Errorf("restore %s: copy backup: %w", b.Target, err)
+		return res, fail("copy backup: %w", err)
 	}
 	// Moving a directory to another parent needs write permission on it
 	// (its ".." entry changes), so a read-only directory is made writable
 	// for the rename and gets its exact mode and times back afterwards.
 	itemInfo, err := os.Lstat(item)
 	if err != nil {
-		return res, fmt.Errorf("restore %s: %w", b.Target, err)
+		return res, fail("%w", err)
 	}
 	readOnlyDir := itemInfo.IsDir() && itemInfo.Mode().Perm()&0o700 != 0o700
 	if readOnlyDir {
 		if err := os.Chmod(item, itemInfo.Mode().Perm()|0o700); err != nil {
-			return res, fmt.Errorf("restore %s: %w", b.Target, err)
+			return res, fail("%w", err)
 		}
 	}
 	// The backup copy is ready: only now is the live path backed up.
 	if pv.LiveExists {
 		dest, err := exec.BackupCopy(stateDir, b.Target, now)
 		if err != nil {
-			return res, fmt.Errorf("back up current %s: %w", b.Target, err)
+			return res, fmt.Errorf("back up current %s: %w", shown, err)
 		}
 		res.LiveBackup = dest
 		if err := RecordFileBackup(stateDir, exec.FileBackup{Target: b.Target, Path: dest}, now); err != nil {
-			return res, fmt.Errorf("record backup of %s: %w", b.Target, err)
+			return res, fail("record backup: %w", err)
 		}
 	}
 	restored, err := swapIntoPlace(item, b.Target, filepath.Join(stage, "old"))
@@ -602,15 +729,15 @@ func RestoreFileBackup(stateDir string, b FileBackupRecord, now time.Time) (File
 		// When the live copy could not be moved back, the stage dir holds
 		// the only copy of it that the error message points at.
 		keepStage = !restored
-		return res, fmt.Errorf("restore %s: %w", b.Target, err)
+		return res, fail("%w", err)
 	}
 	if itemInfo.IsDir() {
 		// The exact mode, and the mtime in case the rename touched it.
 		if err := os.Chmod(b.Target, itemInfo.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky)); err != nil {
-			return res, fmt.Errorf("restore %s: set mode: %w", b.Target, err)
+			return res, fail("set mode: %w", err)
 		}
 		if err := os.Chtimes(b.Target, time.Time{}, itemInfo.ModTime()); err != nil {
-			return res, fmt.Errorf("restore %s: set times: %w", b.Target, err)
+			return res, fail("set times: %w", err)
 		}
 	}
 	return res, nil
@@ -653,7 +780,7 @@ func swapIntoPlace(item, target, old string) (restored bool, err error) {
 	}
 	if err := swapRename(item, target); err != nil {
 		if rerr := swapRename(old, target); rerr != nil {
-			return false, fmt.Errorf("%w (the previous copy is at %s: %v)", err, old, rerr)
+			return false, fmt.Errorf("%w (the previous copy is at %s: %v)", err, paths.DisplayHome(old), rerr)
 		}
 		if unlocked {
 			_ = os.Chmod(target, liveMode)
@@ -824,7 +951,7 @@ func PruneFileBackups(stateDir string, opts FileBackupPruneOptions) (FileBackupP
 	var errs []error
 	for _, v := range victims {
 		if err := removeTree(v.Path); err != nil {
-			errs = append(errs, fmt.Errorf("remove backup %s: %w", v.Path, err))
+			errs = append(errs, fmt.Errorf("remove backup %s: %w", paths.DisplayHome(v.Path), err))
 			continue
 		}
 		removeEmptyParents(filepath.Dir(v.Path), root)

@@ -92,7 +92,7 @@ func printHistory(out io.Writer, records []engine.HistoryRecord, asJSON bool) er
 			line += "  gen " + e.GenerationID
 		}
 		if e.Error != "" {
-			line += "  " + e.Error
+			line += "  " + tildeHomeText(e.Error)
 		}
 		fmt.Fprintln(out, line)
 	}

@@ -194,12 +194,14 @@ func loadDriftLine(configPath string) (string, []string) {
 	for _, w := range res.Warnings {
 		warnings = append(warnings, w.String())
 	}
-	return formatDriftLine(len(res.Plan.Actions), len(res.DeferredRemoves)), warnings
+	return formatDriftLine(len(res.Plan.Actions), len(res.DeferredRemoves), canOptInAtReview(res)), warnings
 }
 
-// formatDriftLine renders the drift strip for n planned actions and held
-// removals held back by the removal guard.
-func formatDriftLine(n, heldBack int) string {
+// formatDriftLine renders the drift strip for n planned actions and
+// heldBack removals held back by the removal guard. canOptIn is whether the
+// Apply review offers p for them (see canOptInAtReview); on the first apply
+// it does not, and only the CLI apply --prune includes them.
+func formatDriftLine(n, heldBack int, canOptIn bool) string {
 	line := "drift: " + plural(n, "action", "actions")
 	if n == 0 {
 		line = "drift: in sync (0 actions)"
@@ -208,7 +210,11 @@ func formatDriftLine(n, heldBack int) string {
 		if n == 0 {
 			line = "drift: in sync"
 		}
-		line += fmt.Sprintf(" · %s held back (use CLI apply --prune)", plural(heldBack, "removal", "removals"))
+		hint := "press Apply, then p to include them"
+		if !canOptIn {
+			hint = "held until the first apply succeeds, or use CLI apply --prune"
+		}
+		line += fmt.Sprintf(" · %s held back (%s)", plural(heldBack, "removal", "removals"), hint)
 	}
 	return line
 }

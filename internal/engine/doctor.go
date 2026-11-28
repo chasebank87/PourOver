@@ -125,6 +125,7 @@ func Doctor(in DoctorInputs) (DoctorReport, error) {
 	checks = append(checks, pamWatchIDDoctorCheck(manifest)...)
 	checks = append(checks, stateDoctorCheck(in.StateDir))
 	checks = append(checks, activationsDoctorCheck(in.StateDir)...)
+	checks = append(checks, rollbackDoctorCheck(in.StateDir)...)
 
 	if manifest.Backup.ICloud.Enabled {
 		path, enabled, err := backup.ResolveICloudDir(manifest)
@@ -238,7 +239,7 @@ func stateDoctorCheck(stateDir string) DoctorCheck {
 
 // activationsDoctorCheck warns about an activations.json that cannot be
 // read or parsed (nothing is reported while it is fine or missing). Apply
-// rebuilds a corrupt one from history, so it is advisory.
+// moves a corrupt one aside and rebuilds it from history, so it is advisory.
 func activationsDoctorCheck(stateDir string) []DoctorCheck {
 	if stateDir == "" {
 		return nil
@@ -248,7 +249,7 @@ func activationsDoctorCheck(stateDir string) []DoctorCheck {
 		return nil
 	}
 	path := state.ActivationsFile(stateDir)
-	fix := "move it aside; PourOver rebuilds it from history on the next apply"
+	fix := "PourOver moves it aside and rebuilds it from history on the next apply"
 	if !exists {
 		fix = "check its permissions"
 	}
@@ -257,6 +258,33 @@ func activationsDoctorCheck(stateDir string) []DoctorCheck {
 		OK:     true,
 		Warn:   true,
 		Detail: fmt.Sprintf("%s: %v (%s)", path, err, fix),
+	}}
+}
+
+// rollbackDoctorCheck warns when the default rollback target (see
+// ResolveRollbackTarget) is missing frozen file content, so pourover
+// rollback would fail. Nothing is reported when there is no target or it is
+// complete.
+func rollbackDoctorCheck(stateDir string) []DoctorCheck {
+	if stateDir == "" {
+		return nil
+	}
+	if _, err := os.Stat(stateDir); err != nil {
+		return nil
+	}
+	gen, err := ResolveRollbackTarget(stateDir, "")
+	if err != nil {
+		return nil
+	}
+	missing := missingGenerationBlob(stateDir, gen.ID, gen.Files)
+	if missing == "" {
+		return nil
+	}
+	return []DoctorCheck{{
+		Name:   "rollback",
+		OK:     true,
+		Warn:   true,
+		Detail: "default rollback target: " + incompleteGenerationError(gen.ID, missing).Error(),
 	}}
 }
 

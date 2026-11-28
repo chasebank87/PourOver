@@ -321,17 +321,17 @@ func TestFormatDriftLine(t *testing.T) {
 		want    string
 	}{
 		{0, 0, "drift: in sync (0 actions)"},
-		{0, 3, "drift: in sync · 3 removals held back (use CLI apply --prune)"},
+		{0, 3, "drift: in sync · 3 removals held back (press Apply, then p to include them)"},
 		{2, 0, "drift: 2 actions"},
-		{2, 1, "drift: 2 actions · 1 removal held back (use CLI apply --prune)"},
+		{2, 1, "drift: 2 actions · 1 removal held back (press Apply, then p to include them)"},
 		{1, 0, "drift: 1 action"},
 	}
 	for _, tc := range cases {
-		if got := formatDriftLine(tc.n, tc.held); got != tc.want {
+		if got := formatDriftLine(tc.n, tc.held, true); got != tc.want {
 			t.Fatalf("formatDriftLine(%d,%d) = %q, want %q", tc.n, tc.held, got, tc.want)
 		}
 	}
-	if renderHomeStatus(formatDriftLine(0, 3)) != styleWarning.Render(formatDriftLine(0, 3)) {
+	if renderHomeStatus(formatDriftLine(0, 3, true)) != styleWarning.Render(formatDriftLine(0, 3, true)) {
 		t.Fatal("held-back drift should render as a warning")
 	}
 }

@@ -222,8 +222,11 @@ func TestFinalizeApply_HealsCorruptActivations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(warns) != 1 || !strings.Contains(warns[0], "activations.json") || !strings.Contains(warns[0], "moved it to activations.json.corrupt-") {
-		t.Fatalf("warnings = %q, want one move-aside warning", warns)
+	if len(warns) != 2 || !strings.Contains(warns[0], "activations.json") || !strings.Contains(warns[0], "moved it to "+state.ActivationsFile(stateDir)+".corrupt-") || !strings.HasSuffix(warns[0], "and rebuilt it from history") {
+		t.Fatalf("warnings = %q, want a move-aside warning", warns)
+	}
+	if warns[1] != "warning: skipped generation prune: activation log was rebuilt this run" {
+		t.Fatalf("warnings = %q, want a skipped-prune warning", warns)
 	}
 	matches, _ := filepath.Glob(state.ActivationsFile(stateDir) + ".corrupt-*")
 	if len(matches) != 1 {
@@ -264,7 +267,7 @@ func TestDoctor_WarnsOnCorruptActivations(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := find()
-	if c == nil || !c.OK || !c.Warn || !strings.Contains(c.Detail, state.ActivationsFile(stateDir)) || !strings.Contains(c.Detail, "move it aside; PourOver rebuilds it from history on the next apply") {
+	if c == nil || !c.OK || !c.Warn || !strings.Contains(c.Detail, state.ActivationsFile(stateDir)) || !strings.Contains(c.Detail, "(PourOver moves it aside and rebuilds it from history on the next apply)") {
 		t.Fatalf("activations check = %+v, want a warning naming the file and the fix", c)
 	}
 }

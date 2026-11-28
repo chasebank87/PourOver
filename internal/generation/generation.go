@@ -3,6 +3,7 @@
 package generation
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -535,42 +536,73 @@ func Load(stateDir, id string) (Manifest, error) {
 	return man, nil
 }
 
-// MaxBlobSize is the largest generation blob ReadBlob reads.
-const MaxBlobSize = 64 << 20
-
-// ReadBlob returns blob bytes for hash in generation id. Only regular files
-// are read: the open is non-blocking, so a FIFO (or socket or device) in the
-// blob store is an error instead of a hang, and a blob larger than
-// MaxBlobSize is an error.
-func ReadBlob(stateDir, id, hash string) ([]byte, error) {
-	data, err := readBlobFile(BlobPath(stateDir, id, hash))
+// OpenBlob opens the blob for hash in generation id for streaming. Only
+// regular files are opened: the open is non-blocking, so a FIFO (or socket or
+// device) in the blob store is an error instead of a hang. Blobs of any size
+// are allowed; read them with CopyVerified so the content is checked.
+func OpenBlob(stateDir, id, hash string) (*os.File, error) {
+	f, err := openRegular(BlobPath(stateDir, id, hash))
 	if err != nil {
 		return nil, fmt.Errorf("read generation blob %s/%s: %w", id, hash, err)
 	}
-	return data, nil
+	return f, nil
 }
 
-func readBlobFile(path string) ([]byte, error) {
+func openRegular(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
+		_ = f.Close()
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
+		_ = f.Close()
 		return nil, fmt.Errorf("not a regular file (%s)", info.Mode().Type())
 	}
-	data, err := io.ReadAll(io.LimitReader(f, MaxBlobSize+1))
+	return f, nil
+}
+
+// CopyVerified streams r into w, hashing while copying, and returns the
+// number of bytes copied. When the SHA-256 of the bytes is not hash it is an
+// error; w has then received the wrong bytes and must be discarded.
+func CopyVerified(w io.Writer, r io.Reader, hash string) (int64, error) {
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(w, h), r)
 	if err != nil {
+		return n, err
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != hash {
+		return n, fmt.Errorf("blob content hash mismatch: want %s, got %s", hash, got)
+	}
+	return n, nil
+}
+
+// CopyBlob streams the blob for hash in generation id into w (see OpenBlob
+// and CopyVerified) and returns the number of bytes copied.
+func CopyBlob(w io.Writer, stateDir, id, hash string) (int64, error) {
+	f, err := OpenBlob(stateDir, id, hash)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	n, err := CopyVerified(w, f, hash)
+	if err != nil {
+		return n, fmt.Errorf("read generation blob %s/%s: %w", id, hash, err)
+	}
+	return n, nil
+}
+
+// ReadBlob returns the blob bytes for hash in generation id, verified like
+// CopyBlob. It buffers the whole blob; apply streams with CopyBlob instead.
+func ReadBlob(stateDir, id, hash string) ([]byte, error) {
+	var buf bytes.Buffer
+	if _, err := CopyBlob(&buf, stateDir, id, hash); err != nil {
 		return nil, err
 	}
-	if len(data) > MaxBlobSize {
-		return nil, fmt.Errorf("blob is larger than %d MiB", MaxBlobSize>>20)
-	}
-	return data, nil
+	return buf.Bytes(), nil
 }
 
 // SetCurrent writes stateDir/current with the generation id.

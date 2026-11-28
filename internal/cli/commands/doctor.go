@@ -3,6 +3,7 @@ package commands
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -117,7 +118,7 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 	}
 	homePaths := []string{stateDir, configPath, filepath.Dir(configPath)}
 	for _, c := range report.Checks {
-		detail := withHomeTilde(c.Detail, homePaths...)
+		detail := withHomeTilde(c.Detail, append(homePaths, doctorCheckPath(c))...)
 		line := fmt.Sprintf("[%s] %s: %s", strings.ToUpper(doctorStatus(c)), c.Name, detail)
 		if fancy {
 			switch {
@@ -162,6 +163,65 @@ func withHomeTilde(s string, abs ...string) string {
 		}
 	}
 	return s
+}
+
+// doctorCheckPath is the path a passing check reports as its whole detail
+// (the resolved iCloud backup directory), or "" for other checks.
+func doctorCheckPath(c engine.DoctorCheck) string {
+	if c.Name == "icloud" && c.OK && filepath.IsAbs(c.Detail) {
+		return c.Detail
+	}
+	return ""
+}
+
+// tildeHomeText replaces each $HOME path in free text (an error message, a
+// history record) with ~ for text output: "/Users/me/x" becomes "~/x". Only
+// whole path prefixes are replaced: the home path must start the text or
+// follow a character that cannot be part of a path, and end it or be
+// followed by a separator or a non-path character. An export PATH="..."
+// hint is kept as is, since ~ inside the double quotes would not expand.
+func tildeHomeText(s string) string {
+	const hint = `export PATH="`
+	if i := strings.Index(s, hint); i >= 0 {
+		start := i + len(hint)
+		end := len(s)
+		if j := strings.IndexByte(s[start:], '"'); j >= 0 {
+			end = start + j + 1
+		}
+		return tildeHomeText(s[:i]) + s[i:end] + tildeHomeText(s[end:])
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" || home == "/" {
+		return s
+	}
+	home = strings.TrimRight(home, "/")
+	var b strings.Builder
+	for {
+		i := strings.Index(s, home)
+		if i < 0 {
+			b.WriteString(s)
+			return b.String()
+		}
+		end := i + len(home)
+		before := i == 0 || !isHomePathByte(s[i-1])
+		after := end == len(s) || s[end] == '/' || !isHomePathByte(s[end])
+		b.WriteString(s[:i])
+		if before && after {
+			b.WriteString("~")
+		} else {
+			b.WriteString(home)
+		}
+		s = s[end:]
+	}
+}
+
+// isHomePathByte reports whether c may appear inside a path name token.
+func isHomePathByte(c byte) bool {
+	switch {
+	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		return true
+	}
+	return strings.IndexByte("/._-~+@", c) >= 0 || c >= 0x80
 }
 
 func stringsTrim(b []byte) string {

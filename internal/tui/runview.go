@@ -138,7 +138,7 @@ type applyReview struct {
 	top      int
 	diffTop  int
 	// canOptIn: p may include the held-back removes (see
-	// engine.CanOptInDeferredRemoves); optIn: the user toggled them in.
+	// canOptInAtReview); optIn: the user toggled them in.
 	canOptIn bool
 	optIn    bool
 }
@@ -465,7 +465,7 @@ func runApplyFlow(env *runEnv, stateDir string) {
 		env.done("", err)
 		return
 	}
-	if len(res.Plan.Actions) == 0 && !engine.CanOptInDeferredRemoves(res) {
+	if len(res.Plan.Actions) == 0 && !canOptInAtReview(res) {
 		env.reportPlanNotes(res)
 		env.send(phaseMsg{phase: "apply"})
 		_, err := applyPlanFn(env, res, stateDir, state.HistoryKindApply)

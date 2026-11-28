@@ -174,3 +174,25 @@ func TestSameXattrs(t *testing.T) {
 		t.Fatal("same xattrs: want same")
 	}
 }
+
+func TestCopyTreeSupported_ShowsHomeAsTilde(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, "d")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Skipf("socket: %v", err)
+	}
+	defer unix.Close(fd)
+	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: "sock"}); err != nil {
+		t.Skipf("bind: %v", err)
+	}
+	err = CopyTreeSupported(dir)
+	if err == nil || !strings.HasPrefix(err.Error(), "~/d/sock: unsupported file type") {
+		t.Fatalf("CopyTreeSupported = %v, want it to start with ~/d/sock", err)
+	}
+}

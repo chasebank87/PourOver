@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/exec"
+	"github.com/chasebank87/PourOver/internal/paths"
 	"golang.org/x/sys/unix"
 )
 
@@ -611,5 +612,225 @@ func TestPreviewFileRestore_MetadataOnlyDifferencesNeedRestore(t *testing.T) {
 	}
 	if differs() {
 		t.Fatal("xattr difference survived restore")
+	}
+}
+
+// dropResolvedParents rewrites the backups index the way older versions
+// wrote it: without resolved_parent (and, when realParents is false, without
+// real_parents).
+func dropResolvedParents(t *testing.T, stateDir string, realParents bool) {
+	t.Helper()
+	index, err := readFileBackupIndex(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []fileBackupIndexEntry
+	for _, e := range index {
+		e.ResolvedParent = ""
+		if !realParents {
+			e.RealParents = nil
+		}
+		entries = append(entries, e)
+	}
+	if err := writeFileBackupIndex(stateDir, entries); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// redirectParentOutsideHome backs up root/abs/dir/rc (outside $HOME, which
+// is root/home), then replaces root/abs/dir with a symlink to root/redirect
+// holding its own rc. It returns the target and the redirected directory.
+func redirectParentOutsideHome(t *testing.T, root, stateDir string, at time.Time) (string, string) {
+	t.Helper()
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	target := filepath.Join(root, "abs", "dir", "rc")
+	writeTestFile(t, target, "live at backup time")
+	makeBackup(t, stateDir, target, "backup", at, true)
+	redirect := filepath.Join(root, "redirect")
+	writeTestFile(t, filepath.Join(redirect, "rc"), "keep")
+	if err := os.RemoveAll(filepath.Dir(target)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(redirect, filepath.Dir(target)); err != nil {
+		t.Fatal(err)
+	}
+	return target, redirect
+}
+
+func assertRedirectUntouched(t *testing.T, stateDir, redirect string) {
+	t.Helper()
+	if got, _ := os.ReadFile(filepath.Join(redirect, "rc")); string(got) != "keep" {
+		t.Fatalf("redirected rc = %q, restore wrote through the symlink", got)
+	}
+	if ents, _ := os.ReadDir(redirect); len(ents) != 1 {
+		t.Fatalf("redirected dir gained entries: %v", ents)
+	}
+	if n := storedBackupCount(t, stateDir); n != 1 {
+		t.Fatalf("%d backups, want 1", n)
+	}
+}
+
+func TestRestoreFileBackup_RefusesParentNowSymlinkOutsideHome(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	target, redirect := redirectParentOutsideHome(t, root, stateDir, at)
+
+	b, err := ResolveFileBackup(stateDir, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PreviewFileRestore(b); err == nil || !strings.Contains(err.Error(), "now resolves to") {
+		t.Fatalf("preview err = %v, want now resolves to", err)
+	}
+	_, err = RestoreFileBackup(stateDir, b, at.Add(time.Hour))
+	if err == nil || !strings.Contains(err.Error(), filepath.Dir(target)+" now resolves to") || !strings.Contains(err.Error(), "restore manually") {
+		t.Fatalf("restore err = %v, want refusal naming %s", err, filepath.Dir(target))
+	}
+	assertRedirectUntouched(t, stateDir, redirect)
+}
+
+func TestRestoreFileBackup_LegacyIndexRefusesParentNowSymlinkOutsideHome(t *testing.T) {
+	for _, realParents := range []bool{true, false} {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		target, redirect := redirectParentOutsideHome(t, root, stateDir, at)
+		dropResolvedParents(t, stateDir, realParents)
+
+		b, err := ResolveFileBackup(stateDir, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = RestoreFileBackup(stateDir, b, at.Add(time.Hour))
+		if err == nil || !strings.Contains(err.Error(), filepath.Dir(target)+" is a symlink to") {
+			t.Fatalf("restore err = %v, want refusal naming %s", err, filepath.Dir(target))
+		}
+		assertRedirectUntouched(t, stateDir, redirect)
+	}
+}
+
+// t.TempDir is under /var (a symlink to /private/var) on macOS: a legacy
+// backup outside $HOME must still restore through it.
+func TestRestoreFileBackup_LegacyIndexOutsideHomeAllowsSystemSymlinks(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	stateDir := filepath.Join(root, "state")
+	target := filepath.Join(root, "abs", "dir", "rc")
+	writeTestFile(t, target, "live")
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	makeBackup(t, stateDir, target, "backup", at, true)
+	dropResolvedParents(t, stateDir, false)
+	writeTestFile(t, target, "changed")
+
+	b, err := ResolveFileBackup(stateDir, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreFileBackup(stateDir, b, at.Add(time.Hour)); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "backup" {
+		t.Fatalf("restored = %q", got)
+	}
+	if got := systemLocation("/tmp/x"); got != "/private/tmp/x" {
+		t.Fatalf("systemLocation(/tmp/x) = %q", got)
+	}
+}
+
+func TestRestoreFileBackup_NestedEntryRefusesRedirectedAncestorOutsideHome(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	stateDir := filepath.Join(root, "state")
+	target := filepath.Join(root, "abs", "app")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	dir := makeDirBackup(t, stateDir, at.Format(testSlotLayout), target, at)
+	writeTestFile(t, filepath.Join(dir, "sub", "f"), "backup")
+	// root/abs becomes a symlink to a tree with the same layout.
+	redirect := filepath.Join(root, "redirect")
+	writeTestFile(t, filepath.Join(redirect, "app", "sub", "f"), "keep")
+	if err := os.RemoveAll(filepath.Join(root, "abs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(redirect, filepath.Join(root, "abs")); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := ResolveFileBackup(stateDir, filepath.Join(dir, "sub", "f"))
+	if err != nil || b.Target != filepath.Join(target, "sub", "f") {
+		t.Fatalf("resolve = %+v (%v)", b, err)
+	}
+	if _, err := RestoreFileBackup(stateDir, b, at.Add(time.Hour)); err == nil || !strings.Contains(err.Error(), "now resolves to") {
+		t.Fatalf("restore err = %v, want refusal", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(redirect, "app", "sub", "f")); string(got) != "keep" {
+		t.Fatalf("redirected f = %q", got)
+	}
+}
+
+// Parent directories removed since the backup are recreated: they resolve
+// through their nearest existing ancestor, which has not moved.
+func TestRestoreFileBackup_RecreatesMissingParentsOutsideHome(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	stateDir := filepath.Join(root, "state")
+	target := filepath.Join(root, "abs", "a", "b", "rc")
+	writeTestFile(t, target, "live")
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	makeBackup(t, stateDir, target, "backup", at, true)
+	if err := os.RemoveAll(filepath.Join(root, "abs", "a")); err != nil {
+		t.Fatal(err)
+	}
+	b, err := ResolveFileBackup(stateDir, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreFileBackup(stateDir, b, at.Add(time.Hour)); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "backup" {
+		t.Fatalf("restored = %q", got)
+	}
+}
+
+func TestRestoreFileBackup_SwapFailureNamesRecoveryBackup(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	t.Setenv("HOME", home)
+	stateDir := filepath.Join(root, "state")
+	target := filepath.Join(home, ".config", "app")
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	dir := makeDirBackup(t, stateDir, at.Format(testSlotLayout), target, at)
+	writeTestFile(t, filepath.Join(dir, "a"), "backup")
+	writeTestFile(t, filepath.Join(target, "b"), "live")
+
+	orig := swapRename
+	t.Cleanup(func() { swapRename = orig })
+	swapRename = func(from, to string) error {
+		if filepath.Base(from) == "item" {
+			return errors.New("injected install failure")
+		}
+		return orig(from, to)
+	}
+	b, err := ResolveFileBackup(stateDir, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := RestoreFileBackup(stateDir, b, at.Add(time.Hour))
+	if err == nil || res.LiveBackup == "" {
+		t.Fatalf("restore = %+v (%v), want a failure after the live backup", res, err)
+	}
+	want := "~/.config/app was backed up to " + paths.DisplayHome(res.LiveBackup) + " first"
+	if !strings.HasPrefix(err.Error(), "restore ~/.config/app: ") || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v, want it to contain %q", err, want)
+	}
+	if got, _ := os.ReadFile(filepath.Join(res.LiveBackup, "b")); string(got) != "live" {
+		t.Fatalf("recovery backup b = %q", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(target, "b")); string(got) != "live" {
+		t.Fatalf("live b = %q", got)
 	}
 }

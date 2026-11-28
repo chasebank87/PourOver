@@ -151,7 +151,7 @@ func TestApplyFlow_OptInOverridesSavedDecline(t *testing.T) {
 }
 
 func TestPluralCounts(t *testing.T) {
-	if got := formatDriftLine(1, 1); got != "drift: 1 action · 1 removal held back (use CLI apply --prune)" {
+	if got := formatDriftLine(1, 1, true); got != "drift: 1 action · 1 removal held back (press Apply, then p to include them)" {
 		t.Fatalf("drift = %q", got)
 	}
 	if got := heldBackSummary(1); !strings.HasPrefix(got, "1 removal held back") {

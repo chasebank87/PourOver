@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/chasebank87/PourOver/internal/paths"
 	"golang.org/x/sys/unix"
 )
 
@@ -47,7 +48,7 @@ func copyableType(m os.FileMode) bool {
 }
 
 func unsupportedTypeError(p string, info os.FileInfo) error {
-	return fmt.Errorf("%s: unsupported file type %s (only regular files, directories, symlinks and FIFOs can be copied)", p, info.Mode().Type())
+	return fmt.Errorf("%s: unsupported file type %s (only regular files, directories, symlinks and FIFOs can be copied)", paths.DisplayHome(p), info.Mode().Type())
 }
 
 // exactMode is the part of an os.FileMode that os.Chmod can set.

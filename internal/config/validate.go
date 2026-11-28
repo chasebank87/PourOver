@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -78,6 +80,7 @@ func Validate(m *Manifest) error {
 			errs = append(errs, err)
 		}
 	}
+	errs = append(errs, validateFileTargetOverlaps(m.Files)...)
 
 	errs = append(errs, validateMacOS(m.MacOS)...)
 
@@ -255,4 +258,89 @@ func validateSettingValue(v SettingValue, field string) error {
 	default:
 		return fmt.Errorf("%s: unsupported value kind %q", field, v.Kind)
 	}
+}
+
+// declaredTarget is one files.links / files.managed / files.templates target.
+type declaredTarget struct {
+	raw   string // as written
+	norm  string // see normalizeTarget
+	field string // e.g. "links[2]"
+}
+
+// validateFileTargetOverlaps rejects two file declarations whose targets are
+// the same path or where one contains the other (a directory link holding a
+// managed file, say): both would write the same file and the result would
+// depend on apply order. files.unlink entries are not checked here.
+func validateFileTargetOverlaps(f Files) []error {
+	home, _ := os.UserHomeDir()
+	var targets []declaredTarget
+	add := func(section string, i int, target string) {
+		if strings.TrimSpace(target) == "" {
+			return // reported as empty already
+		}
+		targets = append(targets, declaredTarget{
+			raw:   target,
+			norm:  normalizeTarget(target, home),
+			field: fmt.Sprintf("%s[%d]", section, i+1),
+		})
+	}
+	for i, l := range f.Links {
+		add("links", i, l.Target)
+	}
+	for i, mf := range f.Managed {
+		add("managed", i, mf.Target)
+	}
+	for i, tf := range f.Templates {
+		add("templates", i, tf.Target)
+	}
+
+	var errs []error
+	for i := 0; i < len(targets); i++ {
+		for j := i + 1; j < len(targets); j++ {
+			a, b := targets[i], targets[j]
+			var rel string
+			switch {
+			case a.norm == b.norm:
+				rel = "and"
+			case pathContains(a.norm, b.norm):
+				rel = "contains"
+			case pathContains(b.norm, a.norm):
+				a, b, rel = b, a, "contains"
+			default:
+				continue
+			}
+			errs = append(errs, fmt.Errorf("file targets overlap: %s (%s) %s %s (%s)", a.raw, a.field, rel, b.raw, b.field))
+		}
+	}
+	return errs
+}
+
+// normalizeTarget expands a leading ~, $HOME or ${HOME} to home and cleans
+// the path, so "~/.x", "$HOME/.x" and "/Users/me/.x/" compare equal. Without
+// a home directory the prefixes still map to one shared placeholder.
+func normalizeTarget(target, home string) string {
+	target = strings.TrimSpace(target)
+	if home == "" {
+		home = "/\x00home"
+	}
+	for _, prefix := range []string{"~", "${HOME}", "$HOME"} {
+		if target == prefix {
+			return filepath.Clean(home)
+		}
+		if strings.HasPrefix(target, prefix+"/") {
+			return filepath.Join(home, target[len(prefix)+1:])
+		}
+	}
+	return filepath.Clean(target)
+}
+
+// pathContains reports whether dir is a strict ancestor of path (both clean).
+func pathContains(dir, path string) bool {
+	if dir == path {
+		return false
+	}
+	if dir == string(filepath.Separator) {
+		return strings.HasPrefix(path, dir)
+	}
+	return strings.HasPrefix(path, dir+string(filepath.Separator))
 }

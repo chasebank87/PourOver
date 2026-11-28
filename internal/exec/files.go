@@ -121,14 +121,16 @@ func ApplyFileLinks(ctx context.Context, p plan.Plan, opts FileApplyOptions, pro
 			continue
 		}
 
-		data, mode, err := loadFilePayload(a, opts)
+		payload, mode, err := loadFilePayload(a, opts)
 		if err != nil {
 			reportFailure(progress, err)
 			errs = append(errs, err)
 			continue
 		}
 
-		if err := writeManagedBytes(targetPath, data, mode, opts.writeOptions(a, progress), "link activate"); err != nil {
+		err = writeManagedPayload(targetPath, payload, mode, opts.writeOptions(a, progress), "link activate")
+		payload.close()
+		if err != nil {
 			reportFailure(progress, err)
 			errs = append(errs, err)
 			continue
@@ -138,31 +140,64 @@ func ApplyFileLinks(ctx context.Context, p plan.Plan, opts FileApplyOptions, pro
 	return written, errors.Join(errs...)
 }
 
-func loadFilePayload(a plan.Action, opts FileApplyOptions) ([]byte, os.FileMode, error) {
+// filePayload is the content one file action writes: either bytes in memory
+// or an open generation blob that is streamed into the target's temp file
+// (never buffered whole, so blobs of any size apply).
+type filePayload struct {
+	data []byte
+	blob *os.File // when set, streamed and verified against hash
+	hash string   // SHA-256 of the content
+}
+
+func bytesPayload(data []byte) filePayload {
+	return filePayload{data: data, hash: generation.HashBytes(data)}
+}
+
+// writeTo writes the content to w. A blob is hashed while copying; a
+// mismatch with the expected hash is an error.
+func (p filePayload) writeTo(w io.Writer) error {
+	if p.blob != nil {
+		_, err := generation.CopyVerified(w, p.blob, p.hash)
+		return err
+	}
+	_, err := w.Write(p.data)
+	return err
+}
+
+func (p filePayload) close() {
+	if p.blob != nil {
+		_ = p.blob.Close()
+	}
+}
+
+// loadFilePayload returns a's content and mode. A generation blob is opened
+// (and checked to be a regular file) here, before any filesystem change, but
+// read only when written; the caller must close the payload.
+func loadFilePayload(a plan.Action, opts FileApplyOptions) (filePayload, os.FileMode, error) {
 	mode := parseFileMode(a.Kind)
 	if opts.GenerationID != "" && a.Value != "" {
-		data, err := generation.ReadBlob(opts.StateDir, opts.GenerationID, a.Value)
+		f, err := generation.OpenBlob(opts.StateDir, opts.GenerationID, a.Value)
 		if err != nil {
-			return nil, 0, err
+			return filePayload{}, 0, err
 		}
-		return data, mode, nil
+		return filePayload{blob: f, hash: a.Value}, mode, nil
 	}
 	configDir, err := filepath.Abs(opts.ConfigDir)
 	if err != nil {
-		return nil, 0, fmt.Errorf("config directory: %w", err)
+		return filePayload{}, 0, fmt.Errorf("config directory: %w", err)
 	}
 	sourcePath, err := resolveLinkSource(a.Source, configDir)
 	if err != nil {
-		return nil, 0, err
+		return filePayload{}, 0, err
 	}
 	data, err := os.ReadFile(sourcePath)
 	if err != nil {
-		return nil, 0, fmt.Errorf("read source %s: %w", a.Source, err)
+		return filePayload{}, 0, fmt.Errorf("read source %s: %w", a.Source, err)
 	}
 	if info, err := os.Stat(sourcePath); err == nil {
 		mode = info.Mode().Perm()
 	}
-	return data, mode, nil
+	return bytesPayload(data), mode, nil
 }
 
 func parseFileMode(kind string) os.FileMode {
@@ -439,14 +474,16 @@ func ApplyManagedCopies(ctx context.Context, p plan.Plan, opts FileApplyOptions,
 			continue
 		}
 
-		data, mode, err := loadFilePayload(a, opts)
+		payload, mode, err := loadFilePayload(a, opts)
 		if err != nil {
 			reportFailure(progress, err)
 			errs = append(errs, err)
 			continue
 		}
 
-		if err := writeManagedBytes(targetPath, data, mode, opts.writeOptions(a, progress), "managed copy"); err != nil {
+		err = writeManagedPayload(targetPath, payload, mode, opts.writeOptions(a, progress), "managed copy")
+		payload.close()
+		if err != nil {
 			reportFailure(progress, err)
 			errs = append(errs, err)
 			continue
@@ -538,10 +575,10 @@ func ApplyTemplateWrites(ctx context.Context, p plan.Plan, opts FileApplyOptions
 			continue
 		}
 
-		var data []byte
+		var payload filePayload
 		var mode os.FileMode = 0o644
 		if opts.GenerationID != "" && a.Value != "" {
-			data, mode, err = loadFilePayload(a, opts)
+			payload, mode, err = loadFilePayload(a, opts)
 			if err != nil {
 				reportFailure(progress, err)
 				errs = append(errs, err)
@@ -583,10 +620,12 @@ func ApplyTemplateWrites(ctx context.Context, p plan.Plan, opts FileApplyOptions
 				errs = append(errs, err)
 				continue
 			}
-			data = []byte(rendered)
+			payload = bytesPayload([]byte(rendered))
 		}
 
-		if err := writeManagedBytes(targetPath, data, mode, opts.writeOptions(a, progress), "template write"); err != nil {
+		err = writeManagedPayload(targetPath, payload, mode, opts.writeOptions(a, progress), "template write")
+		payload.close()
+		if err != nil {
 			reportFailure(progress, err)
 			errs = append(errs, err)
 			continue
@@ -612,6 +651,12 @@ func ApplyTemplateWrites(ctx context.Context, p plan.Plan, opts FileApplyOptions
 //
 // op is used in error messages (e.g. "managed copy" or "template write").
 func writeManagedBytes(targetPath string, data []byte, mode os.FileMode, o ManagedCopyOptions, op string) error {
+	return writeManagedPayload(targetPath, bytesPayload(data), mode, o, op)
+}
+
+// writeManagedPayload is writeManagedBytes for any payload; a generation
+// blob is streamed into the temp file and verified before the rename.
+func writeManagedPayload(targetPath string, payload filePayload, mode os.FileMode, o ManagedCopyOptions, op string) error {
 	if o.Now.IsZero() {
 		o.Now = time.Now()
 	}
@@ -620,7 +665,7 @@ func writeManagedBytes(targetPath string, data []byte, mode os.FileMode, o Manag
 	}
 
 	if o.ModeOnly {
-		done, err := chmodIfSameBytes(targetPath, data, mode, o)
+		done, err := chmodIfSameHash(targetPath, payload.hash, mode, o)
 		if err != nil {
 			return fmt.Errorf("%s %s: %w", op, targetPath, err)
 		}
@@ -656,7 +701,7 @@ func writeManagedBytes(targetPath string, data []byte, mode os.FileMode, o Manag
 		_ = tmp.Close()
 		return fmt.Errorf("%s %s: chmod temp: %w", op, targetPath, err)
 	}
-	if _, err := tmp.Write(data); err != nil {
+	if err := payload.writeTo(tmp); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("%s %s: write temp: %w", op, targetPath, err)
 	}
@@ -665,7 +710,7 @@ func writeManagedBytes(targetPath string, data []byte, mode os.FileMode, o Manag
 	}
 
 	if info, err := os.Lstat(targetPath); err == nil {
-		if err := prepareTarget(targetPath, info, generation.HashBytes(data), o); err != nil {
+		if err := prepareTarget(targetPath, info, payload.hash, o); err != nil {
 			return fmt.Errorf("%s %s: %w", op, targetPath, err)
 		}
 	} else if !os.IsNotExist(err) {
@@ -736,10 +781,10 @@ func liveNeedsBackup(path, newHash, appliedHash string) (bool, error) {
 	return appliedHash == "" || live != appliedHash, nil
 }
 
-// chmodIfSameBytes sets mode on targetPath when it is a regular file that
-// already holds data and is not reached through a legacy PourOver directory
-// link. done is false when a full write is needed instead.
-func chmodIfSameBytes(targetPath string, data []byte, mode os.FileMode, o ManagedCopyOptions) (bool, error) {
+// chmodIfSameHash sets mode on targetPath when it is a regular file whose
+// content has SHA-256 hash and is not reached through a legacy PourOver
+// directory link. done is false when a full write is needed instead.
+func chmodIfSameHash(targetPath, hash string, mode os.FileMode, o ManagedCopyOptions) (bool, error) {
 	info, err := os.Lstat(targetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -761,7 +806,7 @@ func chmodIfSameBytes(targetPath string, data []byte, mode os.FileMode, o Manage
 	if err != nil {
 		return false, err
 	}
-	if got != generation.HashBytes(data) {
+	if got != hash {
 		return false, nil
 	}
 	if err := os.Chmod(targetPath, mode); err != nil {

@@ -31,6 +31,11 @@ type ImportOptions struct {
 	// FileSelect optionally filters candidates after discovery (interactive picker).
 	// Receives candidates not already skipped as managed (unless Force).
 	FileSelect func(candidates []configimport.FileCandidate) ([]configimport.FileCandidate, error)
+	// BeforeWrite, when set, runs once every check has passed and right
+	// before the config is read for patching and written (never in a dry
+	// run). The CLI scaffolds a missing config dir here, so a refused import
+	// leaves nothing behind.
+	BeforeWrite func() error
 }
 
 // ImportFileLine is one discovered file candidate considered for import.
@@ -74,7 +79,8 @@ type ImportResult struct {
 }
 
 // Import discovers brew packages and/or home config files and writes PourOver config.
-// Callers should scaffold a missing config directory before Import when not dry-running.
+// Callers must scaffold a missing config directory before Import when not
+// dry-running, either beforehand or from opts.BeforeWrite.
 func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (ImportResult, error) {
 	if !opts.Packages && !opts.Files {
 		return ImportResult{}, fmt.Errorf("nothing to import: enable packages and/or files")
@@ -247,12 +253,27 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 				imported = append(imported, outcome.Link)
 			}
 		}
-		// Refuse before anything is written when a copy would replace a
-		// source another declaration (or another target in this import) uses.
+		replaceAll := opts.Force && opts.FilesAll && len(opts.FileTargets) == 0 && opts.FileSelect == nil
+		// Refuse before anything is written when an imported target would
+		// overlap one another declaration manages (links are all replaced
+		// under replaceAll, so only managed files and templates remain), or
+		// when a copy would replace a source another declaration (or another
+		// target in this import) uses.
+		overlapWith := existingSources
+		if replaceAll {
+			overlapWith = nil
+			for _, e := range existingSources {
+				if e.Kind != "link" {
+					overlapWith = append(overlapWith, e)
+				}
+			}
+		}
+		if err := configimport.CheckTargetOverlaps(home, outcomes, overlapWith); err != nil {
+			return ImportResult{}, err
+		}
 		if err := configimport.CheckSourceConflicts(opts.ConfigDir, home, outcomes, existingSources); err != nil {
 			return ImportResult{}, err
 		}
-		replaceAll := opts.Force && opts.FilesAll && len(opts.FileTargets) == 0 && opts.FileSelect == nil
 		var added []config.FileLink
 		if opts.Force {
 			// Force replaces the full link set with newly imported plus any
@@ -276,6 +297,12 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 		result.ImportedLinks = imported
 		result.ReplacedLinks = replaceAll
 		filesChanged = len(imported) > 0 || replaceAll
+	}
+
+	if !opts.DryRun && opts.BeforeWrite != nil {
+		if err := opts.BeforeWrite(); err != nil {
+			return ImportResult{}, err
+		}
 	}
 
 	var rootBody []byte
@@ -350,7 +377,7 @@ func selectFileCandidates(opts ImportOptions, selectable []configimport.FileCand
 	if len(opts.FileTargets) > 0 {
 		chosen := configimport.FilterCandidatesByTargets(selectable, opts.FileTargets)
 		if len(chosen) == 0 {
-			return nil, fmt.Errorf("no matching file targets among %d candidate(s)", len(selectable))
+			return nil, fmt.Errorf("no matching file targets among %s", countNoun(len(selectable), "candidate", "candidates"))
 		}
 		return chosen, nil
 	}
