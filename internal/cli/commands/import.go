@@ -43,6 +43,7 @@ By default a re-import merges: newly discovered packages and file targets are
 added; existing declarations are kept (nothing is removed from config).
 Use --force to replace packages (and, with --files-all, the full link set).
 Use --dry-run to preview.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runImport(cmd, importFlags{
 				packages: doPackages,
@@ -78,7 +79,7 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 		return fmt.Errorf("nothing to import: enable --packages and/or --files")
 	}
 
-	configFlag, err := cmd.Root().PersistentFlags().GetString("config")
+	configFlag, err := configFlagPath(cmd)
 	if err != nil {
 		return err
 	}
@@ -101,6 +102,13 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 
 	if verbose {
 		ui.Mutedf(cmd.ErrOrStderr(), "import into %s", cfgDir)
+	}
+	if !flags.dryRun {
+		release, err := acquireDefaultRunLock()
+		if err != nil {
+			return err
+		}
+		defer release()
 	}
 
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
@@ -137,10 +145,6 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 				items := ui.BuildFilePickItems(cands, managed)
 				return ui.PickFileCandidates(items)
 			}
-		} else if flags.packages {
-			// Packages-only path when files requested without selection on non-TTY:
-			// require explicit targets or --files-all.
-			return fmt.Errorf("file import on a non-TTY requires --target or --files-all")
 		} else {
 			return fmt.Errorf("file import on a non-TTY requires --target or --files-all")
 		}
@@ -225,6 +229,7 @@ func newImportMacOSCmd() *cobra.Command {
 
 By default merges newly discovered keys (add-only). Use --force to replace curated
 macos.defaults sections with the snapshot. Use --dry-run to preview without writing.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runImportMacOS(cmd, importMacOSFlags{dryRun: dryRun, force: force}, discovery.NewExecDefaultsRunner())
 		},
@@ -235,7 +240,7 @@ macos.defaults sections with the snapshot. Use --dry-run to preview without writ
 }
 
 func runImportMacOS(cmd *cobra.Command, flags importMacOSFlags, runner discovery.DefaultsRunner) error {
-	configFlag, err := cmd.Root().PersistentFlags().GetString("config")
+	configFlag, err := configFlagPath(cmd)
 	if err != nil {
 		return err
 	}
@@ -258,6 +263,13 @@ func runImportMacOS(cmd *cobra.Command, flags importMacOSFlags, runner discovery
 
 	if verbose {
 		fmt.Fprintf(cmd.ErrOrStderr(), "import macos into %s\n", cfgDir)
+	}
+	if !flags.dryRun {
+		release, err := acquireDefaultRunLock()
+		if err != nil {
+			return err
+		}
+		defer release()
 	}
 
 	result, err := engine.ImportMacOS(cmd.Context(), engine.ImportMacOSOptions{

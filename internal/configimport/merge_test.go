@@ -97,3 +97,37 @@ func TestLinkTargets(t *testing.T) {
 		t.Fatalf("len = %d", len(got))
 	}
 }
+
+func TestMergeTapSpecs_PreservesExistingDeclarations(t *testing.T) {
+	existing := []config.TapSpec{
+		{Name: "acme/private", Trusted: false, URL: "git@example.com:acme/homebrew-private.git"},
+		{Name: "hashicorp/tap", Trusted: true},
+	}
+	merged, added := MergeTapSpecs(existing, []string{"hashicorp/tap", "ACME/private", "oven-sh/bun"})
+	want := []config.TapSpec{
+		{Name: "acme/private", Trusted: false, URL: "git@example.com:acme/homebrew-private.git"},
+		{Name: "hashicorp/tap", Trusted: true},
+		{Name: "oven-sh/bun", Trusted: true},
+	}
+	if !reflect.DeepEqual(merged, want) {
+		t.Fatalf("merged = %#v", merged)
+	}
+	if !reflect.DeepEqual(added, []string{"oven-sh/bun"}) {
+		t.Fatalf("added = %#v", added)
+	}
+}
+
+func TestReplaceTapSpecs_KeepsFieldsForStillDiscovered(t *testing.T) {
+	existing := []config.TapSpec{
+		{Name: "acme/private", Trusted: false, URL: "https://example.com/acme.git"},
+		{Name: "gone/tap", Trusted: true},
+	}
+	got := ReplaceTapSpecs(existing, []string{"oven-sh/bun", "acme/private"})
+	want := []config.TapSpec{
+		{Name: "acme/private", Trusted: false, URL: "https://example.com/acme.git"},
+		{Name: "oven-sh/bun", Trusted: true},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got = %#v", got)
+	}
+}

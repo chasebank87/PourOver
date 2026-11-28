@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/engine"
 	"github.com/chasebank87/PourOver/internal/paths"
+	"github.com/chasebank87/PourOver/internal/state"
 )
 
 type backupTab int
@@ -35,6 +37,7 @@ type BackupModel struct {
 	tab       backupTab
 	snapshots []snapshotItem
 	cursor    int
+	top       int
 
 	confirm ConfirmModel
 	busy    bool
@@ -53,6 +56,8 @@ func NewBackupModel(configPath string, home HomeModel) BackupModel {
 		configPath: configPath,
 		home:       home,
 		loading:    true,
+		width:      home.width,
+		height:     home.height,
 	}
 	if err != nil {
 		m.err = err.Error()
@@ -70,7 +75,9 @@ type snapshotsLoadedMsg struct {
 
 type backupDoneMsg struct {
 	result engine.BackupResult
-	err    error
+	// nothing is true when there is no state to back up yet (not an error).
+	nothing bool
+	err     error
 }
 
 type restoreDoneMsg struct {
@@ -125,12 +132,20 @@ func runBackupCmd(configPath, stateDir string) tea.Cmd {
 			StateDir: stateDir,
 			Manifest: manifest,
 		})
+		if errors.Is(err, state.ErrNothingToSnapshot) {
+			return backupDoneMsg{nothing: true}
+		}
 		return backupDoneMsg{result: result, err: err}
 	}
 }
 
 func runRestoreCmd(configPath, stateDir, snapshot string) tea.Cmd {
 	return func() tea.Msg {
+		lk, err := engine.AcquireRunLock(stateDir)
+		if err != nil {
+			return restoreDoneMsg{err: err}
+		}
+		defer lk.Release()
 		var manifest config.Manifest
 		if m, err := config.LoadManifest(configPath); err == nil {
 			manifest = m
@@ -149,6 +164,7 @@ func (m BackupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		m.top = ensureVisible(m.top, m.cursor, len(m.snapshots), m.listRows())
 		return m, nil
 
 	case snapshotsLoadedMsg:
@@ -160,12 +176,8 @@ func (m BackupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.err = ""
 		m.snapshots = msg.snapshots
-		if m.cursor >= len(m.snapshots) && len(m.snapshots) > 0 {
-			m.cursor = len(m.snapshots) - 1
-		}
-		if len(m.snapshots) == 0 {
-			m.cursor = 0
-		}
+		m.cursor = clampIndex(m.cursor, len(m.snapshots))
+		m.top = ensureVisible(m.top, m.cursor, len(m.snapshots), m.listRows())
 		return m, nil
 
 	case backupDoneMsg:
@@ -176,6 +188,10 @@ func (m BackupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.err = ""
+		if msg.nothing {
+			m.status = "Nothing to back up yet: run apply first."
+			return m, nil
+		}
 		m.status = formatBackupResult(msg.result)
 		return m, loadSnapshotsCmd(m.stateDir)
 
@@ -188,10 +204,18 @@ func (m BackupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.err = ""
 		m.status = fmt.Sprintf("Restored from %s into %s", msg.result.SnapshotPath, msg.result.StateDir)
+		if msg.result.Warning != "" {
+			m.status += "\n" + msg.result.Warning
+		}
 		return m, nil
 
 	case tea.KeyMsg:
 		if m.busy {
+			// Backup/restore are short local copies; let them finish, but
+			// ctrl+c still quits.
+			if msg.String() == "ctrl+c" {
+				return m, tea.Quit
+			}
 			return m, nil
 		}
 
@@ -227,7 +251,7 @@ func (m BackupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q":
 			return m, tea.Quit
 		case "esc":
-			return m.home, nil
+			return backHome(m.home, m.width, m.height)
 		case "tab", "right", "l":
 			if m.tab == backupTabBackup {
 				m.tab = backupTabRestore
@@ -242,20 +266,19 @@ func (m BackupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.tab = backupTabRestore
 			}
 			return m, nil
-		case "up", "k":
-			if m.tab == backupTabRestore && m.cursor > 0 {
-				m.cursor--
-			}
-		case "down", "j":
-			if m.tab == backupTabRestore && m.cursor < len(m.snapshots)-1 {
-				m.cursor++
-			}
 		case "enter":
 			return m.activate()
 		case "r":
 			m.loading = true
 			m.err = ""
 			return m, loadSnapshotsCmd(m.stateDir)
+		}
+		if m.tab == backupTabRestore {
+			rows := m.listRows()
+			if c, ok := moveCursor(msg.String(), m.cursor, len(m.snapshots), rows); ok {
+				m.cursor = c
+				m.top = ensureVisible(m.top, c, len(m.snapshots), rows)
+			}
 		}
 	}
 	return m, nil
@@ -295,7 +318,7 @@ func formatBackupResult(r engine.BackupResult) string {
 	return b.String()
 }
 
-func (m BackupModel) View() string {
+func (m BackupModel) header() string {
 	var b strings.Builder
 	b.WriteString(styleTitle.Render("PourOver"))
 	b.WriteString("\n\n")
@@ -305,9 +328,37 @@ func (m BackupModel) View() string {
 	}
 	b.WriteString(styleSummary.Render("Backup / Restore"))
 	b.WriteString("\n\n")
-
 	b.WriteString(m.renderTabs())
 	b.WriteString("\n\n")
+	return b.String()
+}
+
+func (m BackupModel) footerBlock() string {
+	var b strings.Builder
+	if m.status != "" && !m.confirm.Active {
+		b.WriteString("\n")
+		b.WriteString(styleSummary.Render(m.status))
+		b.WriteString("\n")
+	}
+	if m.err != "" && !m.confirm.Active && !m.busy {
+		b.WriteString("\n")
+		b.WriteString(styleFail.Render("error: " + m.err))
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+	b.WriteString(styleMuted.Render(m.footer()))
+	b.WriteString("\n")
+	return b.String()
+}
+
+// listRows is the height available to the snapshot list.
+func (m BackupModel) listRows() int {
+	return bodyRows(m.height, m.header(), m.footerBlock())
+}
+
+func (m BackupModel) View() string {
+	var b strings.Builder
+	b.WriteString(m.header())
 
 	if m.busy {
 		b.WriteString(styleMuted.Render("working…"))
@@ -323,20 +374,7 @@ func (m BackupModel) View() string {
 		}
 	}
 
-	if m.status != "" && !m.confirm.Active {
-		b.WriteString("\n")
-		b.WriteString(styleSummary.Render(m.status))
-		b.WriteString("\n")
-	}
-	if m.err != "" && !m.confirm.Active && !m.busy {
-		b.WriteString("\n")
-		b.WriteString(styleFail.Render("error: " + m.err))
-		b.WriteString("\n")
-	}
-
-	b.WriteString("\n")
-	b.WriteString(styleMuted.Render(m.footer()))
-	b.WriteString("\n")
+	b.WriteString(m.footerBlock())
 	return b.String()
 }
 
@@ -372,19 +410,12 @@ func (m BackupModel) renderRestoreTab() string {
 		b.WriteString(styleMuted.Render("no snapshots"))
 		b.WriteString("\n")
 	default:
+		lines := make([]string, len(m.snapshots))
 		for i, item := range m.snapshots {
-			line := item.name
-			cursor := "  "
-			if i == m.cursor {
-				cursor = styleAccent.Render("> ")
-				line = styleSelected.Render(line)
-			} else {
-				line = styleMenu.Render(line)
-			}
-			b.WriteString(cursor)
-			b.WriteString(line)
-			b.WriteString("\n")
+			lines[i] = cursorLine(i == m.cursor, item.name)
 		}
+		rows := m.listRows()
+		b.WriteString(renderWindow(lines, ensureVisible(m.top, m.cursor, len(lines), rows), rows, m.width))
 	}
 	return b.String()
 }

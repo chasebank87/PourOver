@@ -40,6 +40,15 @@ func ApplyUpgrades(ctx context.Context, runner discovery.Runner, masRunner disco
 	n := 0
 	var errs []error
 	for _, a := range p.Actions {
+		switch a.Type {
+		case plan.ActionFormulaUpgrade, plan.ActionCaskUpgrade, plan.ActionMasUpgrade:
+		default:
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		var err error
 		switch a.Type {
 		case plan.ActionFormulaUpgrade:

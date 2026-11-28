@@ -15,6 +15,13 @@ func ApplyAutoUpdate(ctx context.Context, runner discovery.Runner, p plan.Plan, 
 	n := 0
 	var errs []error
 	for _, a := range p.Actions {
+		if a.Type != plan.ActionBrewAutoupdateDelete && a.Type != plan.ActionBrewAutoupdateStart {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		switch a.Type {
 		case plan.ActionBrewAutoupdateDelete:
 			report(progress, a)

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -10,10 +11,15 @@ import (
 var _ engine.Confirmer = (*AsyncConfirmer)(nil)
 
 // AsyncConfirmer bridges engine.Confirmer (sync) to Bubble Tea (async).
-// Confirm blocks the apply goroutine until Answer is called from Update.
+// Confirm blocks the apply goroutine until Answer is called from Update, or
+// answers no once the run's context is cancelled.
 type AsyncConfirmer struct {
 	ask chan string
 	ans chan bool
+	ctx context.Context
+	// beforeAsk runs on the engine goroutine before a prompt is shown (the
+	// run view uses it to take the terminal back after a sudo handoff).
+	beforeAsk func()
 }
 
 // NewAsyncConfirmer creates a channel-backed confirmer for TUI apply runs.
@@ -24,15 +30,43 @@ func NewAsyncConfirmer() *AsyncConfirmer {
 	}
 }
 
-// Confirm implements engine.Confirmer.
-func (c *AsyncConfirmer) Confirm(prompt string) bool {
-	c.ask <- prompt
-	return <-c.ans
+func (c *AsyncConfirmer) done() <-chan struct{} {
+	if c.ctx == nil {
+		return nil
+	}
+	return c.ctx.Done()
 }
 
-// Answer unblocks a waiting Confirm call.
+// Confirm implements engine.Confirmer.
+func (c *AsyncConfirmer) Confirm(prompt string) bool {
+	if c.beforeAsk != nil {
+		c.beforeAsk()
+	}
+	select {
+	case c.ask <- prompt:
+	case <-c.done():
+		return false
+	}
+	select {
+	case yes := <-c.ans:
+		return yes
+	case <-c.done():
+		return false
+	}
+}
+
+// Answer unblocks a waiting Confirm call. After cancellation it never blocks.
 func (c *AsyncConfirmer) Answer(yes bool) {
-	c.ans <- yes
+	select {
+	case c.ans <- yes:
+	case <-c.done():
+	}
+}
+
+// Close ends the prompt stream so a pending waitConfirmCmd returns. Call it
+// from the engine goroutine once no more Confirm calls can happen.
+func (c *AsyncConfirmer) Close() {
+	close(c.ask)
 }
 
 type confirmNeededMsg struct {

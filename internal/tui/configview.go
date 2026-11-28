@@ -40,6 +40,8 @@ func NewConfigModel(configPath string, home HomeModel) ConfigModel {
 		configPath: configPath,
 		home:       home,
 		loading:    true,
+		width:      home.width,
+		height:     home.height,
 	}
 }
 
@@ -158,6 +160,9 @@ func (m ConfigModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		if m.busy {
+			if msg.String() == "ctrl+c" {
+				return m, tea.Quit
+			}
 			return m, nil
 		}
 
@@ -167,7 +172,7 @@ func (m ConfigModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q":
 			return m, tea.Quit
 		case "esc":
-			return m.home, nil
+			return backHome(m.home, m.width, m.height)
 		case "up", "k":
 			if m.cursor > 0 {
 				m.cursor--

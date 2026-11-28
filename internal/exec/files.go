@@ -3,9 +3,11 @@ package exec
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/config"
@@ -30,11 +32,33 @@ func (o FileApplyOptions) clock() time.Time {
 	return time.Now()
 }
 
+// writeOptions builds the per-action write options for a.
+func (o FileApplyOptions) writeOptions(a plan.Action) ManagedCopyOptions {
+	return ManagedCopyOptions{
+		ConfigDir:   o.ConfigDir,
+		StateDir:    o.StateDir,
+		BackupFirst: actionBackupFirst(a, o.FileReplace),
+		ModeOnly:    a.ModeOnly,
+		Now:         o.clock(),
+	}
+}
+
+// actionBackupFirst reports whether the existing target must be backed up
+// before a's write: file_replace=backup, link_replace, a planned backup, or
+// local edits to a managed file (always backed up, whatever the policy).
+func actionBackupFirst(a plan.Action, replace config.FileReplaceMode) bool {
+	return replace == config.FileReplaceBackup ||
+		a.Type == plan.ActionLinkReplace ||
+		a.Backup ||
+		a.LocalEdits ||
+		a.Kind == "backup" // plans saved before Action.Backup existed
+}
+
 // ApplyFileLinks runs link_create, link_update, and link_replace actions.
 // When GenerationID is set, writes regular files from generation blobs (Value = hash).
 // Otherwise copies from ConfigDir sources. Never creates symlinks.
 // Existing symlinks at the target are replaced with regular files.
-// link_replace / backup mode moves unexpected targets aside first.
+// link_replace / backup mode backs unexpected targets up first.
 // Returns absolute paths successfully written.
 func ApplyFileLinks(p plan.Plan, opts FileApplyOptions, progress Progress) ([]string, error) {
 	var written []string
@@ -62,14 +86,7 @@ func ApplyFileLinks(p plan.Plan, opts FileApplyOptions, progress Progress) ([]st
 			continue
 		}
 
-		backupFirst := opts.FileReplace == config.FileReplaceBackup ||
-			a.Type == plan.ActionLinkReplace ||
-			a.Kind == "backup"
-		if err := writeManagedBytes(targetPath, data, mode, ManagedCopyOptions{
-			StateDir:    opts.StateDir,
-			BackupFirst: backupFirst,
-			Now:         opts.clock(),
-		}, "link activate"); err != nil {
+		if err := writeManagedBytes(targetPath, data, mode, opts.writeOptions(a), "link activate"); err != nil {
 			reportFailure(progress, err)
 			errs = append(errs, err)
 			continue
@@ -117,42 +134,192 @@ func parseFileMode(kind string) os.FileMode {
 	return os.FileMode(m).Perm()
 }
 
-// BackupAside moves path aside under stateDir/backups/files/<timestamp>/<escaped-path>.
-// Returns the destination backup path.
+// backupStampLayout names a backup slot: UTC time with nanoseconds, so runs in
+// the same second get distinct slots.
+const backupStampLayout = "20060102T150405.000000000Z"
+
+// maxBackupSlots bounds the numeric-suffix search for a free backup slot.
+const maxBackupSlots = 1000
+
+// BackupDir returns stateDir/backups/files, the root of file backups.
+func BackupDir(stateDir string) string {
+	return filepath.Join(stateDir, "backups", "files")
+}
+
+// BackupAside moves path into a new backup slot and returns the backup path.
+// The layout is stateDir/backups/files/<stamp>/<absolute path without the
+// leading slash>, so /a_b and /a/b never collide. An existing backup is never
+// overwritten: a taken slot gets a numeric suffix (<stamp>-1, <stamp>-2, ...).
+// When the state dir is on another filesystem the tree is copied, then removed.
 func BackupAside(stateDir, path string, at time.Time) (string, error) {
-	if strings.TrimSpace(stateDir) == "" {
-		return "", fmt.Errorf("backup: state directory required")
+	dest, err := backupDest(stateDir, path, at)
+	if err != nil {
+		return "", err
 	}
-	stamp := at.UTC().Format("20060102T150405Z")
-	destDir := filepath.Join(stateDir, "backups", "files", stamp)
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return "", fmt.Errorf("backup: create dir: %w", err)
+	err = os.Rename(path, dest)
+	if err == nil {
+		return dest, nil
 	}
-	dest := filepath.Join(destDir, EscapeBackupPath(path))
-	if err := os.Rename(path, dest); err != nil {
+	if !errors.Is(err, syscall.EXDEV) {
 		return "", fmt.Errorf("backup move %s -> %s: %w", path, dest, err)
+	}
+	if err := copyTree(path, dest); err != nil {
+		_ = os.RemoveAll(dest)
+		return "", fmt.Errorf("backup copy %s -> %s: %w", path, dest, err)
+	}
+	if err := os.RemoveAll(path); err != nil {
+		return dest, fmt.Errorf("backup remove %s after copy: %w", path, err)
 	}
 	return dest, nil
 }
 
-// EscapeBackupPath turns an absolute path into a single path segment for backup storage.
-func EscapeBackupPath(path string) string {
-	cleaned := filepath.Clean(path)
-	var b strings.Builder
-	b.Grow(len(cleaned))
-	for _, r := range cleaned {
-		switch r {
-		case '/', '\\', ':':
-			b.WriteByte('_')
-		default:
-			b.WriteRune(r)
+// BackupCopy copies path into a new backup slot (same layout as BackupAside)
+// and leaves path in place, so the caller can replace it with a single rename
+// and the target never goes missing. Regular files are hard-linked when
+// possible and copied otherwise; symlinks are recreated, not followed.
+func BackupCopy(stateDir, path string, at time.Time) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("backup %s: %w", path, err)
+	}
+	dest, err := backupDest(stateDir, path, at)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode().IsRegular() {
+		if err := os.Link(path, dest); err == nil {
+			return dest, nil
 		}
 	}
-	out := b.String()
-	if out == "" || out == "." {
-		return "_root"
+	if err := copyTree(path, dest); err != nil {
+		_ = os.RemoveAll(dest)
+		return "", fmt.Errorf("backup copy %s -> %s: %w", path, dest, err)
 	}
-	return out
+	return dest, nil
+}
+
+// backupDest returns a free backup path for path, creating its parent dirs.
+func backupDest(stateDir, path string, at time.Time) (string, error) {
+	if strings.TrimSpace(stateDir) == "" {
+		return "", fmt.Errorf("backup: state directory required")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("backup: %w", err)
+	}
+	rel := strings.TrimLeft(filepath.Clean(abs), string(filepath.Separator))
+	if rel == "" {
+		rel = "_root"
+	}
+	base := BackupDir(stateDir)
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return "", fmt.Errorf("backup: create dir: %w", err)
+	}
+	stamp := at.UTC().Format(backupStampLayout)
+	for n := 0; n < maxBackupSlots; n++ {
+		slot := stamp
+		if n > 0 {
+			slot = fmt.Sprintf("%s-%d", stamp, n)
+		}
+		ok, err := ensureRealDirs(base, filepath.Join(slot, filepath.Dir(rel)))
+		if err != nil {
+			return "", fmt.Errorf("backup: create dir: %w", err)
+		}
+		if !ok {
+			continue
+		}
+		dest := filepath.Join(base, slot, rel)
+		if _, err := os.Lstat(dest); err == nil {
+			continue
+		} else if !os.IsNotExist(err) {
+			return "", fmt.Errorf("backup: %w", err)
+		}
+		return dest, nil
+	}
+	return "", fmt.Errorf("backup: no free backup slot for %s", path)
+}
+
+// ensureRealDirs creates base/rel one component at a time without following
+// symlinks (an earlier backup in the same slot may itself be a symlink, which
+// must never be written through). ok is false when an existing component is
+// not a real directory.
+func ensureRealDirs(base, rel string) (bool, error) {
+	cur := base
+	for _, part := range strings.Split(filepath.Clean(rel), string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if !info.IsDir() {
+				return false, nil
+			}
+			continue
+		}
+		if !os.IsNotExist(err) {
+			return false, err
+		}
+		if err := os.Mkdir(cur, 0o700); err != nil && !os.IsExist(err) {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// copyTree copies src to dst (which must not exist), preserving permission
+// bits. Symlinks are recreated, not followed.
+func copyTree(src, dst string) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		link, err := os.Readlink(src)
+		if err != nil {
+			return err
+		}
+		return os.Symlink(link, dst)
+	case info.IsDir():
+		if err := os.Mkdir(dst, 0o700); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(src)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if err := copyTree(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+				return err
+			}
+		}
+		return os.Chmod(dst, info.Mode().Perm())
+	case info.Mode().IsRegular():
+		return copyRegularFile(src, dst, info.Mode().Perm())
+	default:
+		return fmt.Errorf("%s: unsupported file type %s", src, info.Mode().Type())
+	}
+}
+
+func copyRegularFile(src, dst string, perm os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(dst, perm)
 }
 
 func resolveLinkSource(source, configDir string) (string, error) {
@@ -224,12 +391,7 @@ func ApplyManagedCopies(p plan.Plan, opts FileApplyOptions, progress Progress) (
 			continue
 		}
 
-		backupFirst := opts.FileReplace == config.FileReplaceBackup || a.Kind == "backup"
-		if err := writeManagedBytes(targetPath, data, mode, ManagedCopyOptions{
-			StateDir:    opts.StateDir,
-			BackupFirst: backupFirst,
-			Now:         opts.clock(),
-		}, "managed copy"); err != nil {
+		if err := writeManagedBytes(targetPath, data, mode, opts.writeOptions(a), "managed copy"); err != nil {
 			reportFailure(progress, err)
 			errs = append(errs, err)
 			continue
@@ -241,15 +403,26 @@ func ApplyManagedCopies(p plan.Plan, opts FileApplyOptions, progress Progress) (
 
 // ManagedCopyOptions controls backup-before-write for unexpected targets.
 type ManagedCopyOptions struct {
+	// ConfigDir and StateDir locate PourOver's own trees: only symlinked
+	// ancestor dirs pointing into them (legacy PourOver links) are replaced by
+	// real directories. StateDir also receives backups.
+	ConfigDir   string
 	StateDir    string
 	BackupFirst bool
-	Now         time.Time
+	// ModeOnly fixes permissions in place when the target already holds the
+	// exact bytes; otherwise the write proceeds normally.
+	ModeOnly bool
+	Now      time.Time
+}
+
+func (o ManagedCopyOptions) roots() []string {
+	return generation.PourOverRoots(o.ConfigDir, o.StateDir)
 }
 
 // ManagedCopy copies sourcePath to targetPath atomically (temp file + rename).
-// Creates parent directories when missing. If target is a symlink, removes it
-// first so the result is a regular file. Refuses directory targets unless
-// BackupFirst is set (moves the directory aside under StateDir, then writes).
+// Creates parent directories when missing. A symlink at the target is replaced
+// by a regular file. Refuses directory targets unless BackupFirst is set
+// (moves the directory aside under StateDir, then writes).
 func ManagedCopy(sourcePath, targetPath string, opts ...ManagedCopyOptions) error {
 	var o ManagedCopyOptions
 	if len(opts) > 0 {
@@ -272,7 +445,8 @@ func ManagedCopy(sourcePath, targetPath string, opts ...ManagedCopyOptions) erro
 
 // ApplyTemplateWrites runs template_write actions.
 // When GenerationID is set, writes the pre-rendered generation blob (Value = hash).
-// Otherwise re-renders from ConfigDir sources at apply time.
+// Otherwise re-renders from ConfigDir sources at apply time; the target then
+// inherits the template source's permission bits.
 // Soft-fails per file.
 // Returns absolute paths successfully written.
 func ApplyTemplateWrites(p plan.Plan, opts FileApplyOptions, progress Progress) ([]string, error) {
@@ -326,6 +500,9 @@ func ApplyTemplateWrites(p plan.Plan, opts FileApplyOptions, progress Progress) 
 				errs = append(errs, err)
 				continue
 			}
+			if info, err := os.Stat(sourcePath); err == nil {
+				mode = info.Mode().Perm()
+			}
 			rendered, err := tmpl.Render(string(src), ctx)
 			if err != nil {
 				err = fmt.Errorf("template write %s: %w", targetPath, err)
@@ -336,12 +513,7 @@ func ApplyTemplateWrites(p plan.Plan, opts FileApplyOptions, progress Progress) 
 			data = []byte(rendered)
 		}
 
-		backupFirst := opts.FileReplace == config.FileReplaceBackup || a.Kind == "backup"
-		if err := writeManagedBytes(targetPath, data, mode, ManagedCopyOptions{
-			StateDir:    opts.StateDir,
-			BackupFirst: backupFirst,
-			Now:         opts.clock(),
-		}, "template write"); err != nil {
+		if err := writeManagedBytes(targetPath, data, mode, opts.writeOptions(a), "template write"); err != nil {
 			reportFailure(progress, err)
 			errs = append(errs, err)
 			continue
@@ -351,9 +523,18 @@ func ApplyTemplateWrites(p plan.Plan, opts FileApplyOptions, progress Progress) 
 	return written, errors.Join(errs...)
 }
 
-// writeManagedBytes prepares the target (backup/remove as needed) and writes
-// data atomically via temp file + rename. op is used in error messages
-// (e.g. "managed copy" or "template write").
+// writeManagedBytes writes data to targetPath without a window where the
+// target is missing:
+//
+//  1. legacy PourOver directory links on the path are replaced by real dirs;
+//  2. the new content is staged in a temp file in the target's directory
+//     (same filesystem, so the final rename is atomic and never EXDEV);
+//  3. when BackupFirst is set, the current target is backed up: regular files
+//     and symlinks are copied (they stay in place), directories are moved
+//     aside because a rename cannot replace a directory with a file;
+//  4. the temp file is renamed over the target.
+//
+// op is used in error messages (e.g. "managed copy" or "template write").
 func writeManagedBytes(targetPath string, data []byte, mode os.FileMode, o ManagedCopyOptions, op string) error {
 	if o.Now.IsZero() {
 		o.Now = time.Now()
@@ -362,39 +543,25 @@ func writeManagedBytes(targetPath string, data []byte, mode os.FileMode, o Manag
 		mode = 0o644
 	}
 
-	// Replace directory-symlink ancestors with real dirs before MkdirAll, otherwise
-	// writes would follow ~/.config/nvim -> ~/.pourover/config/nvim (still live).
+	if o.ModeOnly {
+		done, err := chmodIfSameBytes(targetPath, data, mode, o)
+		if err != nil {
+			return fmt.Errorf("%s %s: %w", op, targetPath, err)
+		}
+		if done {
+			return nil
+		}
+	}
+
+	// Replace legacy directory-symlink ancestors with real dirs before MkdirAll,
+	// otherwise writes would follow ~/.config/nvim -> ~/.pourover/config/nvim
+	// (still live). A user's own symlinked dirs are followed and left intact.
 	if err := materializeSymlinkAncestors(targetPath, o, op); err != nil {
 		return err
 	}
 
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return fmt.Errorf("%s %s: parent dir: %w", op, targetPath, err)
-	}
-
-	if info, err := os.Lstat(targetPath); err == nil {
-		if info.IsDir() {
-			if !o.BackupFirst {
-				return fmt.Errorf("%s %s: target is a directory", op, targetPath)
-			}
-			if _, err := BackupAside(o.StateDir, targetPath, o.Now); err != nil {
-				return fmt.Errorf("%s %s: %w", op, targetPath, err)
-			}
-		} else if info.Mode()&os.ModeSymlink != 0 {
-			if o.BackupFirst {
-				if _, err := BackupAside(o.StateDir, targetPath, o.Now); err != nil {
-					return fmt.Errorf("%s %s: %w", op, targetPath, err)
-				}
-			} else if err := os.Remove(targetPath); err != nil {
-				return fmt.Errorf("%s %s: remove symlink: %w", op, targetPath, err)
-			}
-		} else if o.BackupFirst {
-			if _, err := BackupAside(o.StateDir, targetPath, o.Now); err != nil {
-				return fmt.Errorf("%s %s: %w", op, targetPath, err)
-			}
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("%s %s: %w", op, targetPath, err)
 	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(targetPath), ".pourover-managed-*")
@@ -420,6 +587,15 @@ func writeManagedBytes(targetPath string, data []byte, mode os.FileMode, o Manag
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("%s %s: close temp: %w", op, targetPath, err)
 	}
+
+	if info, err := os.Lstat(targetPath); err == nil {
+		if err := prepareTarget(targetPath, info, o); err != nil {
+			return fmt.Errorf("%s %s: %w", op, targetPath, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("%s %s: %w", op, targetPath, err)
+	}
+
 	if err := os.Rename(tmpName, targetPath); err != nil {
 		return fmt.Errorf("%s %s: rename: %w", op, targetPath, err)
 	}
@@ -427,38 +603,84 @@ func writeManagedBytes(targetPath string, data []byte, mode os.FileMode, o Manag
 	return nil
 }
 
-// materializeSymlinkAncestors replaces symlink directories on the path to target
-// with real directories so subsequent writes do not follow into the config tree.
-// The leaf itself is left alone (handled by the caller). Skips OS volume aliases.
+// prepareTarget backs up (or refuses) the existing target before the temp file
+// is renamed over it.
+func prepareTarget(targetPath string, info os.FileInfo, o ManagedCopyOptions) error {
+	switch {
+	case info.IsDir():
+		if !o.BackupFirst {
+			return errors.New("target is a directory")
+		}
+		_, err := BackupAside(o.StateDir, targetPath, o.Now)
+		return err
+	case info.Mode().IsRegular(), info.Mode()&os.ModeSymlink != 0:
+		// rename(2) replaces a file or a symlink (not its destination) in one step.
+		if !o.BackupFirst {
+			return nil
+		}
+		_, err := BackupCopy(o.StateDir, targetPath, o.Now)
+		return err
+	default:
+		if !o.BackupFirst {
+			return nil
+		}
+		_, err := BackupAside(o.StateDir, targetPath, o.Now)
+		return err
+	}
+}
+
+// chmodIfSameBytes sets mode on targetPath when it is a regular file that
+// already holds data and is not reached through a legacy PourOver directory
+// link. done is false when a full write is needed instead.
+func chmodIfSameBytes(targetPath string, data []byte, mode os.FileMode, o ManagedCopyOptions) (bool, error) {
+	info, err := os.Lstat(targetPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+	links, err := generation.LegacySymlinkAncestors(targetPath, o.roots())
+	if err != nil {
+		return false, err
+	}
+	if len(links) > 0 {
+		return false, nil
+	}
+	got, err := generation.HashFile(targetPath)
+	if err != nil {
+		return false, err
+	}
+	if got != generation.HashBytes(data) {
+		return false, nil
+	}
+	if err := os.Chmod(targetPath, mode); err != nil {
+		return false, fmt.Errorf("chmod: %w", err)
+	}
+	return true, nil
+}
+
+// materializeSymlinkAncestors replaces legacy PourOver directory links on the
+// path to target (symlinks resolving into the config dir or state/generation
+// dirs, see generation.LegacySymlinkAncestors) with real directories so writes
+// do not follow into the config tree. Other symlinked ancestors are the
+// user's own layout: they are left intact and writes go through them. The
+// leaf itself is handled by the caller.
 func materializeSymlinkAncestors(targetPath string, o ManagedCopyOptions, op string) error {
-	targetPath = filepath.Clean(targetPath)
-	var links []string
-	p := filepath.Dir(targetPath)
-	for p != "" && p != "." && !stopAncestorWalk(p) {
-		info, err := os.Lstat(p)
-		if err != nil {
-			if os.IsNotExist(err) {
-				parent := filepath.Dir(p)
-				if parent == p {
-					break
-				}
-				p = parent
-				continue
-			}
-			return fmt.Errorf("%s %s: %w", op, targetPath, err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			links = append(links, p)
-		}
-		parent := filepath.Dir(p)
-		if parent == p {
-			break
-		}
-		p = parent
+	links, err := generation.LegacySymlinkAncestors(targetPath, o.roots())
+	if err != nil {
+		return fmt.Errorf("%s %s: %w", op, targetPath, err)
 	}
 	// Root-most first so we replace ~/.config/nvim before nested lookups.
-	for i := len(links) - 1; i >= 0; i-- {
-		link := links[i]
+	for _, link := range links {
+		// A nested legacy link lived inside an outer one that is now a fresh
+		// empty directory; it is gone and needs nothing.
+		if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
 		if o.BackupFirst {
 			if _, err := BackupAside(o.StateDir, link, o.Now); err != nil {
 				return fmt.Errorf("%s %s: materialize %s: %w", op, targetPath, link, err)
@@ -471,19 +693,6 @@ func materializeSymlinkAncestors(targetPath string, o ManagedCopyOptions, op str
 		}
 	}
 	return nil
-}
-
-// stopAncestorWalk mirrors generation.stopAncestorWalk: do not materialize
-// macOS volume aliases such as /var → /private/var.
-func stopAncestorWalk(path string) bool {
-	switch filepath.Clean(path) {
-	case "/", ".",
-		"/var", "/tmp", "/etc", "/private", "/home", "/Volumes",
-		"/System", "/Library", "/Applications", "/Users", "/opt", "/usr":
-		return true
-	default:
-		return false
-	}
 }
 
 // ApplyFileUnlinks runs file_unlink actions with apply-time safety checks.
@@ -547,7 +756,9 @@ type ConfirmPrunes func(paths []string) bool
 // confirm may be nil when mode is not safe (or when there are no prunes).
 // Returns absolute paths successfully removed. Per-path failures are collected
 // so later prunes still run; failed paths are omitted from the returned list.
-func ApplyFilePrunes(p plan.Plan, mode config.FilesMode, confirm ConfirmPrunes, progress Progress) ([]string, error) {
+// When stateDir is set, a pruned regular file is moved into the file backups
+// dir (see BackupAside) instead of being deleted, so local edits are never lost.
+func ApplyFilePrunes(p plan.Plan, mode config.FilesMode, confirm ConfirmPrunes, progress Progress, stateDir string) ([]string, error) {
 	var prunes []plan.Action
 	for _, a := range p.Actions {
 		if a.Type == plan.ActionFilePrune {
@@ -592,7 +803,7 @@ func ApplyFilePrunes(p plan.Plan, mode config.FilesMode, confirm ConfirmPrunes, 
 			errs = append(errs, err)
 			continue
 		}
-		if err := SafeUnlink(targetPath); err != nil {
+		if err := pruneTarget(stateDir, targetPath); err != nil {
 			reportFailure(progress, err)
 			errs = append(errs, err)
 			continue
@@ -600,4 +811,23 @@ func ApplyFilePrunes(p plan.Plan, mode config.FilesMode, confirm ConfirmPrunes, 
 		removed = append(removed, targetPath)
 	}
 	return removed, errors.Join(errs...)
+}
+
+// pruneTarget removes a pruned target. Regular files are moved to a backup
+// slot when stateDir is set; symlinks and missing paths are unlinked as before.
+func pruneTarget(stateDir, path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("prune %s: %w", path, err)
+	}
+	if stateDir != "" && info.Mode().IsRegular() {
+		if _, err := BackupAside(stateDir, path, time.Now()); err != nil {
+			return fmt.Errorf("prune %s: %w", path, err)
+		}
+		return nil
+	}
+	return SafeUnlink(path)
 }

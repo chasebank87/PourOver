@@ -2,12 +2,10 @@ package tui
 
 import (
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/engine"
 	"github.com/chasebank87/PourOver/internal/paths"
 )
@@ -35,6 +33,8 @@ func NewDoctorModel(configPath string, home HomeModel) DoctorModel {
 		configPath: configPath,
 		home:       home,
 		loading:    true,
+		width:      home.width,
+		height:     home.height,
 	}
 	if stateDir, err := paths.DefaultStateDir(); err == nil {
 		m.stateDir = stateDir
@@ -68,21 +68,18 @@ func runDoctorChecks(configPath string) (engine.DoctorReport, error) {
 		return engine.DoctorReport{}, err
 	}
 
-	var manifest config.Manifest
-	if m, err := config.LoadManifest(configPath); err == nil {
-		manifest = m
-	}
-
+	// engine.Doctor parses the config itself (and reports unknown keys as
+	// the config-keys check), so no manifest is loaded here.
 	brewOK := true
 	brewErr := ""
-	if _, err := exec.LookPath("brew"); err != nil {
+	if _, err := lookPath("brew"); err != nil {
 		brewOK = false
 		brewErr = "brew not found on PATH"
 	}
 
 	pouroverOK := true
 	pouroverErr := ""
-	if _, err := exec.LookPath("pourover"); err != nil {
+	if _, err := lookPath("pourover"); err != nil {
 		pouroverOK = false
 		pouroverErr = "pourover not found on PATH"
 	}
@@ -90,7 +87,6 @@ func runDoctorChecks(configPath string) (engine.DoctorReport, error) {
 	return engine.Doctor(engine.DoctorInputs{
 		ConfigPath:  configPath,
 		StateDir:    stateDir,
-		Manifest:    manifest,
 		BrewOK:      brewOK,
 		BrewErr:     brewErr,
 		PouroverOK:  pouroverOK,
@@ -155,6 +151,11 @@ func (m DoctorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch msg.String() {
 			case "ctrl+c", "q":
 				return m, tea.Quit
+			case "esc":
+				if m.loading && !m.fixing {
+					// Read-only checks: nothing to wait for.
+					return backHome(m.home, m.width, m.height)
+				}
 			}
 			return m, nil
 		}
@@ -188,7 +189,7 @@ func (m DoctorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c", "q":
 			return m, tea.Quit
 		case "esc":
-			return m.home, nil
+			return backHome(m.home, m.width, m.height)
 		case "r":
 			m.loading = true
 			m.err = ""
@@ -216,7 +217,7 @@ func (m DoctorModel) offerFix() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	c := m.report.Checks[m.cursor]
-	if c.OK {
+	if c.OK && !(c.Name == "state" && c.Warn) {
 		m.tip = ""
 		return m, nil
 	}

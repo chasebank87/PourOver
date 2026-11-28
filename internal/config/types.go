@@ -93,7 +93,7 @@ type Packages struct {
 	Formulae      []string   `json:"formulae,omitempty"`
 	Casks         []string   `json:"casks,omitempty"`
 	Mas           []MasApp   `json:"mas,omitempty"`
-	MasConfigured bool       `json:"-"` // true if mas key present in Lua
+	MasConfigured bool       `json:"mas_configured,omitempty"` // true if mas key present in Lua
 	AutoUpdate    AutoUpdate `json:"auto_update,omitempty"`
 }
 
@@ -101,9 +101,9 @@ type Packages struct {
 // Omitted packages.auto_update means unmanaged (PourOver does not start or stop it).
 // When the key is present, Enable defaults to true unless set to false.
 type AutoUpdate struct {
-	Configured bool   `json:"-"`                  // true if auto_update key present in Lua
-	Enable     bool   `json:"enable,omitempty"`   // default true when configured
-	Interval   string `json:"interval,omitempty"` // seconds, duration (12h, 1d), or HH:MM; empty = 24h
+	Configured bool   `json:"configured,omitempty"` // true if auto_update key present in Lua
+	Enable     bool   `json:"enable,omitempty"`     // default true when configured
+	Interval   string `json:"interval,omitempty"`   // seconds, duration (12h, 1d), or HH:MM; empty = 24h
 	Upgrade    bool   `json:"upgrade,omitempty"`
 	Greedy     bool   `json:"greedy,omitempty"`
 	Cleanup    bool   `json:"cleanup,omitempty"`

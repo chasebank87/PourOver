@@ -118,6 +118,7 @@ func ApplyRemoves(ctx context.Context, runner discovery.Runner, masRunner discov
 
 	if len(casks) > 0 || len(mas) > 0 {
 		if err := EnsureSudo(ctx, beforeAuth); err != nil {
+			reportFailure(progress, err)
 			return 0, err
 		}
 	}
@@ -141,7 +142,7 @@ func ApplyRemoves(ctx context.Context, runner discovery.Runner, masRunner discov
 			n += len(formulae)
 		}
 	}
-	if len(casks) > 0 {
+	if len(casks) > 0 && ctx.Err() == nil {
 		for _, a := range casks {
 			report(progress, a)
 		}
@@ -154,6 +155,9 @@ func ApplyRemoves(ctx context.Context, runner discovery.Runner, masRunner discov
 		}
 	}
 	for _, a := range taps {
+		if ctx.Err() != nil {
+			break // reported once below
+		}
 		report(progress, a)
 		if err := RemoveTap(ctx, runner, a.Name); err != nil {
 			reportFailure(progress, err)
@@ -162,7 +166,7 @@ func ApplyRemoves(ctx context.Context, runner discovery.Runner, masRunner discov
 		}
 		n++
 	}
-	if len(mas) > 0 {
+	if len(mas) > 0 && ctx.Err() == nil {
 		for _, a := range mas {
 			report(progress, a)
 		}
@@ -178,6 +182,9 @@ func ApplyRemoves(ctx context.Context, runner discovery.Runner, masRunner discov
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		errs = append(errs, err)
+	}
 	return n, errors.Join(errs...)
 }
 

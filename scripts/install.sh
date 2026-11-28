@@ -24,6 +24,8 @@ need_cmd curl
 need_cmd tar
 need_cmd uname
 need_cmd mktemp
+need_cmd shasum
+need_cmd awk
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -102,12 +104,30 @@ TAG="$(printf '%s\n' "$RELEASE_JSON" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"
 ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | sed -n 's/.*"browser_download_url":[[:space:]]*"\([^"]*'"${GOARCH}"'[^"]*\.tar\.gz\)".*/\1/p' | head -1)"
 [[ -n "$ASSET_URL" ]] || die "no darwin_${GOARCH} archive found in release ${TAG}"
 
+ASSET_NAME="${ASSET_URL##*/}"
+CHECKSUMS_URL="$(printf '%s\n' "$RELEASE_JSON" | sed -n 's/.*"browser_download_url":[[:space:]]*"\([^"]*\/checksums\.txt\)".*/\1/p' | head -1)"
+[[ -n "$CHECKSUMS_URL" ]] || die "release ${TAG} has no checksums.txt; refusing to install an unverified binary"
+
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+STAGED=""
+cleanup() {
+  rm -rf "$TMP"
+  if [[ -n "$STAGED" ]]; then
+    rm -f "$STAGED"
+  fi
+}
+trap cleanup EXIT
 
 ARCHIVE="$TMP/pourover.tar.gz"
 ohai "Downloading ${ASSET_URL}..."
 curl -fsSL -o "$ARCHIVE" "$ASSET_URL" || die "download failed"
+curl -fsSL -o "$TMP/checksums.txt" "$CHECKSUMS_URL" || die "checksums.txt download failed"
+
+ohai "Verifying SHA-256 checksum..."
+EXPECTED="$(awk -v n="$ASSET_NAME" '$2 == n || $2 == "*" n { print tolower($1); exit }' "$TMP/checksums.txt")"
+[[ -n "$EXPECTED" ]] || die "checksums.txt has no entry for ${ASSET_NAME}; refusing to install an unverified binary"
+ACTUAL="$(shasum -a 256 "$ARCHIVE" | awk '{ print tolower($1) }')"
+[[ "$ACTUAL" == "$EXPECTED" ]] || die "checksum mismatch for ${ASSET_NAME}: got ${ACTUAL}, want ${EXPECTED}"
 
 tar -xzf "$ARCHIVE" -C "$TMP"
 BIN_PATH="$(find "$TMP" -type f -name "$BINARY" | head -1)"
@@ -115,8 +135,13 @@ BIN_PATH="$(find "$TMP" -type f -name "$BINARY" | head -1)"
 
 DEST="$(install_dir)"
 ohai "Installing ${BINARY} to ${DEST}/..."
-cp "$BIN_PATH" "${DEST}/${BINARY}"
-chmod +x "${DEST}/${BINARY}"
+# Stage beside the destination and rename so the install is atomic: a running
+# pourover keeps its old inode and an interrupted copy never leaves a partial binary.
+STAGED="$(mktemp "${DEST}/.${BINARY}.XXXXXX")" || die "could not create a temp file in ${DEST}"
+cp "$BIN_PATH" "$STAGED" || die "copy to ${DEST} failed"
+chmod 755 "$STAGED"
+mv -f "$STAGED" "${DEST}/${BINARY}" || die "could not replace ${DEST}/${BINARY}"
+STAGED=""
 ln -sfn "${BINARY}" "${DEST}/pour"
 
 echo

@@ -83,6 +83,13 @@ func ApplyTapAdds(ctx context.Context, runner discovery.Runner, p plan.Plan, pro
 	added := 0
 	var errs []error
 	for _, a := range p.Actions {
+		if a.Type != plan.ActionTapAdd && a.Type != plan.ActionTapTrust {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		switch a.Type {
 		case plan.ActionTapAdd:
 			report(progress, a)
@@ -103,7 +110,7 @@ func ApplyTapAdds(ctx context.Context, runner discovery.Runner, p plan.Plan, pro
 			n++
 		}
 	}
-	if added > 0 {
+	if added > 0 && ctx.Err() == nil {
 		if progress != nil {
 			progress("brew update")
 		}
@@ -124,6 +131,10 @@ func ApplyFormulaInstalls(ctx context.Context, runner discovery.Runner, p plan.P
 	for _, a := range p.Actions {
 		if a.Type != plan.ActionFormulaInstall {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
 		}
 		report(progress, a)
 		if err := InstallFormula(ctx, runner, a.Name); err != nil {
@@ -157,12 +168,17 @@ func ApplyCaskInstalls(ctx context.Context, runner discovery.Runner, p plan.Plan
 	}
 
 	if err := EnsureSudo(ctx, beforeAuth); err != nil {
+		reportFailure(progress, err)
 		return 0, err
 	}
 
 	n := 0
 	var errs []error
 	for i := 0; i < len(casks); i += CaskInstallChunkSize {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		end := i + CaskInstallChunkSize
 		if end > len(casks) {
 			end = len(casks)

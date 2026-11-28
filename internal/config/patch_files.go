@@ -16,13 +16,7 @@ func PatchFilesLinksFile(path string, links []FileLink) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, []byte(out), 0o644); err != nil {
-		return err
-	}
-	if _, err := LoadManifest(path); err != nil {
-		return fmt.Errorf("patched config invalid: %w", err)
-	}
-	return nil
+	return writePatchedConfig(path, []byte(out))
 }
 
 // PatchFilesLinks surgically replaces the files.links array in Lua source text.

@@ -1,8 +1,13 @@
 package cli
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/chasebank87/PourOver/internal/cli/commands"
 	"github.com/chasebank87/PourOver/internal/tui"
@@ -17,6 +22,8 @@ const (
 	ExitOK           = 0
 	ExitFailure      = 1
 	ExitInvalidUsage = 2
+	// ExitInterrupted is returned after SIGINT/SIGTERM (128 + SIGINT).
+	ExitInterrupted = 130
 )
 
 // Execute runs the root command and exits with a documented status code.
@@ -38,16 +45,40 @@ func Run(args []string) int {
 		return ExitOK
 	}
 
+	// SIGINT/SIGTERM cancel ctx: running brew/mas subprocesses are killed and
+	// apply/upgrade stop between actions, record what completed, and exit 130.
+	// After the first signal the default handler is restored, so a second
+	// Ctrl-C terminates immediately.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+
 	root := NewRootCommand()
 	root.SetArgs(args)
-	if err := root.Execute(); err != nil {
-		ui.Errorf(os.Stderr, err)
-		if isUsageError(err) {
-			return ExitInvalidUsage
-		}
-		return ExitFailure
+	return exitCode(ctx, root.ExecuteContext(ctx))
+}
+
+// exitCode prints err (when it has a message to print) and maps it to an exit code.
+func exitCode(ctx context.Context, err error) int {
+	if err == nil {
+		return ExitOK
 	}
-	return ExitOK
+	var codeErr *commands.ExitCodeError
+	if errors.As(err, &codeErr) {
+		return codeErr.Code
+	}
+	if ctx.Err() != nil {
+		ui.Errorf(os.Stderr, fmt.Errorf("interrupted: %w", err))
+		return ExitInterrupted
+	}
+	ui.Errorf(os.Stderr, err)
+	if isUsageError(err) {
+		return ExitInvalidUsage
+	}
+	return ExitFailure
 }
 
 func isInteractive() bool {
@@ -55,19 +86,41 @@ func isInteractive() bool {
 }
 
 func isCI() bool {
-	return os.Getenv("CI") == "true"
+	return isCIEnv(os.Getenv)
+}
+
+func isCIEnv(getenv func(string) string) bool {
+	switch strings.ToLower(strings.TrimSpace(getenv("CI"))) {
+	case "true", "1":
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(getenv("GITHUB_ACTIONS")), "true")
+}
+
+// cobraUsagePrefixes are the starts of usage errors cobra returns directly
+// (not through FlagErrorFunc or an Args validator): an unknown root command
+// and missing required flags. Matching the prefix, not a substring, keeps
+// runtime errors that merely mention these words out.
+var cobraUsagePrefixes = []string{
+	"unknown command ",
+	"required flag(s) ",
 }
 
 func isUsageError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var u *commands.UsageError
+	if errors.As(err, &u) {
+		return true
+	}
 	msg := err.Error()
-	return strings.Contains(msg, "unknown command") ||
-		strings.Contains(msg, "unknown flag") ||
-		strings.Contains(msg, "unknown shorthand flag") ||
-		strings.Contains(msg, "invalid argument") ||
-		strings.Contains(msg, "accepts ") // e.g. "accepts 0 arg(s)"
+	for _, p := range cobraUsagePrefixes {
+		if strings.HasPrefix(msg, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // NewRootCommand returns the pourover root cobra command.
@@ -81,6 +134,14 @@ It reconciles Homebrew packages, Mac App Store apps, defaults, and
 dotfiles from ~/.pourover via an activation generation: pourover apply.`,
 		Version:       version.String(),
 		SilenceErrors: true,
+		// Runtime errors are not usage mistakes: do not print usage for them.
+		SilenceUsage: true,
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if global.JSON && !commands.SupportsJSON(cmd) {
+				return commands.NewUsageError(fmt.Errorf("--json is not supported by %q", cmd.CommandPath()))
+			}
+			return nil
+		},
 	}
 	registerPersistentFlags(cmd)
 	cmd.AddCommand(
@@ -96,7 +157,31 @@ dotfiles from ~/.pourover via an activation generation: pourover apply.`,
 		commands.NewDoctorCmd(),
 		commands.NewBackupCmd(),
 		commands.NewRestoreCmd(),
+		commands.NewHistoryCmd(),
+		commands.NewGenerationsCmd(),
+		commands.NewRollbackCmd(),
 		commands.NewTUICmd(),
 	)
+	markUsageErrors(cmd)
 	return cmd
+}
+
+// markUsageErrors makes flag-parse and positional-argument errors on every
+// command *commands.UsageError values (exit 2).
+func markUsageErrors(cmd *cobra.Command) {
+	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return commands.NewUsageError(err)
+	})
+	var walk func(c *cobra.Command)
+	walk = func(c *cobra.Command) {
+		if orig := c.Args; orig != nil {
+			c.Args = func(cmd *cobra.Command, args []string) error {
+				return commands.NewUsageError(orig(cmd, args))
+			}
+		}
+		for _, child := range c.Commands() {
+			walk(child)
+		}
+	}
+	walk(cmd)
 }

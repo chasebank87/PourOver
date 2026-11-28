@@ -5,7 +5,24 @@ import (
 	"strings"
 )
 
-// Validate checks a decoded manifest for semantic errors.
+// ValidationError lists every semantic problem Validate found.
+type ValidationError struct {
+	Errs []error
+}
+
+func (e *ValidationError) Error() string {
+	msgs := make([]string, len(e.Errs))
+	for i, err := range e.Errs {
+		msgs[i] = err.Error()
+	}
+	return "invalid config: " + strings.Join(msgs, "; ")
+}
+
+// Unwrap exposes the individual validation errors.
+func (e *ValidationError) Unwrap() []error { return e.Errs }
+
+// Validate checks a decoded manifest for semantic errors. A non-nil result is
+// a *ValidationError.
 func Validate(m *Manifest) error {
 	var errs []error
 
@@ -67,11 +84,7 @@ func Validate(m *Manifest) error {
 	if len(errs) == 0 {
 		return nil
 	}
-	msgs := make([]string, len(errs))
-	for i, err := range errs {
-		msgs[i] = err.Error()
-	}
-	return fmt.Errorf("invalid config: %s", strings.Join(msgs, "; "))
+	return &ValidationError{Errs: errs}
 }
 
 func validatePolicy(p Policy) []error {
@@ -216,7 +229,7 @@ func validateCuratedSettings(prefix, section string, keys map[string]SettingValu
 			continue
 		}
 		if !IsCuratedKey(section, key) {
-			errs = append(errs, fmt.Errorf("%s: unknown curated key %q (see docs/macos-defaults.md; use macos.defaults.custom for arbitrary domains)", field, key))
+			errs = append(errs, fmt.Errorf("%s: unknown curated key %q%s (see docs/macos-defaults.md; use macos.defaults.custom for arbitrary domains)", field, key, didYouMean(key, curatedKeyNames(section))))
 			continue
 		}
 		if err := validateSettingValue(val, field); err != nil {

@@ -19,6 +19,7 @@ func NewBuildCmd() *cobra.Command {
 		Long: `Evaluate pourover.lua and freeze packages plus file contents into an
 activation generation under Application Support. Does not install packages
 or write live home paths — use pourover apply for that.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runBuild(cmd)
 		},
@@ -43,6 +44,11 @@ func runBuild(cmd *cobra.Command) error {
 	if err != nil {
 		return err
 	}
+	lk, err := engine.AcquireRunLock(stateDir)
+	if err != nil {
+		return err
+	}
+	defer lk.Release()
 	res, _, err := engine.BuildGeneration(configPath, stateDir, time.Now())
 	if err != nil {
 		return err

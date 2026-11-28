@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/engine"
 	"github.com/chasebank87/PourOver/internal/paths"
@@ -52,6 +52,13 @@ func defaultMenuItems() []menuItem {
 	}
 }
 
+const (
+	driftLoading  = "drift: loading…"
+	doctorLoading = "doctor: checking…"
+	// maxHomeWarnings caps config warnings listed on Home.
+	maxHomeWarnings = 3
+)
+
 // HomeModel is the TUI root: status strip + action menu.
 type HomeModel struct {
 	items      []menuItem
@@ -59,102 +66,97 @@ type HomeModel struct {
 	configPath string
 	driftLine  string
 	doctorLine string
-	stub       string // non-empty when showing a stub screen
-	width      int
-	height     int
+	warnings   []string // config unknown-key warnings
+	stub       string   // non-empty when showing a stub screen
+	// seq numbers summary loads so a stale result never overwrites a newer one.
+	seq    int
+	term   *terminal
+	width  int
+	height int
 }
 
-// NewHomeModel constructs the home screen. Summary fields fill in via Init.
-func NewHomeModel() HomeModel {
-	configPath, err := paths.ResolveConfigFile("")
+// NewHomeModel constructs the home screen for configPath (empty → default
+// config file). Summary fields fill in via Init.
+func NewHomeModel(configPath string) HomeModel {
+	resolved, err := paths.ResolveConfigFile(configPath)
 	if err != nil {
-		configPath = "(unknown)"
+		resolved = "(unknown)"
 	}
 	return HomeModel{
 		items:      defaultMenuItems(),
-		configPath: configPath,
-		driftLine:  "drift: loading…",
-		doctorLine: "doctor: not checked",
+		configPath: resolved,
+		driftLine:  driftLoading,
+		doctorLine: doctorLoading,
 	}
 }
 
 type summaryMsg struct {
+	seq        int
 	configPath string
 	driftLine  string
 	doctorLine string
+	warnings   []string
 }
 
 func (m HomeModel) Init() tea.Cmd {
-	return loadHomeSummary
+	return loadHomeSummaryCmd(m.configPath, m.seq)
 }
 
-func loadHomeSummary() tea.Msg {
-	configPath, err := paths.ResolveConfigFile("")
-	if err != nil {
-		return summaryMsg{
-			configPath: "(unknown)",
-			driftLine:  "drift: " + err.Error(),
-			doctorLine: "doctor: not checked",
-		}
-	}
+// homeSummaryFn computes the drift/doctor strip; tests replace it.
+var homeSummaryFn = loadHomeSummary
 
-	driftLine := loadDriftLine(configPath)
-	doctorLine := loadDoctorLine(configPath)
+func loadHomeSummaryCmd(configPath string, seq int) tea.Cmd {
+	return func() tea.Msg {
+		msg := homeSummaryFn(configPath)
+		msg.seq = seq
+		return msg
+	}
+}
+
+func loadHomeSummary(configPath string) summaryMsg {
+	if configPath == "" || configPath == "(unknown)" {
+		resolved, err := paths.ResolveConfigFile("")
+		if err != nil {
+			return summaryMsg{
+				configPath: "(unknown)",
+				driftLine:  "drift: " + friendlyErr(err),
+				doctorLine: "doctor: not checked",
+			}
+		}
+		configPath = resolved
+	}
+	driftLine, warnings := loadDriftLine(configPath)
 	return summaryMsg{
 		configPath: configPath,
 		driftLine:  driftLine,
-		doctorLine: doctorLine,
+		doctorLine: loadDoctorLine(configPath),
+		warnings:   warnings,
 	}
 }
 
-func loadDriftLine(configPath string) string {
-	p, err := engine.BuildPlan(context.Background(), configPath, discovery.NewExecRunner())
+func loadDriftLine(configPath string) (string, []string) {
+	res, err := engine.PlanFor(context.Background(), engine.PlanOptions{
+		ConfigPath: configPath,
+		Runner:     discovery.NewExecRunner(),
+	})
 	if err != nil {
-		return "drift: " + friendlyErr(err)
+		return "drift: " + friendlyErr(err), nil
 	}
-	n := len(p.Actions)
+	warnings := make([]string, 0, len(res.Warnings))
+	for _, w := range res.Warnings {
+		warnings = append(warnings, w.String())
+	}
+	n := len(res.Plan.Actions)
 	if n == 0 {
-		return "drift: in sync (0 actions)"
+		return "drift: in sync (0 actions)", warnings
 	}
-	return fmt.Sprintf("drift: %d action(s)", n)
+	return fmt.Sprintf("drift: %d action(s)", n), warnings
 }
 
 func loadDoctorLine(configPath string) string {
-	stateDir, err := paths.DefaultStateDir()
+	report, err := runDoctorChecks(configPath)
 	if err != nil {
-		return "doctor: " + err.Error()
-	}
-
-	var manifest config.Manifest
-	if m, err := config.LoadManifest(configPath); err == nil {
-		manifest = m
-	}
-
-	brewOK := true
-	brewErr := ""
-	if _, err := exec.LookPath("brew"); err != nil {
-		brewOK = false
-		brewErr = "brew not found on PATH"
-	}
-
-	pouroverOK := true
-	pouroverErr := ""
-	if _, err := exec.LookPath("pourover"); err != nil {
-		pouroverOK = false
-		pouroverErr = "pourover not found on PATH"
-	}
-
-	report, err := engine.Doctor(engine.DoctorInputs{
-		ConfigPath:  configPath,
-		StateDir:    stateDir,
-		Manifest:    manifest,
-		BrewOK:      brewOK,
-		BrewErr:     brewErr,
-		PouroverOK:  pouroverOK,
-		PouroverErr: pouroverErr,
-	})
-	if err != nil {
-		return "doctor: " + err.Error()
+		return "doctor: " + friendlyErr(err)
 	}
 	fail := 0
 	for _, c := range report.Checks {
@@ -168,34 +170,76 @@ func loadDoctorLine(configPath string) string {
 	return fmt.Sprintf("doctor: %d issue(s)", fail)
 }
 
+// lookPath is exec.LookPath; tests may replace it.
+var lookPath = exec.LookPath
+
+const missingConfigMsg = "config missing — run pourover init"
+
+// friendlyErr turns an engine error into one display line. Only a genuinely
+// missing config file maps to the init hint; syntax and validation errors
+// are shown as they are (one line, trimmed).
 func friendlyErr(err error) string {
-	msg := err.Error()
-	if isMissingConfigErr(err, msg) {
-		return "config missing — run pourover init"
+	if err == nil {
+		return ""
 	}
-	return truncateErr(msg, 120)
+	if isMissingConfigErr(err) {
+		return missingConfigMsg
+	}
+	return oneLine(err.Error(), 200)
 }
 
-func isMissingConfigErr(err error, msg string) bool {
-	if errors.Is(err, os.ErrNotExist) {
-		return true
+// isMissingConfigErr reports whether err means the Lua config file does not
+// exist: an fs.ErrNotExist for a .lua path, or the engine's
+// "config not found at …" error (which it only returns for a missing file).
+func isMissingConfigErr(err error) bool {
+	if errors.Is(err, fs.ErrNotExist) {
+		var pe *fs.PathError
+		if errors.As(err, &pe) && filepath.Ext(pe.Path) == ".lua" {
+			return true
+		}
 	}
-	lower := strings.ToLower(msg)
-	if strings.HasPrefix(lower, "load config:") {
-		return true
+	return strings.Contains(err.Error(), "config not found at ")
+}
+
+// oneLine joins a possibly multi-line message into one trimmed line of at
+// most max runes.
+func oneLine(msg string, max int) string {
+	parts := strings.Split(strings.TrimSpace(msg), "\n")
+	kept := parts[:0]
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			kept = append(kept, p)
+		}
 	}
-	if strings.Contains(lower, "config not found") {
-		return true
-	}
-	return false
+	return truncateErr(strings.Join(kept, "; "), max)
 }
 
 func truncateErr(msg string, max int) string {
 	msg = strings.TrimSpace(msg)
-	if max > 0 && len(msg) > max {
-		return msg[:max] + "…"
+	r := []rune(msg)
+	if max > 0 && len(r) > max {
+		return string(r[:max]) + "…"
 	}
 	return msg
+}
+
+// refresh reloads the drift/doctor strip.
+func (m HomeModel) refresh() (HomeModel, tea.Cmd) {
+	m.seq++
+	m.driftLine = driftLoading
+	m.doctorLine = doctorLoading
+	return m, loadHomeSummaryCmd(m.configPath, m.seq)
+}
+
+// backHome returns to home from a sub-view, carrying the latest terminal
+// size and refreshing drift/doctor (the sub-view may have changed state, and
+// a summary that finished while the sub-view was open never reached home).
+func backHome(home HomeModel, width, height int) (tea.Model, tea.Cmd) {
+	if width > 0 || height > 0 {
+		home.width = width
+		home.height = height
+	}
+	return home.refresh()
 }
 
 func (m HomeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -206,9 +250,13 @@ func (m HomeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case summaryMsg:
+		if msg.seq != m.seq {
+			return m, nil // stale
+		}
 		m.configPath = msg.configPath
 		m.driftLine = msg.driftLine
 		m.doctorLine = msg.doctorLine
+		m.warnings = msg.warnings
 		return m, nil
 
 	case tea.KeyMsg:
@@ -233,6 +281,8 @@ func (m HomeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.cursor < len(m.items)-1 {
 				m.cursor++
 			}
+		case "r":
+			return m.refresh()
 		case "enter":
 			return m.activate()
 		}
@@ -302,7 +352,9 @@ func (m HomeModel) View() string {
 	b.WriteString(renderHomeStatus(m.driftLine))
 	b.WriteString("\n")
 	b.WriteString(renderHomeStatus(m.doctorLine))
-	b.WriteString("\n\n")
+	b.WriteString("\n")
+	b.WriteString(renderHomeWarnings(m.warnings))
+	b.WriteString("\n")
 
 	for i, item := range m.items {
 		cursor := "  "
@@ -319,8 +371,27 @@ func (m HomeModel) View() string {
 	}
 
 	b.WriteString("\n")
-	b.WriteString(styleMuted.Render("↑/↓ or j/k · enter · q quit"))
+	b.WriteString(styleMuted.Render("↑/↓ or j/k · enter · r refresh · q quit"))
 	b.WriteString("\n")
+	return b.String()
+}
+
+func renderHomeWarnings(warnings []string) string {
+	if len(warnings) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(styleWarning.Render(fmt.Sprintf("config warnings: %d", len(warnings))))
+	b.WriteString("\n")
+	for i, w := range warnings {
+		if i == maxHomeWarnings {
+			b.WriteString(styleMuted.Render(fmt.Sprintf("  …and %d more (pourover config validate)", len(warnings)-maxHomeWarnings)))
+			b.WriteString("\n")
+			break
+		}
+		b.WriteString(styleWarning.Render("  " + truncateErr(w, 160)))
+		b.WriteString("\n")
+	}
 	return b.String()
 }
 
@@ -328,11 +399,12 @@ func renderHomeStatus(line string) string {
 	switch {
 	case strings.Contains(line, "in sync"), strings.Contains(line, "doctor: ok"):
 		return styleSuccess.Render(line)
-	case strings.Contains(line, "config missing"), strings.Contains(line, "error"):
-		return styleFail.Render(line)
 	case strings.Contains(line, "action(s)"), strings.Contains(line, "issue"):
 		return styleWarning.Render(line)
-	default:
+	case line == driftLoading, line == doctorLoading, strings.HasSuffix(line, "not checked"):
 		return styleMuted.Render(line)
+	default:
+		// Anything else is an error (missing config, syntax error, brew…).
+		return styleFail.Render(line)
 	}
 }

@@ -20,6 +20,8 @@ func NewFilesCmd() *cobra.Command {
 
 Directory links own the whole tree on apply (copy, not symlink). Use
 unmanage to stop managing an app config folder without deleting it.`,
+		Args: cobra.ArbitraryArgs,
+		RunE: groupRunE,
 	}
 	cmd.AddCommand(newFilesUnmanageCmd())
 	return cmd

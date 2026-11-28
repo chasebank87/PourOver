@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/config"
@@ -23,15 +24,48 @@ type PlanResult struct {
 	Manifest     config.Manifest
 	GenerationID string
 	Generation   generation.Manifest
+	// Warnings are non-fatal config findings (unknown keys, likely typos).
+	Warnings []config.Warning
+	// DeferredRemoves are package/tap removes held back because PourOver has
+	// never applied on this machine (no lock.json yet). They are not in Plan,
+	// so apply skips them; PlanOptions.AllowFirstApplyRemoves keeps them.
+	DeferredRemoves []plan.Action
+	// Preview is true when the generation was built in a temp dir and
+	// discarded: GenerationID names no stored generation, so Plan is for
+	// display only and must not be applied.
+	Preview bool
+}
+
+// FirstApplyRemoveNote explains DeferredRemoves to the user.
+const FirstApplyRemoveNote = "skipped: first apply — run apply again or pass --prune to confirm"
+
+// PlanOptions configures PlanFor.
+type PlanOptions struct {
+	ConfigPath     string
+	Runner         discovery.Runner
+	DefaultsRunner discovery.DefaultsRunner // nil → discovery.NewExecDefaultsRunner
+	// MasRunner is used when packages.mas is configured (nil → NewExecMasRunner).
+	MasRunner discovery.MasRunner
+	StateDir  string    // empty → paths.DefaultStateDir
+	At        time.Time // zero → time.Now
+	// Persist stores the generation under StateDir so the plan can be
+	// applied. When false (previews: plan, apply --dry-run, drift checks) the
+	// generation is built in a temp dir that is removed before PlanFor
+	// returns, so previews never accumulate generation dirs.
+	Persist bool
+	// AllowFirstApplyRemoves keeps package/tap removes in the plan even when
+	// no lock.json exists yet (see PlanResult.DeferredRemoves).
+	AllowFirstApplyRemoves bool
 }
 
 // BuildPlan loads config at configPath, discovers current state via runner, and
-// returns the merged reconcile plan. Defaults discovery uses the system
-// defaults runner (same as the former CLI buildPlan). State is read from
-// paths.DefaultStateDir for owned-file prune. MAS discovery uses
-// discovery.NewExecMasRunner when packages.mas is configured.
+// returns the merged reconcile plan. It is a read-only preview: the generation
+// is built in a temp dir and discarded. Defaults discovery uses the system
+// defaults runner. State is read from paths.DefaultStateDir for owned-file
+// prune. MAS discovery uses discovery.NewExecMasRunner when packages.mas is
+// configured.
 func BuildPlan(ctx context.Context, configPath string, runner discovery.Runner) (plan.Plan, error) {
-	res, err := BuildPlanResult(ctx, configPath, runner, discovery.NewExecDefaultsRunner(), nil, "", time.Now())
+	res, err := PlanFor(ctx, PlanOptions{ConfigPath: configPath, Runner: runner})
 	if err != nil {
 		return plan.Plan{}, err
 	}
@@ -39,14 +73,21 @@ func BuildPlan(ctx context.Context, configPath string, runner discovery.Runner) 
 }
 
 // BuildPlanWith is like BuildPlan but accepts explicit DefaultsRunner and
-// MasRunner (useful for tests) and optional stateDir.
+// MasRunner (useful for tests) and optional stateDir. It is a read-only
+// preview (no generation is stored).
 // When stateDir is empty, paths.DefaultStateDir is used for LoadLock / prune.
 // When masRunner is nil and packages.mas is configured, NewExecMasRunner is used.
 // When packages.mas is not configured, DiscoverMas is skipped.
 // When DiscoverMas fails because mas is not on PATH, planning continues with
 // an empty MasState so the implied formula_install mas can bootstrap.
 func BuildPlanWith(ctx context.Context, configPath string, runner discovery.Runner, defaultsRunner discovery.DefaultsRunner, masRunner discovery.MasRunner, stateDir string) (plan.Plan, error) {
-	res, err := BuildPlanResult(ctx, configPath, runner, defaultsRunner, masRunner, stateDir, time.Now())
+	res, err := PlanFor(ctx, PlanOptions{
+		ConfigPath:     configPath,
+		Runner:         runner,
+		DefaultsRunner: defaultsRunner,
+		MasRunner:      masRunner,
+		StateDir:       stateDir,
+	})
 	if err != nil {
 		return plan.Plan{}, err
 	}
@@ -75,28 +116,158 @@ func BuildGeneration(configPath, stateDir string, at time.Time) (generation.Buil
 	return res, manifest, nil
 }
 
-// BuildPlanResult builds a generation then plans live state against it.
+// BuildPlanResult builds and stores a generation, then plans live state
+// against it. Use it when the plan will be applied; PreviewPlanResult is the
+// read-only variant.
 func BuildPlanResult(ctx context.Context, configPath string, runner discovery.Runner, defaultsRunner discovery.DefaultsRunner, masRunner discovery.MasRunner, stateDir string, at time.Time) (PlanResult, error) {
-	manifest, err := config.LoadManifest(configPath)
+	return PlanFor(ctx, PlanOptions{
+		ConfigPath:     configPath,
+		Runner:         runner,
+		DefaultsRunner: defaultsRunner,
+		MasRunner:      masRunner,
+		StateDir:       stateDir,
+		At:             at,
+		Persist:        true,
+	})
+}
+
+// PreviewPlanResult is BuildPlanResult without storing the generation (for
+// plan, apply --dry-run and drift checks). The result must not be applied.
+func PreviewPlanResult(ctx context.Context, configPath string, runner discovery.Runner, defaultsRunner discovery.DefaultsRunner, masRunner discovery.MasRunner, stateDir string, at time.Time) (PlanResult, error) {
+	return PlanFor(ctx, PlanOptions{
+		ConfigPath:     configPath,
+		Runner:         runner,
+		DefaultsRunner: defaultsRunner,
+		MasRunner:      masRunner,
+		StateDir:       stateDir,
+		At:             at,
+	})
+}
+
+// PlanFor loads config, builds a generation (stored only when opts.Persist),
+// and plans live state against it.
+func PlanFor(ctx context.Context, opts PlanOptions) (PlanResult, error) {
+	loaded, err := config.Load(opts.ConfigPath, config.LoadOptions{})
 	if err != nil {
 		return PlanResult{}, fmt.Errorf("load config: %w", err)
 	}
+	manifest := loaded.Manifest
 
+	stateDir := opts.StateDir
 	if stateDir == "" {
 		stateDir, err = paths.DefaultStateDir()
 		if err != nil {
 			return PlanResult{}, fmt.Errorf("state directory: %w", err)
 		}
 	}
+	at := opts.At
 	if at.IsZero() {
 		at = time.Now()
 	}
-	configDir := filepath.Dir(configPath)
-	genRes, err := generation.Build(stateDir, configDir, manifest, at)
+	configDir := filepath.Dir(opts.ConfigPath)
+	gen, err := buildPlanGeneration(stateDir, configDir, manifest, at, opts.Persist)
 	if err != nil {
 		return PlanResult{}, fmt.Errorf("build generation: %w", err)
 	}
-	gen := genRes.Manifest
+
+	res, err := planGeneration(ctx, generationPlanInput{
+		gen:                    gen,
+		configDir:              configDir,
+		stateDir:               stateDir,
+		runner:                 opts.Runner,
+		defaultsRunner:         opts.DefaultsRunner,
+		masRunner:              opts.MasRunner,
+		allowFirstApplyRemoves: opts.AllowFirstApplyRemoves,
+	})
+	if err != nil {
+		return PlanResult{}, err
+	}
+	res.Manifest = manifest
+	res.Warnings = loaded.Warnings
+	res.Preview = !opts.Persist
+	return res, nil
+}
+
+// buildPlanGeneration evaluates the generation for a plan. Previews build into
+// a temp dir that is removed on return. Persisted builds reuse the current
+// generation when its content is identical (so repeated applies do not push
+// real history out of the retention window), else store a new one.
+func buildPlanGeneration(stateDir, configDir string, m config.Manifest, at time.Time, persist bool) (generation.Manifest, error) {
+	if !persist {
+		tmp, err := os.MkdirTemp("", "pourover-plan-")
+		if err != nil {
+			return generation.Manifest{}, err
+		}
+		defer os.RemoveAll(tmp)
+		res, err := generation.Build(tmp, configDir, m, at)
+		if err != nil {
+			return generation.Manifest{}, err
+		}
+		return res.Manifest, nil
+	}
+
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		return generation.Manifest{}, fmt.Errorf("create state dir: %w", err)
+	}
+	// Build next to the generations dir so the final rename stays on one filesystem.
+	tmp, err := os.MkdirTemp(stateDir, ".generation-build-")
+	if err != nil {
+		return generation.Manifest{}, err
+	}
+	defer os.RemoveAll(tmp)
+	res, err := generation.Build(tmp, configDir, m, at)
+	if err != nil {
+		return generation.Manifest{}, err
+	}
+	id := res.Manifest.ID
+	if cur, err := generation.Current(stateDir); err == nil && cur != "" && generationContentKey(cur) == generationContentKey(id) {
+		if man, err := generation.Load(stateDir, cur); err == nil {
+			return man, nil
+		}
+	}
+	dest := generation.Dir(stateDir, id)
+	if _, err := os.Stat(dest); err == nil {
+		// Same second and same content: the stored copy is identical.
+		return generation.Load(stateDir, id)
+	}
+	if err := os.MkdirAll(generation.GenerationsDir(stateDir), 0o755); err != nil {
+		return generation.Manifest{}, fmt.Errorf("generation mkdir: %w", err)
+	}
+	if err := os.Rename(res.Dir, dest); err != nil {
+		return generation.Manifest{}, fmt.Errorf("store generation %s: %w", id, err)
+	}
+	return res.Manifest, nil
+}
+
+// generationContentKey returns the content-hash part of a generation id
+// ("<UTC stamp>-<hash>").
+func generationContentKey(id string) string {
+	if i := strings.LastIndex(id, "-"); i >= 0 {
+		return id[i+1:]
+	}
+	return id
+}
+
+type generationPlanInput struct {
+	gen                    generation.Manifest
+	configDir              string
+	stateDir               string
+	runner                 discovery.Runner
+	defaultsRunner         discovery.DefaultsRunner
+	masRunner              discovery.MasRunner
+	allowFirstApplyRemoves bool
+}
+
+// planGeneration plans live state against a generation manifest (fresh or
+// stored). Manifest/Warnings/Preview are left for the caller to fill.
+func planGeneration(ctx context.Context, in generationPlanInput) (PlanResult, error) {
+	gen := in.gen
+	runner := in.runner
+	defaultsRunner := in.defaultsRunner
+	if defaultsRunner == nil {
+		defaultsRunner = discovery.NewExecDefaultsRunner()
+	}
+	masRunner := in.masRunner
 
 	brewState, err := discovery.DiscoverBrew(ctx, runner)
 	if err != nil {
@@ -160,17 +331,26 @@ func BuildPlanResult(ctx context.Context, configPath string, runner discovery.Ru
 	}
 	defaultsPlan := plan.BuildDefaultsPlan(statuses)
 
+	lock, err := state.LoadLock(in.stateDir)
+	if err != nil {
+		return PlanResult{}, fmt.Errorf("load lock: %w", err)
+	}
+	firstApply := false
+	if _, err := os.Stat(paths.LockFile(in.stateDir)); os.IsNotExist(err) {
+		firstApply = true
+	}
+
 	replaceMode := policy.ResolveFileReplace(string(gen.Policy.FileReplace))
-	genStatuses, err := generation.DiscoverFiles(gen.Files)
+	genStatuses, err := generation.DiscoverFiles(gen.Files, generation.DiscoverOptions{ConfigDir: in.configDir, StateDir: in.stateDir})
 	if err != nil {
 		return PlanResult{}, fmt.Errorf("discover generation files: %w", err)
 	}
-	filePlan, err := plan.BuildGenerationFilePlan(genStatuses, replaceMode)
+	filePlan, err := plan.BuildGenerationFilePlanWithHashes(genStatuses, replaceMode, lock.AppliedHashes)
 	if err != nil {
 		return PlanResult{}, err
 	}
 
-	unlinkStatuses, err := discovery.DiscoverUnlinkPaths(gen.Unlink, configDir)
+	unlinkStatuses, err := discovery.DiscoverUnlinkPaths(gen.Unlink, in.configDir)
 	if err != nil {
 		return PlanResult{}, fmt.Errorf("discover unlink paths: %w", err)
 	}
@@ -179,21 +359,44 @@ func BuildPlanResult(ctx context.Context, configPath string, runner discovery.Ru
 		return PlanResult{}, err
 	}
 
-	lock, err := state.LoadLock(stateDir)
-	if err != nil {
-		return PlanResult{}, fmt.Errorf("load lock: %w", err)
-	}
 	filesMode := policy.ResolveFilesMode(string(gen.Policy.FilesMode))
 	prunePlan := plan.BuildFilePrunePlan(lock.OwnedFiles, generation.DeclaredTargets(gen), filesMode)
 
 	// brew (incl. autoupdate) → mas → pam → macos defaults → generation files → unlinks → prune
 	merged := plan.MergePlans(brewPlan, autoPlan, masPlan, pamPlan, defaultsPlan, filePlan, unlinkPlan, prunePlan)
+
+	var deferred []plan.Action
+	mode := policy.ResolveMode(string(gen.Policy.UninstallMode))
+	if firstApply && !in.allowFirstApplyRemoves && mode != config.UninstallModeNonDestructive {
+		merged, deferred = splitPackageRemoves(merged)
+	}
 	return PlanResult{
-		Plan:         merged,
-		Manifest:     manifest,
-		GenerationID: gen.ID,
-		Generation:   gen,
+		Plan:            merged,
+		GenerationID:    gen.ID,
+		Generation:      gen,
+		DeferredRemoves: deferred,
 	}, nil
+}
+
+// IsPackageRemove reports whether a is a formula/cask/tap/mas remove.
+func IsPackageRemove(a plan.Action) bool {
+	switch a.Type {
+	case plan.ActionFormulaRemove, plan.ActionCaskRemove, plan.ActionTapRemove, plan.ActionMasRemove:
+		return true
+	}
+	return false
+}
+
+func splitPackageRemoves(p plan.Plan) (plan.Plan, []plan.Action) {
+	var kept, removes []plan.Action
+	for _, a := range p.Actions {
+		if IsPackageRemove(a) {
+			removes = append(removes, a)
+			continue
+		}
+		kept = append(kept, a)
+	}
+	return plan.Plan{Actions: kept}, removes
 }
 
 func buildPAMPlan(ctx context.Context, runner discovery.Runner, cfg config.SudoLocalPAM, sudoLocalPath, sudoPath string) (plan.Plan, error) {

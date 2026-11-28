@@ -128,12 +128,17 @@ func ExistingImportable(candidates []FileCandidate) ([]FileCandidate, error) {
 	return out, nil
 }
 
-// ImportFile copies the candidate into cfgDir and optionally rewrites the live
-// path as a regular file/directory tree matching the config copy (not a symlink).
-// Returns the FileLink declaration for pourover.lua.
-func ImportFile(cfgDir string, c FileCandidate, applyLive bool) (config.FileLink, error) {
+// ImportFile copies the candidate into cfgDir at c.RelSource and returns the
+// FileLink declaration for pourover.lua. Junk entries (.git, .DS_Store, ...)
+// are skipped in the copy. The live path at c.TargetPath is only read, never
+// modified or removed: apply reconciles it later.
+//
+// The copy is staged in a temp directory beside the destination and renamed
+// into place, so a failed copy leaves any previous config copy untouched.
+func ImportFile(cfgDir string, c FileCandidate) (config.FileLink, error) {
 	srcAbs := filepath.Join(cfgDir, filepath.FromSlash(c.RelSource))
-	if err := os.MkdirAll(filepath.Dir(srcAbs), 0o755); err != nil {
+	parent := filepath.Dir(srcAbs)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return config.FileLink{}, err
 	}
 
@@ -142,61 +147,66 @@ func ImportFile(cfgDir string, c FileCandidate, applyLive bool) (config.FileLink
 		return config.FileLink{}, err
 	}
 
-	var copyFrom string
+	copyFrom := c.TargetPath
 	if info.Mode()&os.ModeSymlink != 0 {
 		resolved, err := filepath.EvalSymlinks(c.TargetPath)
 		if err != nil {
 			return config.FileLink{}, fmt.Errorf("resolve %s: %w", c.TargetPath, err)
 		}
 		copyFrom = resolved
-	} else {
-		copyFrom = c.TargetPath
 	}
 
-	// Copy via a temp path first. The live target may already be a symlink into
-	// srcAbs from a previous import; deleting srcAbs before copying would remove
-	// the only remaining content (stat: no such file or directory).
-	tmpDst := srcAbs + ".pourover-import-tmp"
-	_ = os.RemoveAll(tmpDst)
-	if err := copyPath(copyFrom, tmpDst); err != nil {
-		_ = os.RemoveAll(tmpDst)
+	// Stage the copy first. The live target may already be a symlink into
+	// srcAbs from a previous import, so srcAbs must stay intact until the new
+	// copy is complete.
+	stage, err := os.MkdirTemp(parent, "."+filepath.Base(srcAbs)+".pourover-import-")
+	if err != nil {
 		return config.FileLink{}, err
 	}
-	if err := os.RemoveAll(srcAbs); err != nil {
-		_ = os.RemoveAll(tmpDst)
-		return config.FileLink{}, fmt.Errorf("clear %s: %w", srcAbs, err)
-	}
-	if err := os.Rename(tmpDst, srcAbs); err != nil {
-		// Cross-device rename is rare under the same cfgDir; fall back to copy.
-		if err := copyPath(tmpDst, srcAbs); err != nil {
-			_ = os.RemoveAll(tmpDst)
-			return config.FileLink{}, err
+	keepStage := false
+	defer func() {
+		if !keepStage {
+			_ = os.RemoveAll(stage)
 		}
-		_ = os.RemoveAll(tmpDst)
-	}
+	}()
 
-	link := config.FileLink{Source: c.RelSource, Target: c.TargetDecl}
-	if applyLive {
-		if err := retargetAsRegularFile(c.TargetPath, srcAbs); err != nil {
-			return link, err
-		}
+	staged := filepath.Join(stage, "new")
+	if err := copyPath(copyFrom, staged); err != nil {
+		return config.FileLink{}, err
 	}
-	return link, nil
+	restored, err := swapIntoPlace(staged, srcAbs, filepath.Join(stage, "old"))
+	if err != nil {
+		// Keep the stage dir when the previous copy could not be moved back,
+		// since it is the only place that copy still exists.
+		keepStage = !restored
+		return config.FileLink{}, err
+	}
+	return config.FileLink{Source: c.RelSource, Target: c.TargetDecl}, nil
 }
 
-// retargetAsRegularFile replaces targetPath with a copy of sourceAbs (file or tree).
-// Used after import so live paths are not live-symlinks into ~/.pourover.
-func retargetAsRegularFile(targetPath, sourceAbs string) error {
-	if err := os.RemoveAll(targetPath); err != nil {
-		return fmt.Errorf("replace %s: %w", targetPath, err)
+// swapIntoPlace renames staged to dst. An existing dst is first moved to
+// backup (same directory tree, so renames stay on one filesystem) and moved
+// back if the final rename fails. restored is false only when the previous
+// copy was moved to backup and could not be moved back.
+func swapIntoPlace(staged, dst, backup string) (restored bool, err error) {
+	hadOld := false
+	if _, err := os.Lstat(dst); err == nil {
+		if err := os.Rename(dst, backup); err != nil {
+			return true, fmt.Errorf("move aside %s: %w", dst, err)
+		}
+		hadOld = true
+	} else if !os.IsNotExist(err) {
+		return true, err
 	}
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-		return err
+	if err := os.Rename(staged, dst); err != nil {
+		if hadOld {
+			if rerr := os.Rename(backup, dst); rerr != nil {
+				return false, fmt.Errorf("install %s: %w (previous copy left at %s: %v)", dst, err, backup, rerr)
+			}
+		}
+		return true, fmt.Errorf("install %s: %w", dst, err)
 	}
-	if err := copyPath(sourceAbs, targetPath); err != nil {
-		return fmt.Errorf("copy %s -> %s: %w", sourceAbs, targetPath, err)
-	}
-	return nil
+	return true, nil
 }
 
 func copyPath(src, dst string) error {

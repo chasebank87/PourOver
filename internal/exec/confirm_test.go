@@ -1,6 +1,8 @@
 package exec
 
 import (
+	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"strings"
@@ -80,5 +82,48 @@ func TestFormatListPrompt_Truncates(t *testing.T) {
 	}
 	if !strings.Contains(got, "… and 3 more") {
 		t.Fatalf("missing truncation: %q", got)
+	}
+}
+
+func TestConfirmYes_SharedReaderAcrossPrompts(t *testing.T) {
+	in := strings.NewReader("y\nn\nyes\n")
+	var out strings.Builder
+	got := []bool{
+		ConfirmYes(in, &out, "first"),
+		ConfirmYes(in, &out, "second"),
+		ConfirmYes(in, &out, "third"),
+		ConfirmYes(in, &out, "eof"),
+	}
+	want := []bool{true, false, true, false}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("answers = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestSharedReader_ReusesBufioReader(t *testing.T) {
+	in := strings.NewReader("x\n")
+	if SharedReader(in) != SharedReader(in) {
+		t.Fatal("same input should share one buffered reader")
+	}
+	br := bufio.NewReader(strings.NewReader(""))
+	if SharedReader(br) != br {
+		t.Fatal("a *bufio.Reader should be used as is")
+	}
+}
+
+func TestConfirmYesContext_CancelAnswersNo(t *testing.T) {
+	pr, pw := io.Pipe() // never written: a blocked read
+	defer pw.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan bool, 1)
+	go func() { done <- ConfirmYesContext(ctx, pr, io.Discard, "proceed") }()
+	cancel()
+	if <-done {
+		t.Fatal("cancelled prompt answered yes")
+	}
+	if !ConfirmYesContext(context.Background(), strings.NewReader("y\n"), io.Discard, "ok") {
+		t.Fatal("want yes")
 	}
 }

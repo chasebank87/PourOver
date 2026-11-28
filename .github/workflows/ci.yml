@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main, master, version1-dev]
+    branches: [main, master]
   pull_request:
 
 jobs:
@@ -15,11 +15,19 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Format check
+        run: make fmt-check
+
       - name: Vet
         run: make vet
 
-      - name: Test
-        run: make test
+      - name: Test (race)
+        run: make test-race
+
+      - name: Shellcheck
+        run: |
+          command -v shellcheck >/dev/null || brew install shellcheck
+          make shellcheck
 
       - name: Build
         run: make build

@@ -169,12 +169,48 @@ func PushReconcile(dir, branch string) error {
 		return err
 	}
 	if err := PullRebase(dir, branch); err != nil {
-		return fmt.Errorf("push rejected (remote has new commits); rebase failed: %w\nfix: run `pourover config pull`, resolve conflicts, then `pourover config push`", err)
+		return rebaseFailure(dir, branch, err)
 	}
 	if err := Push(dir, branch); err != nil {
 		return fmt.Errorf("push after rebase: %w", err)
 	}
 	return nil
+}
+
+// rebaseFailure aborts a rebase left in progress by a failed pull --rebase so
+// the repo is back on the local commits, then returns an error with the steps
+// to merge by hand. `pourover config pull` is ff-only and cannot reconcile
+// diverged branches, so the fix points at git directly.
+func rebaseFailure(dir, branch string, pullErr error) error {
+	if branch == "" {
+		branch = "HEAD"
+	}
+	manual := fmt.Sprintf("fix: in %s run `git pull --rebase %s %s`, resolve the conflicts, `git rebase --continue`, then `pourover config push`", dir, remoteName, branch)
+	if !rebaseInProgress(dir) {
+		return fmt.Errorf("push rejected (remote has new commits); pull --rebase failed: %w\n%s", pullErr, manual)
+	}
+	if err := run(dir, "rebase", "--abort"); err != nil {
+		return fmt.Errorf("push rejected (remote has new commits); rebase failed: %w\nrebase --abort also failed, so %s is still mid-rebase: %v\nfix: in %s resolve the conflicts and `git rebase --continue` (or `git rebase --abort`), then `pourover config push`", pullErr, dir, err, dir)
+	}
+	return fmt.Errorf("push rejected (remote has new commits); rebase hit conflicts and was aborted, local commits are unchanged: %w\n%s", pullErr, manual)
+}
+
+// rebaseInProgress reports whether dir has an unfinished rebase.
+func rebaseInProgress(dir string) bool {
+	for _, name := range []string{"rebase-merge", "rebase-apply"} {
+		out, err := output(dir, "rev-parse", "--git-path", name)
+		if err != nil {
+			continue
+		}
+		p := strings.TrimSpace(out)
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(dir, p)
+		}
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // IsAheadOfRemote reports whether HEAD has commits not on origin/branch.

@@ -51,6 +51,10 @@ type RestoreOptions struct {
 type RestoreResult struct {
 	SnapshotPath string
 	StateDir     string
+	// Missing lists state files the snapshot did not contain (left unchanged).
+	Missing []string
+	// Warning is a user-facing note for a partial snapshot, or "".
+	Warning string
 }
 
 // Restore copies lock.json and last-plan.json from a snapshot into the state dir.
@@ -59,8 +63,14 @@ func Restore(_ context.Context, opts RestoreOptions) (RestoreResult, error) {
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	if err := backup.RestoreSnapshot(snapPath, opts.StateDir); err != nil {
+	report, err := backup.RestoreSnapshotReport(snapPath, opts.StateDir)
+	if err != nil {
 		return RestoreResult{}, err
 	}
-	return RestoreResult{SnapshotPath: snapPath, StateDir: opts.StateDir}, nil
+	return RestoreResult{
+		SnapshotPath: snapPath,
+		StateDir:     opts.StateDir,
+		Missing:      report.Missing,
+		Warning:      report.Warning(),
+	}, nil
 }

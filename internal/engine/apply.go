@@ -3,19 +3,31 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
 
+	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/exec"
 	"github.com/chasebank87/PourOver/internal/plan"
 )
 
+// LargeRemoveThreshold is the number of package removes above which apply
+// always asks for confirmation (even in strict uninstall mode) and --yes
+// prints a loud warning.
+const LargeRemoveThreshold = 20
+
 // Apply runs the reconcile mutation loop for taps, brew autoupdate, formulae, PAM, casks, MAS,
 // removes, defaults, declared files, managed copies, templates, unlinks, and
 // owned-file prunes. It does not create UI sessions or print summaries;
 // frontends pass Progress / Confirmer / writers via opts.
+//
+// ctx cancellation (e.g. SIGINT) kills running brew/mas subprocesses and stops
+// apply before the next action; the result reports what completed and the
+// returned error wraps ctx.Err(), so callers should still FinalizeApply.
+// Failures are counted whether or not opts.Progress is set.
 func Apply(ctx context.Context, runner discovery.Runner, p plan.Plan, opts ApplyOptions) (ApplyResult, error) {
 	renames := exec.CaskRenameActions(p)
 	skipped := exec.UnsupportedApplyActions(p)
@@ -40,82 +52,18 @@ func Apply(ctx context.Context, runner discovery.Runner, p plan.Plan, opts Apply
 	mutRunner := brewRunnerWithProgress(runner, brewOut, opts.Quiet)
 	masRunner := masRunnerWithProgress(opts.MasRunner, brewOut, opts.Quiet)
 
-	failures := 0
-	var progress exec.Progress
-	if opts.Progress != nil {
-		progress = func(line string) {
-			if strings.HasPrefix(line, "failed:") {
-				failures++
-			}
-			opts.Progress(line)
-		}
-	}
+	counter := newFailureCounter(opts.Progress)
+	progress := counter.progress
 
 	total := len(p.Actions) - len(skipped) - len(renames)
-	phase := func(name string) {
-		if opts.OnPhase != nil && total > 0 {
-			opts.OnPhase(name)
-		}
+
+	removeMode := opts.Mode
+	nRemoves := countPackageRemoves(p)
+	if nRemoves > LargeRemoveThreshold && removeMode == config.UninstallModeStrict {
+		// A large batch always gets a confirmation, even in strict mode.
+		removeMode = config.UninstallModeSafe
 	}
 
-	var errs []error
-
-	phase("taps")
-	taps, err := exec.ApplyTapAdds(ctx, mutRunner, p, progress)
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	phase("autoupdate")
-	autoN, err := exec.ApplyAutoUpdate(ctx, mutRunner, p, progress)
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	phase("formulae")
-	formulae, err := exec.ApplyFormulaInstalls(ctx, mutRunner, p, progress)
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	phase("pam")
-	pamOpts := exec.PAMApplyOptions{
-		SudoLocalPath: opts.PAMSudoLocalPath,
-		SudoPath:      opts.PAMSudoPath,
-		BeforeAuth:    opts.BeforeAuth,
-	}
-	pamN, err := exec.ApplyPAM(ctx, p, pamOpts, progress)
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	phase("casks")
-	casks, err := exec.ApplyCaskInstalls(ctx, mutRunner, p, opts.BeforeAuth, progress)
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	phase("mas")
-	masN, err := exec.ApplyMasInstalls(ctx, resolveMasRunner(masRunner), p, progress)
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	phase("removes")
-	removed, err := exec.ApplyRemoves(ctx, mutRunner, resolveMasRunner(masRunner), p, opts.Mode, confirmRemoves(opts), opts.BeforeAuth, progress)
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	phase("defaults")
-	written, err := exec.ApplyDefaultsWrites(ctx, exec.NewExecDefaultsApplier(), p, exec.DefaultsApplyOptions{
-		BeforeAuth: opts.BeforeAuth,
-	}, progress)
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	phase("links")
 	fileOpts := exec.FileApplyOptions{
 		ConfigDir:    configDir,
 		StateDir:     opts.StateDir,
@@ -123,60 +71,141 @@ func Apply(ctx context.Context, runner discovery.Runner, p plan.Plan, opts Apply
 		FileReplace:  opts.FileReplace,
 		Now:          opts.Now,
 	}
-	linkedPaths, err := exec.ApplyFileLinks(p, fileOpts, progress)
-	if err != nil {
-		errs = append(errs, err)
+
+	phases := []struct {
+		name string
+		run  func() error
+	}{
+		{"taps", func() (err error) {
+			result.Taps, err = exec.ApplyTapAdds(ctx, mutRunner, p, progress)
+			return err
+		}},
+		{"autoupdate", func() (err error) {
+			result.AutoUpdate, err = exec.ApplyAutoUpdate(ctx, mutRunner, p, progress)
+			return err
+		}},
+		{"formulae", func() (err error) {
+			result.Formulae, err = exec.ApplyFormulaInstalls(ctx, mutRunner, p, progress)
+			return err
+		}},
+		{"pam", func() (err error) {
+			result.PAM, err = exec.ApplyPAM(ctx, p, exec.PAMApplyOptions{
+				SudoLocalPath: opts.PAMSudoLocalPath,
+				SudoPath:      opts.PAMSudoPath,
+				BeforeAuth:    opts.BeforeAuth,
+			}, progress)
+			return err
+		}},
+		{"casks", func() (err error) {
+			result.Casks, err = exec.ApplyCaskInstalls(ctx, mutRunner, p, opts.BeforeAuth, progress)
+			return err
+		}},
+		{"mas", func() (err error) {
+			result.Mas, err = exec.ApplyMasInstalls(ctx, resolveMasRunner(masRunner), p, progress)
+			return err
+		}},
+		{"removes", func() (err error) {
+			result.Removed, err = exec.ApplyRemoves(ctx, mutRunner, resolveMasRunner(masRunner), p, removeMode, confirmRemoves(opts), opts.BeforeAuth, progress)
+			return err
+		}},
+		{"defaults", func() (err error) {
+			result.Defaults, err = exec.ApplyDefaultsWrites(ctx, exec.NewExecDefaultsApplier(), p, exec.DefaultsApplyOptions{
+				BeforeAuth: opts.BeforeAuth,
+			}, progress)
+			return err
+		}},
+		{"links", func() (err error) {
+			result.LinkedPaths, err = exec.ApplyFileLinks(p, fileOpts, progress)
+			return err
+		}},
+		{"managed", func() (err error) {
+			result.ManagedPaths, err = exec.ApplyManagedCopies(p, fileOpts, progress)
+			return err
+		}},
+		{"templates", func() (err error) {
+			result.TemplatePaths, err = exec.ApplyTemplateWrites(p, fileOpts, progress)
+			return err
+		}},
+		{"unlink", func() (err error) {
+			result.UnlinkedPaths, err = exec.ApplyFileUnlinks(p, progress)
+			return err
+		}},
+		{"prune", func() (err error) {
+			result.PrunedPaths, err = exec.ApplyFilePrunes(p, opts.FilesMode, confirmPrunes(opts), progress, opts.StateDir)
+			return err
+		}},
 	}
 
-	phase("managed")
-	managedPaths, err := exec.ApplyManagedCopies(p, fileOpts, progress)
-	if err != nil {
-		errs = append(errs, err)
+	var errs []error
+	for _, ph := range phases {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, fmt.Errorf("apply interrupted before %s: %w", ph.name, err))
+			break
+		}
+		if opts.OnPhase != nil && total > 0 {
+			opts.OnPhase(ph.name)
+		}
+		if err := counter.track(ph.run); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
-	phase("templates")
-	templatePaths, err := exec.ApplyTemplateWrites(p, fileOpts, progress)
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	phase("unlink")
-	unlinkedPaths, err := exec.ApplyFileUnlinks(p, progress)
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	phase("prune")
-	prunedPaths, err := exec.ApplyFilePrunes(p, opts.FilesMode, confirmPrunes(opts), progress)
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	result.Taps = taps
-	result.AutoUpdate = autoN
-	result.Formulae = formulae
-	result.Casks = casks
-	result.Mas = masN
-	result.PAM = pamN
-	result.Removed = removed
-	result.Defaults = written
-	result.LinkedPaths = linkedPaths
-	result.ManagedPaths = managedPaths
-	result.TemplatePaths = templatePaths
-	result.UnlinkedPaths = unlinkedPaths
-	result.Linked = len(linkedPaths)
-	result.Managed = len(managedPaths)
-	result.Templates = len(templatePaths)
-	result.Unlinked = len(unlinkedPaths)
-	result.Pruned = len(prunedPaths)
-	result.PrunedPaths = prunedPaths
-	result.Failures = failures
+	result.Linked = len(result.LinkedPaths)
+	result.Managed = len(result.ManagedPaths)
+	result.Templates = len(result.TemplatePaths)
+	result.Unlinked = len(result.UnlinkedPaths)
+	result.Pruned = len(result.PrunedPaths)
+	result.Failures = counter.n
 	return result, errors.Join(errs...)
+}
+
+// failureCounter counts "failed:" progress lines and forwards every line to
+// the frontend's Progress (which may be nil, e.g. --quiet).
+type failureCounter struct {
+	n       int
+	forward Progress
+}
+
+func newFailureCounter(forward Progress) *failureCounter {
+	return &failureCounter{forward: forward}
+}
+
+func (c *failureCounter) progress(line string) {
+	if strings.HasPrefix(line, "failed:") {
+		c.n++
+	}
+	if c.forward != nil {
+		c.forward(line)
+	}
+}
+
+// track runs one phase. A phase that returns an error without reporting any
+// failed: line (e.g. setup errors) still counts as one failure.
+func (c *failureCounter) track(run func() error) error {
+	before := c.n
+	err := run()
+	if err != nil && c.n == before {
+		c.n++
+	}
+	return err
+}
+
+func countPackageRemoves(p plan.Plan) int {
+	n := 0
+	for _, a := range p.Actions {
+		if IsPackageRemove(a) {
+			n++
+		}
+	}
+	return n
 }
 
 func confirmRemoves(opts ApplyOptions) exec.ConfirmRemoves {
 	return func(names []string) bool {
 		if opts.AutoYes {
+			if len(names) > LargeRemoveThreshold {
+				warnApply(opts, fmt.Sprintf("WARNING: --yes is uninstalling %d packages without confirmation", len(names)))
+			}
 			return true
 		}
 		if opts.Confirm == nil {
@@ -186,6 +215,22 @@ func confirmRemoves(opts ApplyOptions) exec.ConfirmRemoves {
 			opts.BeforePrompt()
 		}
 		return opts.Confirm.Confirm(exec.FormatListPrompt("Uninstall undeclared packages", names))
+	}
+}
+
+// warnApply reports a non-fatal apply warning via opts.Warn, else to the
+// brew/mas log writer.
+func warnApply(opts ApplyOptions, msg string) {
+	if opts.Warn != nil {
+		opts.Warn(msg)
+		return
+	}
+	w := opts.Stderr
+	if w == nil {
+		w = opts.Stdout
+	}
+	if w != nil {
+		fmt.Fprintln(w, msg)
 	}
 }
 

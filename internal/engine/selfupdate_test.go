@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
@@ -40,12 +41,20 @@ func TestSelfUpdate_DefaultsCurrentVersion(t *testing.T) {
 			body := fmt.Sprintf(`{
   "tag_name": "v0.2.0",
   "assets": [
-    {"name": %q, "browser_download_url": "https://example.com/%s"}
+    {"name": %q, "browser_download_url": "https://example.com/%s"},
+    {"name": "checksums.txt", "browser_download_url": "https://example.com/checksums.txt"}
   ]
 }`, assetName, assetName)
 			return &http.Response{
 				StatusCode: 200,
 				Body:       io.NopCloser(strings.NewReader(body)),
+				Header:     make(http.Header),
+			}, nil
+		case strings.HasSuffix(req.URL.Path, "/checksums.txt"):
+			sums := fmt.Sprintf("%x  %s\n", sha256.Sum256(archive), assetName)
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(strings.NewReader(sums)),
 				Header:     make(http.Header),
 			}, nil
 		case strings.HasSuffix(req.URL.Path, ".tar.gz"):

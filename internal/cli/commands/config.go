@@ -23,12 +23,15 @@ func NewConfigCmd() *cobra.Command {
 
 iCloud mirrors state snapshots. Git sync treats ~/.pourover as a git repo
 for disaster recovery of the Lua config itself.`,
+		Args: cobra.ArbitraryArgs,
+		RunE: groupRunE,
 	}
 	cmd.AddCommand(
 		newConfigICloudCmd(),
 		newConfigGitCmd(),
 		newConfigPushCmd(),
 		newConfigPullCmd(),
+		markJSON(newConfigValidateCmd()),
 	)
 	return cmd
 }
@@ -37,6 +40,8 @@ func newConfigICloudCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "icloud",
 		Short: "Enable or disable iCloud state snapshot mirroring",
+		Args:  cobra.ArbitraryArgs,
+		RunE:  groupRunE,
 	}
 	cmd.AddCommand(newConfigICloudEnableCmd(), newConfigICloudDisableCmd())
 	return cmd
@@ -47,6 +52,7 @@ func newConfigICloudEnableCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "enable",
 		Short: "Enable iCloud snapshot mirroring in pourover.lua",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runConfigICloudEnable(cmd, pathFlag, cmd.Flags().Changed("path"))
 		},
@@ -59,6 +65,7 @@ func newConfigICloudDisableCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "disable",
 		Short: "Disable iCloud snapshot mirroring in pourover.lua",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runConfigICloudDisable(cmd)
 		},
@@ -101,6 +108,8 @@ func newConfigGitCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "git",
 		Short: "Set up or restore config from a git remote",
+		Args:  cobra.ArbitraryArgs,
+		RunE:  groupRunE,
 	}
 	cmd.AddCommand(newConfigGitSetupCmd(), newConfigGitRestoreCmd())
 	return cmd
@@ -134,7 +143,7 @@ func newConfigGitRestoreCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&branch, "branch", "main", "branch to clone")
-	cmd.Flags().BoolVar(&force, "force", false, "replace non-empty config dir")
+	cmd.Flags().BoolVar(&force, "force", false, "replace a non-empty config dir (the old one is moved to <dir>.bak-<timestamp>)")
 	return cmd
 }
 
@@ -203,39 +212,103 @@ func runConfigGitRestore(cmd *cobra.Command, url, branch string, force bool) err
 	if err != nil {
 		return err
 	}
-	if !empty {
-		if !force {
-			return fmt.Errorf("config dir %s is not empty (use --force to replace)", cfgDir)
-		}
-		if err := os.RemoveAll(cfgDir); err != nil {
-			return fmt.Errorf("remove existing config dir: %w", err)
-		}
-	} else if _, err := os.Stat(cfgDir); err == nil {
-		// exists but empty — remove so clone can create it
-		if err := os.Remove(cfgDir); err != nil {
-			return err
-		}
+	if !empty && !force {
+		return fmt.Errorf("config dir %s is not empty (use --force to replace)", cfgDir)
 	}
-
 	if branch == "" {
 		branch = "main"
 	}
-	if err := configgit.Clone(url, cfgDir, branch); err != nil {
+	backup, err := restoreConfigDirFromGit(cfgDir, url, branch, time.Now())
+	if err != nil {
 		return err
 	}
-	configPath := filepath.Join(cfgDir, paths.ConfigFileName)
-	if _, err := config.LoadManifest(configPath); err != nil {
-		return fmt.Errorf("cloned repo but config invalid at %s: %w", configPath, err)
+	out := cmd.OutOrStdout()
+	ui.Successf(out, "☕ Restored PourOver config from %s into %s", url, cfgDir)
+	if backup != "" {
+		ui.Mutedf(out, "Previous config moved to %s", backup)
 	}
-	ui.Successf(cmd.OutOrStdout(), "☕ Restored PourOver config from %s into %s", url, cfgDir)
-	ui.Mutedf(cmd.OutOrStdout(), "Next: run `pourover apply` to reconcile this machine.")
+	ui.Mutedf(out, "Next: run `pourover apply` to reconcile this machine.")
 	return nil
+}
+
+// restoreConfigDirFromGit clones url into a temp dir beside cfgDir, checks
+// that the clone has a loadable config, and only then swaps it into place.
+// A non-empty existing cfgDir is moved to a timestamped backup
+// (<cfgDir>.bak-<ts>) whose path is returned; an empty one is removed.
+// Any failure before the swap leaves cfgDir untouched.
+func restoreConfigDirFromGit(cfgDir, url, branch string, now time.Time) (backup string, err error) {
+	cfgDir = filepath.Clean(cfgDir)
+	parent := filepath.Dir(cfgDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return "", err
+	}
+	stage, err := os.MkdirTemp(parent, "."+filepath.Base(cfgDir)+".restore-")
+	if err != nil {
+		return "", fmt.Errorf("create temp dir for clone: %w", err)
+	}
+	defer os.RemoveAll(stage)
+
+	clone := filepath.Join(stage, "repo")
+	if err := configgit.Clone(url, clone, branch); err != nil {
+		return "", err
+	}
+	if _, err := config.LoadManifest(filepath.Join(clone, paths.ConfigFileName)); err != nil {
+		return "", fmt.Errorf("cloned repo but config is invalid (existing %s left unchanged): %w", cfgDir, err)
+	}
+
+	empty, err := configgit.DirEmpty(cfgDir)
+	if err != nil {
+		return "", err
+	}
+	if _, statErr := os.Lstat(cfgDir); statErr == nil {
+		if empty {
+			if err := os.Remove(cfgDir); err != nil {
+				return "", err
+			}
+		} else {
+			backup, err = uniqueBackupPath(cfgDir, now)
+			if err != nil {
+				return "", err
+			}
+			if err := os.Rename(cfgDir, backup); err != nil {
+				return "", fmt.Errorf("move existing config dir aside: %w", err)
+			}
+		}
+	} else if !os.IsNotExist(statErr) {
+		return "", statErr
+	}
+
+	if err := os.Rename(clone, cfgDir); err != nil {
+		if backup != "" {
+			if rerr := os.Rename(backup, cfgDir); rerr != nil {
+				return "", fmt.Errorf("install clone at %s: %w (previous config is at %s: %v)", cfgDir, err, backup, rerr)
+			}
+		}
+		return "", fmt.Errorf("install clone at %s: %w", cfgDir, err)
+	}
+	return backup, nil
+}
+
+// uniqueBackupPath returns <dir>.bak-<YYYYMMDD-HHMMSS>, adding a numeric
+// suffix if that path is already taken.
+func uniqueBackupPath(dir string, now time.Time) (string, error) {
+	base := dir + ".bak-" + now.Format("20060102-150405")
+	candidate := base
+	for i := 1; ; i++ {
+		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+			return candidate, nil
+		} else if err != nil {
+			return "", err
+		}
+		candidate = fmt.Sprintf("%s-%d", base, i)
+	}
 }
 
 func newConfigPushCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "push",
 		Short: "Commit and push config dir changes to the git remote",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runConfigPush(cmd)
 		},
@@ -246,6 +319,7 @@ func newConfigPullCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "pull",
 		Short: "Pull config dir updates from the git remote",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runConfigPull(cmd)
 		},
@@ -286,7 +360,7 @@ func runConfigPull(cmd *cobra.Command) error {
 }
 
 func resolveConfigPath(cmd *cobra.Command) (configPath, cfgDir string, err error) {
-	configFlag, err := cmd.Root().PersistentFlags().GetString("config")
+	configFlag, err := configFlagPath(cmd)
 	if err != nil {
 		return "", "", err
 	}

@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/config"
+	"github.com/chasebank87/PourOver/internal/generation"
 	"github.com/chasebank87/PourOver/internal/plan"
 	tmpl "github.com/chasebank87/PourOver/internal/template"
 )
@@ -367,7 +369,7 @@ func TestApplyFileLinks_ReplaceBacksUpThenWrites(t *testing.T) {
 		t.Fatal("target should be a regular file")
 	}
 
-	backup := filepath.Join(stateDir, "backups", "files", "20260815T053000Z", EscapeBackupPath(tgt))
+	backup := wantBackupPath(stateDir, at, tgt)
 	data, err := os.ReadFile(backup)
 	if err != nil {
 		t.Fatalf("backup missing at %s: %v", backup, err)
@@ -467,7 +469,7 @@ func TestApplyManagedCopies_BackupUnexpectedDirectory(t *testing.T) {
 	if err != nil || string(got) != "managed\n" {
 		t.Fatalf("target = %q err=%v", got, err)
 	}
-	backup := filepath.Join(stateDir, "backups", "files", "20260815T060000Z", EscapeBackupPath(tgt))
+	backup := wantBackupPath(stateDir, at, tgt)
 	info, err := os.Stat(backup)
 	if err != nil || !info.IsDir() {
 		t.Fatalf("backup dir = %#v err=%v", info, err)
@@ -477,12 +479,9 @@ func TestApplyManagedCopies_BackupUnexpectedDirectory(t *testing.T) {
 	}
 }
 
-func TestEscapeBackupPath(t *testing.T) {
-	got := EscapeBackupPath("/Users/chase/.config/nvim")
-	want := "_Users_chase_.config_nvim"
-	if got != want {
-		t.Fatalf("EscapeBackupPath = %q, want %q", got, want)
-	}
+// wantBackupPath is the first backup slot BackupAside/BackupCopy use for path.
+func wantBackupPath(stateDir string, at time.Time, path string) string {
+	return filepath.Join(BackupDir(stateDir), at.UTC().Format(backupStampLayout), strings.TrimPrefix(filepath.Clean(path), "/"))
 }
 
 func TestApplyFilePrunes_ByMode(t *testing.T) {
@@ -514,7 +513,7 @@ func TestApplyFilePrunes_ByMode(t *testing.T) {
 			}
 			return false
 		}
-		removed, err := ApplyFilePrunes(p, config.FilesModeSafe, confirm, nil)
+		removed, err := ApplyFilePrunes(p, config.FilesModeSafe, confirm, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -539,7 +538,7 @@ func TestApplyFilePrunes_ByMode(t *testing.T) {
 			gotPaths = append([]string(nil), paths...)
 			return true
 		}
-		removed, err := ApplyFilePrunes(p, config.FilesModeSafe, confirm, nil)
+		removed, err := ApplyFilePrunes(p, config.FilesModeSafe, confirm, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -564,7 +563,7 @@ func TestApplyFilePrunes_ByMode(t *testing.T) {
 			prompted = true
 			return false
 		}
-		removed, err := ApplyFilePrunes(p, config.FilesModeStrict, confirm, nil)
+		removed, err := ApplyFilePrunes(p, config.FilesModeStrict, confirm, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -586,7 +585,7 @@ func TestApplyFilePrunes_ByMode(t *testing.T) {
 			prompted = true
 			return true
 		}
-		removed, err := ApplyFilePrunes(p, config.FilesModeNonDestructive, confirm, nil)
+		removed, err := ApplyFilePrunes(p, config.FilesModeNonDestructive, confirm, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -608,7 +607,7 @@ func TestApplyFilePrunes_ByMode(t *testing.T) {
 			prompted = true
 			return true
 		}
-		removed, err := ApplyFilePrunes(onlyInstall, config.FilesModeSafe, confirm, nil)
+		removed, err := ApplyFilePrunes(onlyInstall, config.FilesModeSafe, confirm, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -759,12 +758,386 @@ func TestApplyTemplateWrites_BackupUnexpectedDirectory(t *testing.T) {
 	if err != nil || string(got) != "from-template\n" {
 		t.Fatalf("target = %q err=%v", got, err)
 	}
-	backup := filepath.Join(stateDir, "backups", "files", "20260815T070000Z", EscapeBackupPath(tgt))
+	backup := wantBackupPath(stateDir, at, tgt)
 	info, err := os.Stat(backup)
 	if err != nil || !info.IsDir() {
 		t.Fatalf("backup dir = %#v err=%v", info, err)
 	}
 	if data, err := os.ReadFile(filepath.Join(backup, "was-dir.txt")); err != nil || string(data) != "inside\n" {
 		t.Fatalf("backed-up contents = %q err=%v", data, err)
+	}
+}
+
+func writeFileMode(t *testing.T, path, body string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApplyFileLinks_FollowsUserSymlinkedDir(t *testing.T) {
+	root := t.TempDir()
+	configDir := filepath.Join(root, "cfg")
+	writeFileMode(t, filepath.Join(configDir, "nvim", "init.lua"), "-- new\n", 0o644)
+
+	// ~/.config -> ~/dotfiles/config is the user's layout, not a PourOver link.
+	userReal := filepath.Join(root, "dotfiles", "config")
+	writeFileMode(t, filepath.Join(userReal, "nvim", "init.lua"), "-- old\n", 0o644)
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(home, ".config")
+	if err := os.Symlink(userReal, link); err != nil {
+		t.Fatal(err)
+	}
+
+	target := filepath.Join(link, "nvim", "init.lua")
+	p := plan.Plan{Actions: []plan.Action{
+		{Type: plan.ActionLinkUpdate, Name: target, Source: "nvim/init.lua"},
+	}}
+	if _, err := ApplyFileLinks(p, FileApplyOptions{ConfigDir: configDir, StateDir: filepath.Join(root, "state")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("user's symlinked ~/.config must be left intact")
+	}
+	got, err := os.ReadFile(filepath.Join(userReal, "nvim", "init.lua"))
+	if err != nil || string(got) != "-- new\n" {
+		t.Fatalf("write should go through the user's symlink: got %q err=%v", got, err)
+	}
+}
+
+func TestMaterializeSymlinkAncestors_OnlyLegacyLinks(t *testing.T) {
+	root := t.TempDir()
+	configDir := filepath.Join(root, "cfg")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(filepath.Join(configDir, "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(root, "elsewhere")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(home, "legacy")
+	user := filepath.Join(home, "user")
+	if err := os.Symlink(filepath.Join(configDir, "app"), legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, user); err != nil {
+		t.Fatal(err)
+	}
+	o := ManagedCopyOptions{ConfigDir: configDir, StateDir: stateDir}
+	if err := materializeSymlinkAncestors(filepath.Join(legacy, "f"), o, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := materializeSymlinkAncestors(filepath.Join(user, "f"), o, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(legacy); err != nil || !info.IsDir() {
+		t.Fatalf("legacy link should be a real dir: %v err=%v", info, err)
+	}
+	if info, err := os.Lstat(user); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("user link should stay a symlink: %v err=%v", info, err)
+	}
+}
+
+func TestBackupAside_NoCollisions(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	at := time.Date(2026, 8, 15, 5, 30, 0, 0, time.UTC)
+	flat := filepath.Join(root, "a_b")
+	nested := filepath.Join(root, "a", "b")
+	writeFileMode(t, flat, "flat\n", 0o644)
+	writeFileMode(t, nested, "nested\n", 0o644)
+
+	d1, err := BackupAside(stateDir, flat, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := BackupAside(stateDir, nested, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d1 == d2 {
+		t.Fatalf("collision: both backed up to %s", d1)
+	}
+	if d1 != wantBackupPath(stateDir, at, flat) || d2 != wantBackupPath(stateDir, at, nested) {
+		t.Fatalf("backup paths = %s, %s; want directory structure preserved", d1, d2)
+	}
+
+	// Same path, same instant: second backup must not overwrite the first.
+	writeFileMode(t, flat, "flat v2\n", 0o644)
+	d3, err := BackupAside(stateDir, flat, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d3 == d1 {
+		t.Fatalf("second backup reused %s", d1)
+	}
+	if want := filepath.Join(BackupDir(stateDir), at.UTC().Format(backupStampLayout)+"-1", strings.TrimPrefix(flat, "/")); d3 != want {
+		t.Fatalf("d3 = %s, want suffixed slot %s", d3, want)
+	}
+	for path, want := range map[string]string{d1: "flat\n", d2: "nested\n", d3: "flat v2\n"} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Fatalf("%s = %q err=%v, want %q", path, got, err, want)
+		}
+	}
+}
+
+func TestBackupAside_NeverWritesThroughBackedUpSymlink(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	at := time.Date(2026, 8, 15, 5, 30, 0, 0, time.UTC)
+	cfg := filepath.Join(root, "cfg")
+	if err := os.MkdirAll(cfg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "home", "nvim")
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cfg, dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BackupAside(stateDir, dir, at); err != nil {
+		t.Fatal(err)
+	}
+	// Now a real dir with a file at the same path, backed up in the same slot.
+	writeFileMode(t, filepath.Join(dir, "init.lua"), "x\n", 0o644)
+	dest, err := BackupAside(stateDir, filepath.Join(dir, "init.lua"), at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(cfg, "init.lua")); !os.IsNotExist(err) {
+		t.Fatalf("backup followed the backed-up symlink into %s (dest %s)", cfg, dest)
+	}
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "x\n" {
+		t.Fatalf("dest %s = %q err=%v", dest, got, err)
+	}
+}
+
+func TestBackupCopy_LeavesOriginalInPlace(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	target := filepath.Join(root, "home", ".zshrc")
+	writeFileMode(t, target, "old\n", 0o600)
+	link := filepath.Join(root, "home", ".link")
+	if err := os.Symlink("/nonexistent/dest", link); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now()
+	dest, err := BackupCopy(stateDir, target, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "old\n" {
+		t.Fatalf("original changed: %q err=%v", got, err)
+	}
+	info, err := os.Stat(dest)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("backup = %v err=%v, want 0600 copy", info, err)
+	}
+	ldest, err := BackupCopy(stateDir, link, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Readlink(ldest); err != nil || got != "/nonexistent/dest" {
+		t.Fatalf("symlink backup = %q err=%v", got, err)
+	}
+}
+
+func TestCopyTree_PreservesModesAndLinks(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	writeFileMode(t, filepath.Join(src, "sub", "secret"), "s\n", 0o600)
+	if err := os.Symlink("sub/secret", filepath.Join(src, "ln")); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(root, "dst")
+	if err := copyTree(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(dst, "sub", "secret"))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("copied file = %v err=%v", info, err)
+	}
+	if got, err := os.Readlink(filepath.Join(dst, "ln")); err != nil || got != "sub/secret" {
+		t.Fatalf("copied link = %q err=%v", got, err)
+	}
+}
+
+func TestApplyManagedCopies_BackupReplaceKeepsTargetAndMode(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	genID := "g1"
+	data := []byte("secret=new\n")
+	hash := generation.HashBytes(data)
+	writeFileMode(t, generation.BlobPath(stateDir, genID, hash), string(data), 0o600)
+
+	target := filepath.Join(root, "home", ".secret")
+	writeFileMode(t, target, "secret=old\n", 0o600)
+
+	at := time.Date(2026, 8, 15, 5, 30, 0, 0, time.UTC)
+	p := plan.Plan{Actions: []plan.Action{
+		{Type: plan.ActionManagedCopy, Name: target, Value: hash, Kind: "0600", Backup: true},
+	}}
+	if _, err := ApplyManagedCopies(p, FileApplyOptions{
+		StateDir:     stateDir,
+		GenerationID: genID,
+		FileReplace:  config.FileReplaceBackup,
+		Now:          func() time.Time { return at },
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("target mode = %o, want 600 after backup-replace", info.Mode().Perm())
+	}
+	if got, _ := os.ReadFile(target); string(got) != string(data) {
+		t.Fatalf("target = %q", got)
+	}
+	if got, err := os.ReadFile(wantBackupPath(stateDir, at, target)); err != nil || string(got) != "secret=old\n" {
+		t.Fatalf("backup = %q err=%v", got, err)
+	}
+}
+
+func TestApplyFileLinks_LocalEditsBackedUpRegardlessOfPolicy(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	genID := "g1"
+	data := []byte("managed v2\n")
+	hash := generation.HashBytes(data)
+	writeFileMode(t, generation.BlobPath(stateDir, genID, hash), string(data), 0o644)
+	target := filepath.Join(root, "home", ".zshrc")
+	writeFileMode(t, target, "user edit\n", 0o644)
+
+	at := time.Date(2026, 8, 15, 5, 30, 0, 0, time.UTC)
+	p := plan.Plan{Actions: []plan.Action{
+		{Type: plan.ActionLinkUpdate, Name: target, Value: hash, Kind: "0644", Backup: true, LocalEdits: true},
+	}}
+	if _, err := ApplyFileLinks(p, FileApplyOptions{
+		StateDir:     stateDir,
+		GenerationID: genID,
+		FileReplace:  config.FileReplaceError,
+		Now:          func() time.Time { return at },
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != string(data) {
+		t.Fatalf("target = %q", got)
+	}
+	if got, err := os.ReadFile(wantBackupPath(stateDir, at, target)); err != nil || string(got) != "user edit\n" {
+		t.Fatalf("local edits backup = %q err=%v", got, err)
+	}
+}
+
+func TestApplyManagedCopies_ModeOnlyChmodsInPlace(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	genID := "g1"
+	data := []byte("token\n")
+	hash := generation.HashBytes(data)
+	writeFileMode(t, generation.BlobPath(stateDir, genID, hash), string(data), 0o600)
+	target := filepath.Join(root, "home", ".netrc")
+	writeFileMode(t, target, string(data), 0o644)
+	before, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := plan.Plan{Actions: []plan.Action{
+		{Type: plan.ActionManagedCopy, Name: target, Value: hash, Kind: "0600", ModeOnly: true},
+	}}
+	if _, err := ApplyManagedCopies(p, FileApplyOptions{
+		StateDir:     stateDir,
+		GenerationID: genID,
+		FileReplace:  config.FileReplaceBackup,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %o, want 600", after.Mode().Perm())
+	}
+	if !os.SameFile(before, after) {
+		t.Fatal("mode-only fix should chmod in place, not rewrite")
+	}
+	if _, err := os.Stat(BackupDir(stateDir)); !os.IsNotExist(err) {
+		t.Fatalf("mode-only fix should not create backups (stat err=%v)", err)
+	}
+}
+
+func TestApplyTemplateWrites_InheritsSourceMode(t *testing.T) {
+	root := t.TempDir()
+	configDir := filepath.Join(root, "cfg")
+	writeFileMode(t, filepath.Join(configDir, "secret.tmpl"), "k=v\n", 0o600)
+	target := filepath.Join(root, "home", "secret.conf")
+	p := plan.Plan{Actions: []plan.Action{
+		{Type: plan.ActionTemplateWrite, Name: target, Source: "secret.tmpl"},
+	}}
+	if _, err := ApplyTemplateWrites(p, FileApplyOptions{ConfigDir: configDir}, nil); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(target)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("template target = %v err=%v, want 0600", info, err)
+	}
+}
+
+func TestApplyFilePrunes_BacksUpRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "state")
+	target := filepath.Join(dir, "home", ".edited")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("local edits"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := plan.Plan{Actions: []plan.Action{{Type: plan.ActionFilePrune, Name: target}}}
+	removed, err := ApplyFilePrunes(p, config.FilesModeStrict, nil, nil, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 1 {
+		t.Fatalf("removed=%v, want 1", removed)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("target should be gone: %v", err)
+	}
+	var found []string
+	_ = filepath.Walk(BackupDir(stateDir), func(path string, info os.FileInfo, err error) error {
+		if err == nil && info.Mode().IsRegular() {
+			found = append(found, path)
+		}
+		return nil
+	})
+	if len(found) != 1 {
+		t.Fatalf("backups=%v, want 1", found)
+	}
+	if b, _ := os.ReadFile(found[0]); string(b) != "local edits" {
+		t.Fatalf("backup content = %q", b)
 	}
 }

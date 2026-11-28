@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,11 +49,14 @@ type ImportModel struct {
 	phase   importPhase
 	pick    []ui.FilePickItem
 	pickCur int
+	pickTop int
 	managed map[string]struct{}
 
-	busy   bool
-	status string
-	err    string
+	busy       bool
+	cancel     context.CancelFunc // cancels a running import (ctrl+c/esc)
+	cancelling bool
+	status     string
+	err        string
 
 	width  int
 	height int
@@ -70,8 +74,12 @@ func NewImportModel(configPath string, home HomeModel) ImportModel {
 		dryRun:     false,
 		cursor:     importOptPackages,
 		phase:      importPhaseOptions,
+		width:      home.width,
+		height:     home.height,
 	}
 }
+
+const nothingSelectedMsg = "nothing selected"
 
 type importDoneMsg struct {
 	result engine.ImportResult
@@ -119,7 +127,7 @@ func loadImportCandidates(configPath, home string, force bool) tea.Cmd {
 	}
 }
 
-func runImportCmd(configDir, configPath string, packages, files, force, dryRun bool, fileTargets []string, filesAll bool) tea.Cmd {
+func runImportCmd(ctx context.Context, configDir, configPath string, packages, files, force, dryRun bool, fileTargets []string, filesAll bool) tea.Cmd {
 	return func() tea.Msg {
 		if _, err := os.Stat(configPath); os.IsNotExist(err) {
 			if !dryRun {
@@ -128,12 +136,19 @@ func runImportCmd(configDir, configPath string, packages, files, force, dryRun b
 		} else if err != nil {
 			return importDoneMsg{err: err}
 		}
+		if !dryRun {
+			lk, err := engine.AcquireRunLock("")
+			if err != nil {
+				return importDoneMsg{err: err}
+			}
+			defer lk.Release()
+		}
 
 		var runner discovery.Runner
 		if packages {
 			runner = discovery.NewExecRunner()
 		}
-		result, err := engine.Import(context.Background(), runner, engine.ImportOptions{
+		result, err := engine.Import(ctx, runner, engine.ImportOptions{
 			ConfigDir:   configDir,
 			ConfigPath:  configPath,
 			Packages:    packages,
@@ -145,6 +160,17 @@ func runImportCmd(configDir, configPath string, packages, files, force, dryRun b
 		})
 		return importDoneMsg{result: result, err: err}
 	}
+}
+
+// startImport marks the view busy and runs a cancellable import.
+func (m ImportModel) startImport(files bool, targets []string, filesAll bool) (ImportModel, tea.Cmd) {
+	ctx, cancel := context.WithCancel(context.Background())
+	m.busy = true
+	m.cancel = cancel
+	m.cancelling = false
+	m.err = ""
+	m.status = ""
+	return m, runImportCmd(ctx, m.configDir, m.configPath, m.packages, files, m.force, m.dryRun, targets, filesAll)
 }
 
 func (m ImportModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -161,21 +187,36 @@ func (m ImportModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if len(msg.items) == 0 {
+			if !m.packages {
+				m.status = nothingSelectedMsg + ": no new files to import"
+				return m, nil
+			}
 			// Nothing new to pick; still run packages-only / empty files.
-			m.busy = true
-			return m, runImportCmd(m.configDir, m.configPath, m.packages, m.files, m.force, m.dryRun, nil, true)
+			return m.startImport(m.files, nil, true)
 		}
 		m.phase = importPhasePick
 		m.pick = msg.items
 		m.pickCur = 0
+		m.pickTop = 0
 		m.err = ""
 		return m, nil
 
 	case importDoneMsg:
 		m.busy = false
 		m.phase = importPhaseOptions
+		if m.cancel != nil {
+			m.cancel()
+			m.cancel = nil
+		}
+		cancelled := m.cancelling
+		m.cancelling = false
 		if msg.err != nil {
-			m.err = msg.err.Error()
+			if cancelled && errors.Is(msg.err, context.Canceled) {
+				m.err = ""
+				m.status = "import cancelled"
+				return m, nil
+			}
+			m.err = friendlyErr(msg.err)
 			m.status = ""
 			return m, nil
 		}
@@ -185,7 +226,7 @@ func (m ImportModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		if m.busy {
-			return m, nil
+			return m.updateBusy(msg.String())
 		}
 		if m.phase == importPhasePick {
 			return m.updatePick(msg)
@@ -197,7 +238,7 @@ func (m ImportModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q":
 			return m, tea.Quit
 		case "esc":
-			return m.home, nil
+			return backHome(m.home, m.width, m.height)
 		case "up", "k":
 			if m.cursor > 0 {
 				m.cursor--
@@ -217,6 +258,25 @@ func (m ImportModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// updateBusy handles keys while candidates load or an import runs: the first
+// ctrl+c/esc cancels a running import, a second ctrl+c quits.
+func (m ImportModel) updateBusy(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "ctrl+c":
+		if m.cancel == nil || m.cancelling {
+			return m, tea.Quit
+		}
+		m.cancelling = true
+		m.cancel()
+	case "esc":
+		if m.cancel != nil && !m.cancelling {
+			m.cancelling = true
+			m.cancel()
+		}
+	}
+	return m, nil
+}
+
 func (m ImportModel) updatePick(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "ctrl+c", "q":
@@ -225,16 +285,10 @@ func (m ImportModel) updatePick(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.phase = importPhaseOptions
 		m.pick = nil
 		return m, nil
-	case "up", "k":
-		if m.pickCur > 0 {
-			m.pickCur--
-		}
-	case "down", "j":
-		if m.pickCur < len(m.pick)-1 {
-			m.pickCur++
-		}
 	case " ":
-		m.pick[m.pickCur].Selected = !m.pick[m.pickCur].Selected
+		if m.pickCur < len(m.pick) {
+			m.pick[m.pickCur].Selected = !m.pick[m.pickCur].Selected
+		}
 	case "a":
 		for i := range m.pick {
 			m.pick[i].Selected = true
@@ -250,16 +304,25 @@ func (m ImportModel) updatePick(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				targets = append(targets, it.Candidate.TargetDecl)
 			}
 		}
-		m.busy = true
-		m.err = ""
-		m.status = ""
-		// Empty selection: still run (packages may be on); files with empty targets
-		// means no new file imports when FileTargets is empty and FilesAll false —
-		// pass FilesAll false and FileTargets empty only if files disabled.
-		if m.files && len(targets) == 0 {
-			return m, runImportCmd(m.configDir, m.configPath, m.packages, false, m.force, m.dryRun, nil, false)
+		if len(targets) == 0 {
+			if !m.packages {
+				// No files picked and packages off: nothing to do, not an error.
+				m.phase = importPhaseOptions
+				m.pick = nil
+				m.err = ""
+				m.status = nothingSelectedMsg
+				return m, nil
+			}
+			// Packages only: no file targets.
+			return m.startImport(false, nil, false)
 		}
-		return m, runImportCmd(m.configDir, m.configPath, m.packages, m.files, m.force, m.dryRun, targets, false)
+		return m.startImport(m.files, targets, false)
+	default:
+		rows := m.pickRows()
+		if c, ok := moveCursor(msg.String(), m.pickCur, len(m.pick), rows); ok {
+			m.pickCur = c
+			m.pickTop = ensureVisible(m.pickTop, c, len(m.pick), rows)
+		}
 	}
 	return m, nil
 }
@@ -281,12 +344,16 @@ func (m ImportModel) activate() (tea.Model, tea.Cmd) {
 	case importOptRun:
 		m.err = ""
 		m.status = ""
+		if !m.packages && !m.files {
+			m.status = nothingSelectedMsg + ": enable Packages and/or Files"
+			return m, nil
+		}
 		if m.files {
 			m.busy = true
+			m.cancel = nil
 			return m, loadImportCandidates(m.configPath, "", m.force)
 		}
-		m.busy = true
-		return m, runImportCmd(m.configDir, m.configPath, m.packages, false, m.force, m.dryRun, nil, false)
+		return m.startImport(false, nil, false)
 	}
 	return m, nil
 }
@@ -294,9 +361,9 @@ func (m ImportModel) activate() (tea.Model, tea.Cmd) {
 func formatImportResult(r engine.ImportResult) string {
 	var b strings.Builder
 	if r.PackagesDone {
-		pkgCount := len(r.Taps) + len(r.Formulae) + len(r.Casks)
-		fmt.Fprintf(&b, "packages: %d (%d taps, %d formulae, %d casks)",
-			pkgCount, len(r.Taps), len(r.Formulae), len(r.Casks))
+		pkgCount := len(r.Taps) + len(r.Formulae) + len(r.Casks) + len(r.Mas)
+		fmt.Fprintf(&b, "packages: %d (%d taps, %d formulae, %d casks, %d mas apps)",
+			pkgCount, len(r.Taps), len(r.Formulae), len(r.Casks), len(r.Mas))
 		b.WriteString("\n")
 	}
 	if r.FilesDone {
@@ -318,7 +385,7 @@ func formatImportResult(r engine.ImportResult) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func (m ImportModel) View() string {
+func (m ImportModel) header() string {
 	var b strings.Builder
 	b.WriteString(styleTitle.Render("PourOver"))
 	b.WriteString("\n\n")
@@ -326,13 +393,48 @@ func (m ImportModel) View() string {
 	b.WriteString("\n")
 	b.WriteString(styleSummary.Render("Import"))
 	b.WriteString("\n\n")
-
-	if m.busy {
-		b.WriteString(styleMuted.Render("working…"))
-		b.WriteString("\n")
-	} else if m.phase == importPhasePick {
+	if !m.busy && m.phase == importPhasePick {
 		b.WriteString(styleMuted.Render("Select paths to manage (~/.config is opt-in)"))
 		b.WriteString("\n\n")
+	}
+	return b.String()
+}
+
+func (m ImportModel) footerBlock() string {
+	var b strings.Builder
+	if m.status != "" && !m.busy && m.phase == importPhaseOptions {
+		b.WriteString("\n")
+		b.WriteString(styleSummary.Render(m.status))
+		b.WriteString("\n")
+	}
+	if m.err != "" && !m.busy {
+		b.WriteString("\n")
+		b.WriteString(styleFail.Render("error: " + m.err))
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+	b.WriteString(styleMuted.Render(m.footer()))
+	b.WriteString("\n")
+	return b.String()
+}
+
+func (m ImportModel) pickRows() int {
+	return bodyRows(m.height, m.header(), m.footerBlock())
+}
+
+func (m ImportModel) View() string {
+	var b strings.Builder
+	b.WriteString(m.header())
+
+	switch {
+	case m.busy && m.cancelling:
+		b.WriteString(styleWarning.Render("cancelling…"))
+		b.WriteString("\n")
+	case m.busy:
+		b.WriteString(styleMuted.Render("working…"))
+		b.WriteString("\n")
+	case m.phase == importPhasePick:
+		lines := make([]string, len(m.pick))
 		for i, it := range m.pick {
 			mark := "[ ]"
 			if it.Selected {
@@ -346,16 +448,11 @@ func (m ImportModel) View() string {
 			if it.Managed {
 				line += " (managed)"
 			}
-			cursor := "  "
-			if i == m.pickCur {
-				cursor = styleAccent.Render("> ")
-				line = styleSelected.Render(line)
-			} else {
-				line = styleMenu.Render(line)
-			}
-			b.WriteString(cursor + line + "\n")
+			lines[i] = cursorLine(i == m.pickCur, line)
 		}
-	} else {
+		rows := m.pickRows()
+		b.WriteString(renderWindow(lines, ensureVisible(m.pickTop, m.pickCur, len(lines), rows), rows, m.width))
+	default:
 		b.WriteString(m.renderToggle(importOptPackages, "Packages", m.packages))
 		b.WriteString(m.renderToggle(importOptFiles, "Files", m.files))
 		b.WriteString(m.renderToggle(importOptForce, "Force", m.force))
@@ -363,20 +460,7 @@ func (m ImportModel) View() string {
 		b.WriteString(m.renderRun())
 	}
 
-	if m.status != "" && !m.busy && m.phase == importPhaseOptions {
-		b.WriteString("\n")
-		b.WriteString(styleSummary.Render(m.status))
-		b.WriteString("\n")
-	}
-	if m.err != "" && !m.busy {
-		b.WriteString("\n")
-		b.WriteString(styleFail.Render("error: " + m.err))
-		b.WriteString("\n")
-	}
-
-	b.WriteString("\n")
-	b.WriteString(styleMuted.Render(m.footer()))
-	b.WriteString("\n")
+	b.WriteString(m.footerBlock())
 	return b.String()
 }
 
@@ -410,7 +494,10 @@ func (m ImportModel) renderRun() string {
 
 func (m ImportModel) footer() string {
 	if m.busy {
-		return "please wait…"
+		if m.cancel != nil && !m.cancelling {
+			return "please wait… · ctrl+c/esc cancel"
+		}
+		return "please wait… · ctrl+c quit"
 	}
 	if m.phase == importPhasePick {
 		return "↑/↓ · space · a all · n none · enter import · esc back · q quit"

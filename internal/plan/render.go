@@ -65,21 +65,19 @@ func formatActionLine(a Action) string {
 	case ActionMasUpgrade:
 		return fmt.Sprintf("upgrade mas %s (%s)", a.Name, a.Value)
 	case ActionLinkCreate:
-		return fmt.Sprintf("create file %s <- %s", a.Name, a.Source)
+		return fmt.Sprintf("create file %s <- %s", a.Name, a.Source) + fileActionNote(a)
 	case ActionLinkUpdate:
-		return fmt.Sprintf("update file %s <- %s", a.Name, a.Source)
+		return fmt.Sprintf("update file %s <- %s", a.Name, a.Source) + fileActionNote(a)
 	case ActionLinkReplace:
-		return fmt.Sprintf("replace file %s <- %s (backup)", a.Name, a.Source)
+		note := fileActionNote(a)
+		if note == "" {
+			note = " (backup)" // link_replace always moves the target aside
+		}
+		return fmt.Sprintf("replace file %s <- %s", a.Name, a.Source) + note
 	case ActionManagedCopy:
-		if a.Kind == "backup" {
-			return fmt.Sprintf("managed copy %s <- %s (backup)", a.Name, a.Source)
-		}
-		return fmt.Sprintf("managed copy %s <- %s", a.Name, a.Source)
+		return fmt.Sprintf("managed copy %s <- %s", a.Name, a.Source) + fileActionNote(a)
 	case ActionTemplateWrite:
-		if a.Kind == "backup" {
-			return fmt.Sprintf("template write %s <- %s (backup)", a.Name, a.Source)
-		}
-		return fmt.Sprintf("template write %s <- %s", a.Name, a.Source)
+		return fmt.Sprintf("template write %s <- %s", a.Name, a.Source) + fileActionNote(a)
 	case ActionFileUnlink:
 		return fmt.Sprintf("unlink %s", a.Name)
 	case ActionFilePrune:
@@ -102,5 +100,19 @@ func formatActionLine(a Action) string {
 		return "brew autoupdate delete"
 	default:
 		return fmt.Sprintf("unknown %s %s", a.Type, a.Name)
+	}
+}
+
+// fileActionNote is the parenthesized suffix for file write actions.
+func fileActionNote(a Action) string {
+	switch {
+	case a.ModeOnly:
+		return fmt.Sprintf(" (mode -> %s)", a.Kind)
+	case a.LocalEdits:
+		return " (local edits will be backed up)"
+	case a.Backup || a.Kind == "backup":
+		return " (backup)"
+	default:
+		return ""
 	}
 }

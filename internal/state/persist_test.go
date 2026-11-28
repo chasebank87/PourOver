@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/config"
+	"github.com/chasebank87/PourOver/internal/generation"
 	"github.com/chasebank87/PourOver/internal/paths"
 	"github.com/chasebank87/PourOver/internal/plan"
 )
@@ -209,5 +210,94 @@ func TestComputeOwnedFiles_RejectsRelativeTarget(t *testing.T) {
 	}}, "/cfg")
 	if err == nil {
 		t.Fatal("expected error for relative target")
+	}
+}
+
+func TestLoadLock_OldLockWithoutAppliedHashes(t *testing.T) {
+	dir := t.TempDir()
+	old := `{"manifest_hash":"abc","applied_at":"2026-05-18T12:00:00Z","owned_files":["/x"]}` + "\n"
+	if err := os.WriteFile(paths.LockFile(dir), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := LoadLock(dir)
+	if err != nil {
+		t.Fatalf("LoadLock: %v", err)
+	}
+	if lock.AppliedHashes != nil {
+		t.Fatalf("AppliedHashes = %#v, want nil for old locks", lock.AppliedHashes)
+	}
+}
+
+func TestRecordAppliedHashes(t *testing.T) {
+	dir := t.TempDir()
+	written := filepath.Join(dir, "written")
+	kept := filepath.Join(dir, "kept")
+	gone := filepath.Join(dir, "gone")
+	if err := os.WriteFile(written, []byte("new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prev := map[string]string{
+		written:          "stale",
+		kept:             "kept-hash",
+		gone:             "gone-hash",
+		"/not/owned/any": "x",
+	}
+	got := RecordAppliedHashes(prev, []string{written, gone}, []string{written, kept, gone})
+	want := map[string]string{
+		written: generation.HashBytes([]byte("new\n")),
+		kept:    "kept-hash",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("hashes = %#v, want %#v", got, want)
+	}
+	if prev[written] != "stale" {
+		t.Fatal("RecordAppliedHashes must not mutate prev")
+	}
+	if RecordAppliedHashes(nil, nil, nil) != nil {
+		t.Fatal("empty result should be nil")
+	}
+}
+
+func TestPersistApplyState_RecordsAppliedHashes(t *testing.T) {
+	dir := t.TempDir()
+	home := t.TempDir()
+	target := filepath.Join(home, "zshrc")
+	other := filepath.Join(home, "other")
+	if err := os.WriteFile(target, []byte("applied\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prev := Lock{OwnedFiles: []string{other}, AppliedHashes: map[string]string{other: "other-hash"}}
+	if err := WriteJSONAtomic(paths.LockFile(dir), prev); err != nil {
+		t.Fatal(err)
+	}
+	p := plan.Plan{Actions: []plan.Action{
+		{Type: plan.ActionManagedCopy, Name: target},
+		{Type: plan.ActionFormulaInstall, Name: "git"},
+	}}
+	owned := []string{other, target}
+	if err := PersistApplyState(dir, config.Manifest{}, p, time.Now(), owned, "g1"); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := LoadLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		target: generation.HashBytes([]byte("applied\n")),
+		other:  "other-hash",
+	}
+	if !reflect.DeepEqual(lock.AppliedHashes, want) {
+		t.Fatalf("AppliedHashes = %#v, want %#v", lock.AppliedHashes, want)
+	}
+	data, err := os.ReadFile(paths.LockFile(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := raw["applied_hashes"]; !ok {
+		t.Fatalf("lock.json missing applied_hashes: %s", data)
 	}
 }

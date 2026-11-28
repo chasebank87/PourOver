@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/engine"
 	"github.com/chasebank87/PourOver/internal/paths"
+	"github.com/chasebank87/PourOver/internal/state"
 	"github.com/chasebank87/PourOver/internal/ui"
 	"github.com/spf13/cobra"
 )
@@ -19,6 +21,7 @@ func NewBackupCmd() *cobra.Command {
 		Short: "Snapshot state and sync to iCloud",
 		Long: `Write a local state snapshot under Application Support and, when
 backup.icloud.enabled is true and iCloud Drive is available, mirror it.`,
+		Args: cobra.NoArgs,
 		RunE: runBackup,
 	}
 }
@@ -51,6 +54,10 @@ func runBackup(cmd *cobra.Command, args []string) error {
 		Manifest: manifest,
 		Now:      time.Now,
 	})
+	if errors.Is(err, state.ErrNothingToSnapshot) {
+		ui.Mutedf(cmd.OutOrStdout(), "Nothing to back up yet: run pourover apply first.")
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -73,6 +80,7 @@ func NewRestoreCmd() *cobra.Command {
 		Short: "Restore state from a snapshot",
 		Long: `Restore lock.json and last-plan.json from a local snapshot (default: latest)
 or from iCloud with --icloud. Use --snapshot to pick a specific snapshot directory.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runRestore(cmd, snapshot, fromICloud)
 		},
@@ -101,6 +109,11 @@ func runRestore(cmd *cobra.Command, snapshot string, fromICloud bool) error {
 	if err != nil {
 		return err
 	}
+	lk, err := engine.AcquireRunLock(stateDir)
+	if err != nil {
+		return err
+	}
+	defer lk.Release()
 	result, err := engine.Restore(cmd.Context(), engine.RestoreOptions{
 		StateDir:   stateDir,
 		Manifest:   manifest,
@@ -114,5 +127,8 @@ func runRestore(cmd *cobra.Command, snapshot string, fromICloud bool) error {
 		ui.Mutedf(cmd.ErrOrStderr(), "restoring from %s", result.SnapshotPath)
 	}
 	ui.Successf(cmd.OutOrStdout(), "☕ Restored state from %s into %s", result.SnapshotPath, result.StateDir)
+	if result.Warning != "" {
+		ui.Warnf(cmd.ErrOrStderr(), "warning: %s", result.Warning)
+	}
 	return nil
 }

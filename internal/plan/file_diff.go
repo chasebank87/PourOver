@@ -17,17 +17,42 @@ import (
 // Value holds the content hash so apply can read the generation blob.
 // Links use link_*; managed use managed_copy; templates use template_write.
 // Symlink targets appear as Differ and become update/create writes (not symlinks).
+// It is BuildGenerationFilePlanWithHashes without local-edit detection.
 func BuildGenerationFilePlan(statuses []generation.FileStatus, replaceMode config.FileReplaceMode) (Plan, error) {
+	return BuildGenerationFilePlanWithHashes(statuses, replaceMode, nil)
+}
+
+// BuildGenerationFilePlanWithHashes is BuildGenerationFilePlan plus local-edit
+// protection. appliedHashes maps absolute targets to the SHA-256 PourOver last
+// wrote there (lock.json applied_hashes). When a planned update would
+// overwrite a live file whose hash differs from its recorded hash, the action
+// is marked LocalEdits (and Backup) so apply backs the live file up first,
+// whatever the file_replace policy. Targets without a recorded hash are never
+// flagged. ModeDrift statuses become update actions with ModeOnly set; Kind
+// always carries the entry mode, also on backup-replace actions.
+func BuildGenerationFilePlanWithHashes(statuses []generation.FileStatus, replaceMode config.FileReplaceMode, appliedHashes map[string]string) (Plan, error) {
 	var actions []Action
 	for _, st := range statuses {
 		switch st.Kind {
 		case generation.FileStatusSame:
 			continue
-		case generation.FileStatusMissing, generation.FileStatusDiffer:
-			actions = append(actions, genFileAction(st, false))
+		case generation.FileStatusModeDrift:
+			a := genFileAction(st)
+			a.ModeOnly = true
+			actions = append(actions, a)
+		case generation.FileStatusMissing:
+			actions = append(actions, genFileAction(st))
+		case generation.FileStatusDiffer:
+			a := genFileAction(st)
+			if hasLocalEdits(st, appliedHashes) {
+				a.LocalEdits = true
+				a.Backup = true
+			}
+			actions = append(actions, a)
 		case generation.FileStatusBlocked:
 			if replaceMode == config.FileReplaceBackup {
-				a := genFileAction(st, true)
+				a := genFileAction(st)
+				a.Backup = true
 				actions = append(actions, a)
 				continue
 			}
@@ -48,16 +73,26 @@ func BuildGenerationFilePlan(statuses []generation.FileStatus, replaceMode confi
 	return Plan{Actions: actions}, nil
 }
 
-func genFileAction(st generation.FileStatus, backup bool) Action {
+// hasLocalEdits reports whether the live regular file at st differs from the
+// content PourOver last wrote there.
+func hasLocalEdits(st generation.FileStatus, appliedHashes map[string]string) bool {
+	if st.LiveHash == "" || len(appliedHashes) == 0 {
+		return false
+	}
+	recorded := appliedHashes[filepath.Clean(st.TargetPath)]
+	if recorded == "" {
+		recorded = appliedHashes[filepath.Clean(st.Entry.Target)]
+	}
+	return recorded != "" && recorded != st.LiveHash
+}
+
+func genFileAction(st generation.FileStatus) Action {
 	e := st.Entry
 	a := Action{
 		Name:   e.Target,
 		Source: e.Source,
 		Value:  e.Hash,
 		Kind:   e.Mode,
-	}
-	if backup {
-		a.Kind = "backup"
 	}
 	switch e.Kind {
 	case generation.FileKindManaged:

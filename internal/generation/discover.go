@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 )
 
 // FileStatusKind describes a generation file entry vs the live path.
@@ -14,6 +15,9 @@ const (
 	FileStatusSame    FileStatusKind = "same"
 	FileStatusDiffer  FileStatusKind = "differ"
 	FileStatusBlocked FileStatusKind = "blocked" // unexpected target type (e.g. directory)
+	// FileStatusModeDrift means the live bytes match the blob but the
+	// permission bits differ from the entry mode.
+	FileStatusModeDrift FileStatusKind = "mode_drift"
 )
 
 // FileStatus is the discovered state of one generation file entry.
@@ -21,15 +25,38 @@ type FileStatus struct {
 	Entry      FileEntry
 	TargetPath string
 	Kind       FileStatusKind
+	// LiveHash is the SHA-256 of the live regular file, when one was read.
+	LiveHash string
+	// LiveMode is the permission bits of the live regular file, when one exists.
+	LiveMode os.FileMode
+}
+
+// DiscoverOptions locates the PourOver config and state directories so legacy
+// symlinks into them can be told apart from a user's own symlinked dirs.
+type DiscoverOptions struct {
+	ConfigDir string
+	StateDir  string
 }
 
 // DiscoverFiles compares each generation file blob hash to the live target.
-// Symlinks at the target, or any symlink ancestor (directory-link roots), are
-// Differ so apply can replace live symlink trees with regular files.
-func DiscoverFiles(entries []FileEntry) ([]FileStatus, error) {
+// A symlink at the target itself is Differ so apply replaces it with a regular
+// file. A symlinked ancestor directory is Differ only when it is a legacy
+// PourOver link (it resolves into the config dir or state/generation dirs,
+// see PourOverRoots); other symlinked ancestors are followed and the file
+// behind them is compared normally. Same bytes with different permission bits
+// is ModeDrift.
+//
+// opts is optional; without it only the default config/state dirs count as
+// PourOver roots.
+func DiscoverFiles(entries []FileEntry, opts ...DiscoverOptions) ([]FileStatus, error) {
+	var o DiscoverOptions
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	roots := PourOverRoots(o.ConfigDir, o.StateDir)
 	out := make([]FileStatus, 0, len(entries))
 	for i, e := range entries {
-		st, err := inspectFile(e)
+		st, err := inspectFile(e, roots)
 		if err != nil {
 			return nil, fmt.Errorf("generation files[%d] %s: %w", i+1, e.Target, err)
 		}
@@ -38,84 +65,76 @@ func DiscoverFiles(entries []FileEntry) ([]FileStatus, error) {
 	return out, nil
 }
 
-func inspectFile(e FileEntry) (FileStatus, error) {
+func inspectFile(e FileEntry, roots []string) (FileStatus, error) {
 	targetPath := filepath.Clean(e.Target)
+	st := FileStatus{Entry: e, TargetPath: targetPath}
+
+	legacyAncestor := func() (bool, error) {
+		links, err := LegacySymlinkAncestors(targetPath, roots)
+		return len(links) > 0, err
+	}
+
 	info, err := os.Lstat(targetPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			// Path may be missing because a parent dir symlink was not traversed
-			// the same way; still check ancestors for live directory links.
-			if through, err := pathHasSymlinkAncestor(targetPath); err != nil {
-				return FileStatus{}, err
-			} else if through {
-				return FileStatus{Entry: e, TargetPath: targetPath, Kind: FileStatusDiffer}, nil
-			}
-			return FileStatus{Entry: e, TargetPath: targetPath, Kind: FileStatusMissing}, nil
+		if !os.IsNotExist(err) {
+			return FileStatus{}, err
 		}
-		return FileStatus{}, err
+		// A legacy directory link may hide the path; apply still has to
+		// materialize the real directory.
+		through, err := legacyAncestor()
+		if err != nil {
+			return FileStatus{}, err
+		}
+		st.Kind = FileStatusMissing
+		if through {
+			st.Kind = FileStatusDiffer
+		}
+		return st, nil
 	}
 	if info.IsDir() {
-		return FileStatus{Entry: e, TargetPath: targetPath, Kind: FileStatusBlocked}, nil
+		st.Kind = FileStatusBlocked
+		return st, nil
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return FileStatus{Entry: e, TargetPath: targetPath, Kind: FileStatusDiffer}, nil
+		st.Kind = FileStatusDiffer
+		return st, nil
 	}
-	// Nested path under a directory symlink (e.g. ~/.config/nvim -> config/nvim):
-	// Lstat sees a regular file whose bytes match the blob, but the path is still live.
-	if through, err := pathHasSymlinkAncestor(targetPath); err != nil {
+	// Nested path under a legacy directory symlink (e.g. ~/.config/nvim ->
+	// ~/.pourover/config/nvim): the bytes match the blob, but the path is
+	// still the live config tree.
+	if through, err := legacyAncestor(); err != nil {
 		return FileStatus{}, err
 	} else if through {
-		return FileStatus{Entry: e, TargetPath: targetPath, Kind: FileStatusDiffer}, nil
+		st.Kind = FileStatusDiffer
+		return st, nil
 	}
 	gotHash, err := HashFile(targetPath)
 	if err != nil {
 		return FileStatus{}, err
 	}
-	if gotHash == e.Hash {
-		return FileStatus{Entry: e, TargetPath: targetPath, Kind: FileStatusSame}, nil
+	st.LiveHash = gotHash
+	st.LiveMode = info.Mode().Perm()
+	if gotHash != e.Hash {
+		st.Kind = FileStatusDiffer
+		return st, nil
 	}
-	return FileStatus{Entry: e, TargetPath: targetPath, Kind: FileStatusDiffer}, nil
+	if want, ok := ParseMode(e.Mode); ok && want != st.LiveMode {
+		st.Kind = FileStatusModeDrift
+		return st, nil
+	}
+	st.Kind = FileStatusSame
+	return st, nil
 }
 
-// pathHasSymlinkAncestor reports whether any path component of path is a symlink.
-// The leaf itself is included (so a file symlink returns true). Walks stop before
-// OS volume aliases such as /var → /private/var.
-func pathHasSymlinkAncestor(path string) (bool, error) {
-	path = filepath.Clean(path)
-	for path != "" && path != "." && !stopAncestorWalk(path) {
-		info, err := os.Lstat(path)
-		if err != nil {
-			if os.IsNotExist(err) {
-				parent := filepath.Dir(path)
-				if parent == path {
-					return false, nil
-				}
-				path = parent
-				continue
-			}
-			return false, err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return true, nil
-		}
-		parent := filepath.Dir(path)
-		if parent == path {
-			return false, nil
-		}
-		path = parent
+// ParseMode parses an octal entry mode such as "0644". ok is false for empty
+// or malformed values.
+func ParseMode(s string) (os.FileMode, bool) {
+	if s == "" {
+		return 0, false
 	}
-	return false, nil
-}
-
-// stopAncestorWalk reports paths we must not treat as materializable symlink
-// ancestors (macOS firmlinks / volume aliases).
-func stopAncestorWalk(path string) bool {
-	switch filepath.Clean(path) {
-	case "/", ".",
-		"/var", "/tmp", "/etc", "/private", "/home", "/Volumes",
-		"/System", "/Library", "/Applications", "/Users", "/opt", "/usr":
-		return true
-	default:
-		return false
+	m, err := strconv.ParseUint(s, 8, 32)
+	if err != nil {
+		return 0, false
 	}
+	return os.FileMode(m).Perm(), true
 }

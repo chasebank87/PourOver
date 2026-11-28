@@ -1,11 +1,11 @@
 package commands
 
 import (
+	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
+	"strings"
 
-	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/engine"
 	"github.com/chasebank87/PourOver/internal/paths"
 	"github.com/chasebank87/PourOver/internal/ui"
@@ -14,18 +14,46 @@ import (
 
 // NewDoctorCmd returns the doctor subcommand.
 func NewDoctorCmd() *cobra.Command {
-	return &cobra.Command{
+	return markJSON(&cobra.Command{
 		Use:   "doctor",
 		Short: "Check prerequisites and environment health",
 		Long: `Verify Homebrew is available, config is readable, package names are valid
 lowercase Homebrew tokens, the state directory is writable, and (when enabled)
-iCloud / git sync status.`,
+iCloud / git sync status. Doctor does not create anything; a missing state
+directory is reported (apply creates it).
+
+With --json it prints {checks:[{name,status,detail}], ok} where status is
+pass, warn, or fail.`,
+		Args: cobra.NoArgs,
 		RunE: runDoctor,
+	})
+}
+
+// doctorJSON is the doctor --json document.
+type doctorJSON struct {
+	Checks []doctorCheckJSON `json:"checks"`
+	OK     bool              `json:"ok"`
+}
+
+type doctorCheckJSON struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	Detail string `json:"detail"`
+}
+
+func doctorStatus(c engine.DoctorCheck) string {
+	switch {
+	case !c.OK:
+		return "fail"
+	case c.Warn:
+		return "warn"
+	default:
+		return "pass"
 	}
 }
 
 func runDoctor(cmd *cobra.Command, args []string) error {
-	configPath, verbose, _, err := planDisplayOptions(cmd)
+	configPath, verbose, asJSON, err := planDisplayOptions(cmd)
 	if err != nil {
 		return err
 	}
@@ -34,22 +62,12 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	var manifest config.Manifest
-	if _, err := os.Stat(configPath); err == nil {
-		manifest, err = config.LoadManifest(configPath)
-		if err != nil {
-			// still run other checks; config check will fail via load attempt below
-			manifest = config.Manifest{}
-			_ = err
-		}
-	}
-
 	brewOK := true
 	brewErr := ""
 	if _, err := exec.LookPath("brew"); err != nil {
 		brewOK = false
 		brewErr = "brew not found on PATH"
-	} else if out, err := exec.Command("brew", "--version").CombinedOutput(); err != nil {
+	} else if out, err := exec.CommandContext(cmd.Context(), "brew", "--version").CombinedOutput(); err != nil {
 		brewOK = false
 		brewErr = fmt.Sprintf("brew --version failed: %v (%s)", err, stringsTrim(out))
 	}
@@ -61,10 +79,10 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 		pouroverErr = "pourover not found on PATH"
 	}
 
+	// engine.Doctor parses the config once and uses that for every check.
 	report, err := engine.Doctor(engine.DoctorInputs{
 		ConfigPath:  configPath,
 		StateDir:    stateDir,
-		Manifest:    manifest,
 		BrewOK:      brewOK,
 		BrewErr:     brewErr,
 		PouroverOK:  pouroverOK,
@@ -75,18 +93,28 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 	}
 
 	out := cmd.OutOrStdout()
+	if asJSON {
+		doc := doctorJSON{Checks: make([]doctorCheckJSON, 0, len(report.Checks)), OK: report.OK()}
+		for _, c := range report.Checks {
+			doc.Checks = append(doc.Checks, doctorCheckJSON{Name: c.Name, Status: doctorStatus(c), Detail: c.Detail})
+		}
+		data, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(out, string(data))
+		if !report.OK() {
+			return fmt.Errorf("doctor found problems")
+		}
+		return nil
+	}
+
 	fancy := ui.Enabled(out, false)
 	if fancy {
 		ui.Header(out, "doctor")
 	}
 	for _, c := range report.Checks {
-		status := "PASS"
-		if !c.OK {
-			status = "FAIL"
-		} else if c.Warn {
-			status = "WARN"
-		}
-		line := fmt.Sprintf("[%s] %s: %s", status, c.Name, c.Detail)
+		line := fmt.Sprintf("[%s] %s: %s", strings.ToUpper(doctorStatus(c)), c.Name, c.Detail)
 		if fancy {
 			switch {
 			case !c.OK:

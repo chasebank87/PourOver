@@ -134,13 +134,16 @@ func Build(stateDir, configDir string, m config.Manifest, at time.Time) (BuildRe
 	if err := os.MkdirAll(filepath.Join(genDir, filesDirName), 0o755); err != nil {
 		return BuildResult{}, fmt.Errorf("generation mkdir: %w", err)
 	}
-	for hash, data := range blobs {
+	for hash, b := range blobs {
 		path := filepath.Join(genDir, filesDirName, hash)
-		if _, err := os.Stat(path); err == nil {
-			continue
+		if _, err := os.Stat(path); err != nil {
+			if err := os.WriteFile(path, b.data, b.mode); err != nil {
+				return BuildResult{}, fmt.Errorf("generation write blob %s: %w", hash, err)
+			}
 		}
-		if err := os.WriteFile(path, data, 0o644); err != nil {
-			return BuildResult{}, fmt.Errorf("generation write blob %s: %w", hash, err)
+		// Chmod explicitly: WriteFile is subject to umask and skips existing blobs.
+		if err := os.Chmod(path, b.mode); err != nil {
+			return BuildResult{}, fmt.Errorf("generation chmod blob %s: %w", hash, err)
 		}
 	}
 	if err := writeJSONAtomic(filepath.Join(genDir, manifestFileName), man); err != nil {
@@ -161,8 +164,31 @@ func shortHash(entries []FileEntry, m config.Manifest) string {
 	return hex.EncodeToString(h.Sum(nil))[:12]
 }
 
-func collectFiles(m config.Manifest, configDir string) ([]FileEntry, map[string][]byte, error) {
-	blobs := map[string][]byte{}
+// blob is one content-addressed payload plus the permission bits its blob
+// file is stored with.
+type blob struct {
+	data []byte
+	mode os.FileMode
+}
+
+// blobSet collects payloads by hash. Identical bytes declared with different
+// source modes share one blob stored with the most restrictive common mode.
+type blobSet map[string]blob
+
+// add stores data under its hash and returns the hash. The blob file keeps the
+// source permission bits (0600 stays 0600) with owner read/write always set.
+func (s blobSet) add(data []byte, mode os.FileMode) string {
+	hash := HashBytes(data)
+	mode = mode.Perm() | 0o600
+	if prev, ok := s[hash]; ok {
+		mode = (prev.mode & mode) | 0o600
+	}
+	s[hash] = blob{data: data, mode: mode}
+	return hash
+}
+
+func collectFiles(m config.Manifest, configDir string) ([]FileEntry, blobSet, error) {
+	blobs := blobSet{}
 	var entries []FileEntry
 
 	for i, link := range m.Files.Links {
@@ -197,7 +223,7 @@ func collectFiles(m config.Manifest, configDir string) ([]FileEntry, map[string]
 	return entries, blobs, nil
 }
 
-func collectLink(link config.FileLink, configDir string, blobs map[string][]byte) ([]FileEntry, error) {
+func collectLink(link config.FileLink, configDir string, blobs blobSet) ([]FileEntry, error) {
 	sourcePath, err := resolveSource(link.Source, configDir)
 	if err != nil {
 		return nil, err
@@ -259,7 +285,7 @@ func collectLink(link config.FileLink, configDir string, blobs map[string][]byte
 	return out, nil
 }
 
-func collectManaged(mf config.ManagedFile, configDir string, blobs map[string][]byte) (FileEntry, error) {
+func collectManaged(mf config.ManagedFile, configDir string, blobs blobSet) (FileEntry, error) {
 	sourcePath, err := resolveSource(mf.Source, configDir)
 	if err != nil {
 		return FileEntry{}, err
@@ -281,7 +307,7 @@ func collectManaged(mf config.ManagedFile, configDir string, blobs map[string][]
 	return addBlobFile(sourcePath, target, FileKindManaged, mf.Source, blobs)
 }
 
-func collectTemplate(tf config.TemplateFile, configDir string, ctx tmpl.Context, blobs map[string][]byte) (FileEntry, error) {
+func collectTemplate(tf config.TemplateFile, configDir string, ctx tmpl.Context, blobs blobSet) (FileEntry, error) {
 	sourcePath, err := resolveSource(tf.Source, configDir)
 	if err != nil {
 		return FileEntry{}, err
@@ -290,30 +316,35 @@ func collectTemplate(tf config.TemplateFile, configDir string, ctx tmpl.Context,
 	if err != nil {
 		return FileEntry{}, err
 	}
-	src, err := os.ReadFile(sourcePath)
+	info, err := os.Stat(sourcePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return FileEntry{}, fmt.Errorf("source %q does not exist", tf.Source)
 		}
 		return FileEntry{}, err
 	}
+	src, err := os.ReadFile(sourcePath)
+	if err != nil {
+		return FileEntry{}, err
+	}
 	rendered, err := tmpl.Render(string(src), ctx)
 	if err != nil {
 		return FileEntry{}, err
 	}
-	data := []byte(rendered)
-	hash := HashBytes(data)
-	blobs[hash] = data
+	// Templates have no mode field: the rendered file inherits the template
+	// source's permission bits (a 0600 template renders to a 0600 target).
+	mode := info.Mode().Perm()
+	hash := blobs.add([]byte(rendered), mode)
 	return FileEntry{
 		Target: target,
-		Mode:   "0644",
+		Mode:   fmt.Sprintf("%04o", mode),
 		Hash:   hash,
 		Kind:   FileKindTemplate,
 		Source: tf.Source,
 	}, nil
 }
 
-func addBlobFile(sourcePath, target string, kind FileKind, sourceDecl string, blobs map[string][]byte) (FileEntry, error) {
+func addBlobFile(sourcePath, target string, kind FileKind, sourceDecl string, blobs blobSet) (FileEntry, error) {
 	data, err := os.ReadFile(sourcePath)
 	if err != nil {
 		return FileEntry{}, err
@@ -322,8 +353,7 @@ func addBlobFile(sourcePath, target string, kind FileKind, sourceDecl string, bl
 	if info, err := os.Stat(sourcePath); err == nil {
 		mode = info.Mode().Perm()
 	}
-	hash := HashBytes(data)
-	blobs[hash] = data
+	hash := blobs.add(data, mode)
 	return FileEntry{
 		Target: target,
 		Mode:   fmt.Sprintf("%04o", mode),

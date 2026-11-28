@@ -18,13 +18,7 @@ func PatchICloudFile(path string, enabled bool, icloudPath string, setPath bool)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, []byte(out), 0o644); err != nil {
-		return err
-	}
-	if _, err := LoadManifest(path); err != nil {
-		return fmt.Errorf("patched config invalid: %w", err)
-	}
-	return nil
+	return writePatchedConfig(path, []byte(out))
 }
 
 // PatchGitFile sets backup.git fields in pourover.lua and validates the result.
@@ -37,13 +31,7 @@ func PatchGitFile(path string, git GitBackup) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, []byte(out), 0o644); err != nil {
-		return err
-	}
-	if _, err := LoadManifest(path); err != nil {
-		return fmt.Errorf("patched config invalid: %w", err)
-	}
-	return nil
+	return writePatchedConfig(path, []byte(out))
 }
 
 // PatchICloud surgically updates backup.icloud in Lua source text.
@@ -227,37 +215,51 @@ func locateTable(src string, tablePath []string) (start, end int, err error) {
 }
 
 func findReturnTable(src string) (bodyStart, bodyEnd int, err error) {
-	// Prefer `return {` then fall back to first top-level `{`.
-	idx := strings.Index(src, "return")
-	for idx >= 0 {
-		rest := src[idx+len("return"):]
-		j := 0
-		for j < len(rest) && unicode.IsSpace(rune(rest[j])) {
-			j++
+	// Prefer `return {` in code (not comments or strings), then fall back to
+	// the first `{` in code.
+	firstBrace := -1
+	for i := 0; i < len(src); {
+		if j, ok := skipNonCode(src, i); ok {
+			i = j
+			continue
 		}
-		if j < len(rest) && rest[j] == '{' {
-			open := idx + len("return") + j
-			closeIdx, ok := matchingBrace(src, open)
-			if !ok {
-				return 0, 0, fmt.Errorf("unbalanced braces in return table")
+		if src[i] == '{' && firstBrace < 0 {
+			firstBrace = i
+		}
+		if isKeywordAt(src, i, "return") {
+			j := skipSpaceAndComments(src, i+len("return"), len(src))
+			if j < len(src) && src[j] == '{' {
+				closeIdx, ok := matchingBrace(src, j)
+				if !ok {
+					return 0, 0, fmt.Errorf("unbalanced braces in return table")
+				}
+				return j + 1, closeIdx, nil
 			}
-			return open + 1, closeIdx, nil
+			i += len("return")
+			continue
 		}
-		next := strings.Index(src[idx+1:], "return")
-		if next < 0 {
-			break
-		}
-		idx = idx + 1 + next
+		i++
 	}
-	open := strings.IndexByte(src, '{')
-	if open < 0 {
+	if firstBrace < 0 {
 		return 0, 0, fmt.Errorf("no table found in config")
 	}
-	closeIdx, ok := matchingBrace(src, open)
+	closeIdx, ok := matchingBrace(src, firstBrace)
 	if !ok {
 		return 0, 0, fmt.Errorf("unbalanced braces in config")
 	}
-	return open + 1, closeIdx, nil
+	return firstBrace + 1, closeIdx, nil
+}
+
+// isKeywordAt reports whether word appears at src[i] as a whole identifier.
+func isKeywordAt(src string, i int, word string) bool {
+	if !strings.HasPrefix(src[i:], word) {
+		return false
+	}
+	if i > 0 && isIdentCont(src[i-1]) {
+		return false
+	}
+	end := i + len(word)
+	return end >= len(src) || !isIdentCont(src[end])
 }
 
 func findTableField(src string, start, end int, key string) (bodyStart, bodyEnd int, ok bool) {
@@ -269,7 +271,7 @@ func findTableField(src string, start, end int, key string) (bodyStart, bodyEnd 
 		}
 		name, next, found := readIdent(src, i, end)
 		if !found {
-			i++
+			i = skipOne(src, i, end)
 			continue
 		}
 		i = skipSpaceAndComments(src, next, end)
@@ -312,7 +314,7 @@ func findAssign(src string, start, end int, field string) (valStart, valEnd int,
 		}
 		name, next, found := readIdent(src, i, end)
 		if !found {
-			i++
+			i = skipOne(src, i, end)
 			continue
 		}
 		i = skipSpaceAndComments(src, next, end)
@@ -385,29 +387,12 @@ func matchingBrace(src string, open int) (int, bool) {
 		return 0, false
 	}
 	depth := 0
-	inStr := false
-	var strDelim byte
-	escape := false
-	for i := open; i < len(src); i++ {
-		c := src[i]
-		if inStr {
-			if escape {
-				escape = false
-				continue
-			}
-			if c == '\\' {
-				escape = true
-				continue
-			}
-			if c == strDelim {
-				inStr = false
-			}
+	for i := open; i < len(src); {
+		if j, ok := skipNonCode(src, i); ok {
+			i = j
 			continue
 		}
-		switch c {
-		case '"', '\'':
-			inStr = true
-			strDelim = c
+		switch src[i] {
 		case '{':
 			depth++
 		case '}':
@@ -416,8 +401,80 @@ func matchingBrace(src string, open int) (int, bool) {
 				return i, true
 			}
 		}
+		i++
 	}
 	return 0, false
+}
+
+// skipNonCode reports whether a comment ("--…", "--[[…]]") or string literal
+// ('…', "…", [[…]], [==[…]==]) starts at src[i], and if so returns the index
+// just past it (len(src) when unterminated).
+func skipNonCode(src string, i int) (int, bool) {
+	if i >= len(src) {
+		return i, false
+	}
+	switch c := src[i]; c {
+	case '-':
+		if i+1 >= len(src) || src[i+1] != '-' {
+			return i, false
+		}
+		j := i + 2
+		if level, ok := longBracketLevel(src, j); ok {
+			return skipLongBracket(src, j, level), true
+		}
+		for j < len(src) && src[j] != '\n' {
+			j++
+		}
+		return j, true
+	case '[':
+		if level, ok := longBracketLevel(src, i); ok {
+			return skipLongBracket(src, i, level), true
+		}
+		return i, false
+	case '"', '\'':
+		j := i + 1
+		for j < len(src) {
+			switch src[j] {
+			case '\\':
+				j += 2
+				continue
+			case c:
+				return j + 1, true
+			case '\n':
+				return j, true // unterminated short string
+			}
+			j++
+		}
+		return len(src), true
+	}
+	return i, false
+}
+
+// longBracketLevel reports whether src[i] opens a Lua long bracket ("[[",
+// "[=[", …) and returns its number of '=' signs.
+func longBracketLevel(src string, i int) (int, bool) {
+	if i >= len(src) || src[i] != '[' {
+		return 0, false
+	}
+	j := i + 1
+	for j < len(src) && src[j] == '=' {
+		j++
+	}
+	if j < len(src) && src[j] == '[' {
+		return j - i - 1, true
+	}
+	return 0, false
+}
+
+// skipLongBracket returns the index just past the long bracket opened at
+// src[i] with the given level, or len(src) when it is not closed.
+func skipLongBracket(src string, i, level int) int {
+	closer := "]" + strings.Repeat("=", level) + "]"
+	start := i + level + 2
+	if k := strings.Index(src[start:], closer); k >= 0 {
+		return start + k + len(closer)
+	}
+	return len(src)
 }
 
 func skipSpaceAndComments(src string, i, end int) int {
@@ -427,15 +484,21 @@ func skipSpaceAndComments(src string, i, end int) int {
 			continue
 		}
 		if src[i] == '-' && i+1 < end && src[i+1] == '-' {
-			i += 2
-			for i < end && src[i] != '\n' {
-				i++
-			}
+			j, _ := skipNonCode(src, i)
+			i = min(j, end)
 			continue
 		}
 		break
 	}
 	return i
+}
+
+// skipOne advances past the comment or string at src[i], or one byte.
+func skipOne(src string, i, end int) int {
+	if j, ok := skipNonCode(src, i); ok {
+		return min(j, end)
+	}
+	return i + 1
 }
 
 func readIdent(src string, i, end int) (name string, next int, ok bool) {
@@ -466,34 +529,24 @@ func skipValue(src string, i, end int) int {
 	if i >= end {
 		return i
 	}
-	switch src[i] {
-	case '{':
+	switch {
+	case src[i] == '{':
 		if closeIdx, ok := matchingBrace(src, i); ok {
 			i = closeIdx + 1
 		} else {
 			return end
 		}
-	case '"', '\'':
-		delim := src[i]
-		i++
-		escape := false
-		for i < end {
-			c := src[i]
-			i++
-			if escape {
-				escape = false
-				continue
-			}
-			if c == '\\' {
-				escape = true
-				continue
-			}
-			if c == delim {
+	default:
+		// Scalar expression: stop at ',', '}', newline, or a trailing comment;
+		// skip over embedded strings.
+		for i < end && src[i] != ',' && src[i] != '}' && src[i] != '\n' {
+			if src[i] == '-' && i+1 < end && src[i+1] == '-' {
 				break
 			}
-		}
-	default:
-		for i < end && src[i] != ',' && src[i] != '}' && src[i] != '\n' {
+			if j, ok := skipNonCode(src, i); ok {
+				i = min(j, end)
+				continue
+			}
 			i++
 		}
 	}

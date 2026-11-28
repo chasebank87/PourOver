@@ -14,6 +14,7 @@ import (
 	"github.com/chasebank87/PourOver/internal/engine"
 	"github.com/chasebank87/PourOver/internal/generation"
 	"github.com/chasebank87/PourOver/internal/plan"
+	"github.com/chasebank87/PourOver/internal/state"
 	"github.com/spf13/cobra"
 )
 
@@ -118,7 +119,7 @@ func TestApplyDryRun_NoBrewMutations(t *testing.T) {
 
 	runner := &recordingRunner{}
 	p, _ := isolatedPlan(t, configPath, runner)
-	if err := printPlan(p, false); err != nil {
+	if err := printPlan(&cobra.Command{}, planView{Plan: p}, false); err != nil {
 		t.Fatalf("printPlan: %v", err)
 	}
 
@@ -284,7 +285,12 @@ func TestExecuteApply_StrictRemoves(t *testing.T) {
 		listFormula: []byte("git\nwget\n"),
 		listCask:    []byte("vlc\n"),
 	}
-	p, opts := isolatedPlan(t, configPath, runner)
+	// A previous apply exists, so removes are not held back as first-apply.
+	stateDir := t.TempDir()
+	if err := state.PersistApplyState(stateDir, config.Manifest{}, plan.Plan{}, time.Now(), nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	p, opts := isolatedPlanIn(t, configPath, runner, stateDir)
 	opts.mode = config.UninstallModeStrict
 	opts.autoYes = false
 

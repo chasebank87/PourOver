@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/backup"
@@ -25,6 +26,26 @@ type FinalizeOptions struct {
 	// UnlinkedPaths are absolute paths successfully removed via file_unlink.
 	UnlinkedPaths []string
 	Now           func() time.Time // optional; defaults to time.Now
+	// Warn receives non-fatal problems after a successful apply (snapshot or
+	// iCloud mirror failure). When nil, FinalizeApply returns them as a
+	// *WarningError instead, so they are not lost.
+	Warn func(msg string)
+}
+
+// WarningError wraps a non-fatal finalize problem (snapshot/iCloud mirror
+// failure after a successful apply). The apply itself succeeded.
+type WarningError struct {
+	Err error
+}
+
+func (e *WarningError) Error() string { return e.Err.Error() }
+
+func (e *WarningError) Unwrap() error { return e.Err }
+
+// IsWarning reports whether err is (only) a *WarningError.
+func IsWarning(err error) bool {
+	var w *WarningError
+	return err != nil && errors.As(err, &w) && w == err
 }
 
 // FinalizeApply records apply history and merges succeeded file ownership into
@@ -59,6 +80,16 @@ func FinalizeApply(opts FinalizeOptions, p plan.Plan, applyErr error) error {
 	if err := persistApplyState(opts.StateDir, opts.ConfigDir, opts.Manifest, p, opts.PrunedPaths, opts.SucceededFileTargets, opts.UnlinkedPaths, opts.GenerationID, at); err != nil {
 		return err
 	}
+	// Snapshot/mirror is a backup convenience: a failure there does not undo
+	// a successful apply, so it is a warning (like config git auto-push).
+	if _, err := backup.SnapshotAndMirror(opts.StateDir, opts.Manifest, at); err != nil {
+		werr := fmt.Errorf("snapshot/mirror: %w", err)
+		if opts.Warn != nil {
+			opts.Warn("warning: " + werr.Error())
+			return nil
+		}
+		return &WarningError{Err: werr}
+	}
 	return nil
 }
 
@@ -84,10 +115,14 @@ func mergeOwnedFiles(opts FinalizeOptions) error {
 	owned := state.AddOwnedPaths(prev.OwnedFiles, opts.SucceededFileTargets)
 	owned = state.RemoveOwnedPaths(owned, opts.UnlinkedPaths)
 	owned = state.RemoveOwnedPaths(owned, opts.PrunedPaths)
-	if sameStringSlice(prev.OwnedFiles, owned) {
+	// Record what this (possibly partial) apply wrote, so the next plan does
+	// not mistake our own writes for local edits.
+	hashes := state.RecordAppliedHashes(prev.AppliedHashes, opts.SucceededFileTargets, owned)
+	if sameStringSlice(prev.OwnedFiles, owned) && maps.Equal(prev.AppliedHashes, hashes) {
 		return nil
 	}
 	prev.OwnedFiles = owned
+	prev.AppliedHashes = hashes
 	if err := state.WriteJSONAtomic(paths.LockFile(opts.StateDir), prev); err != nil {
 		return fmt.Errorf("write lock owned_files: %w", err)
 	}
@@ -132,9 +167,6 @@ func persistApplyState(stateDir, configDir string, manifest config.Manifest, p p
 			return fmt.Errorf("set current generation: %w", err)
 		}
 		_ = generation.Prune(stateDir, generation.DefaultKeep)
-	}
-	if _, err := backup.SnapshotAndMirror(stateDir, manifest, at); err != nil {
-		return fmt.Errorf("snapshot/mirror: %w", err)
 	}
 	return nil
 }

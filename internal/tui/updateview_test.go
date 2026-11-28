@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -26,10 +27,42 @@ func TestSelfUpdateView_BusyAndResult(t *testing.T) {
 		},
 	}
 	view := done.View()
-	if !strings.Contains(view, "Updated: yes") ||
-		!strings.Contains(view, "CurrentTag: 0.1.0") ||
-		!strings.Contains(view, "LatestTag: 0.2.0") {
-		t.Fatalf("View() = %q, want Updated/CurrentTag/LatestTag", view)
+	if !strings.Contains(view, "Updated v0.1.0 → v0.2.0") {
+		t.Fatalf("View() = %q, want human update text", view)
+	}
+	if strings.Contains(view, "CurrentTag") || strings.Contains(view, "LatestTag") {
+		t.Fatalf("View() = %q, must not show raw field names", view)
+	}
+}
+
+func TestFormatSelfUpdateResult(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		r    selfupdate.Result
+		want string
+	}{
+		{selfupdate.Result{CurrentTag: "1.2.3", LatestTag: "1.2.3"}, "Already up to date (v1.2.3)"},
+		{selfupdate.Result{CurrentTag: "1.2.3"}, "Already up to date (v1.2.3)"},
+		{selfupdate.Result{Updated: true, CurrentTag: "1.2.2", LatestTag: "v1.2.3"}, "Updated v1.2.2 → v1.2.3"},
+	}
+	for _, tc := range cases {
+		if got := formatSelfUpdateResult(tc.r); !strings.HasPrefix(got, tc.want) {
+			t.Fatalf("formatSelfUpdateResult(%+v) = %q, want prefix %q", tc.r, got, tc.want)
+		}
+	}
+	if got := selfUpdateErrText(fmt.Errorf("x: %w", selfupdate.ErrDevBuild)); !strings.Contains(got, "development build") {
+		t.Fatalf("dev build text = %q", got)
+	}
+}
+
+func TestSelfUpdateUpdate_CtrlCQuitsWhileBusy(t *testing.T) {
+	m := SelfUpdateModel{busy: true}
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil {
+		t.Fatal("expected quit")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatal("expected tea.QuitMsg")
 	}
 }
 

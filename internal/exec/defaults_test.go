@@ -192,3 +192,87 @@ func TestApplyDefaultsWrites_SystemDomainElevatedError(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+type failingDefaults struct {
+	recordingDefaults
+	failKey string
+}
+
+func (f *failingDefaults) Defaults(ctx context.Context, args ...string) ([]byte, error) {
+	if len(args) > 2 && args[2] == f.failKey {
+		return nil, fmt.Errorf("defaults write %s: boom", f.failKey)
+	}
+	return f.recordingDefaults.Defaults(ctx, args...)
+}
+
+func TestApplyDefaultsWrites_ContinuesPastFailureAndKillsWrittenDomains(t *testing.T) {
+	rec := &failingDefaults{failKey: "autohide"}
+	p := plan.Plan{Actions: []plan.Action{
+		{Type: plan.ActionDefaultsWrite, Domain: config.DomainDock, Key: "autohide", Value: "true", Kind: "bool"},
+		{Type: plan.ActionDefaultsWrite, Domain: config.DomainFinder, Key: "ShowPathbar", Value: "true", Kind: "bool"},
+	}}
+	var failed []string
+	progress := func(line string) {
+		if strings.HasPrefix(line, "failed:") {
+			failed = append(failed, line)
+		}
+	}
+	n, err := ApplyDefaultsWrites(context.Background(), rec, p, DefaultsApplyOptions{}, progress)
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("err = %v, want the failed write", err)
+	}
+	if n != 1 || len(rec.writes) != 1 {
+		t.Fatalf("n=%d writes=%v, want the Finder write to still run", n, rec.writes)
+	}
+	if len(failed) != 1 {
+		t.Fatalf("failed lines = %v, want 1", failed)
+	}
+	if strings.Join(rec.killall, ",") != "Finder" {
+		t.Fatalf("killall = %v, want Finder only", rec.killall)
+	}
+}
+
+func TestApplyDefaultsWrites_SudoFailureSkipsSystemOnly(t *testing.T) {
+	orig := ensureSudo
+	ensureSudo = func(ctx context.Context, beforeAuth func()) error { return fmt.Errorf("sudo denied") }
+	t.Cleanup(func() { ensureSudo = orig })
+	origElev := elevatedDefaultsWrite
+	elevated := 0
+	elevatedDefaultsWrite = func(ctx context.Context, timeout time.Duration, args []string, beforeAuth func()) error {
+		elevated++
+		return nil
+	}
+	t.Cleanup(func() { elevatedDefaultsWrite = origElev })
+
+	rec := &recordingDefaults{}
+	p := plan.Plan{Actions: []plan.Action{
+		{Type: plan.ActionDefaultsWrite, Domain: "/Library/Preferences/com.apple.loginwindow", Key: "a", Value: "true", Kind: "bool"},
+		{Type: plan.ActionDefaultsWrite, Domain: "/Library/Preferences/com.apple.loginwindow", Key: "b", Value: "true", Kind: "bool"},
+		{Type: plan.ActionDefaultsWrite, Domain: config.DomainDock, Key: "autohide", Value: "true", Kind: "bool"},
+	}}
+	failures := 0
+	n, err := ApplyDefaultsWrites(context.Background(), rec, p, DefaultsApplyOptions{}, func(line string) {
+		if strings.HasPrefix(line, "failed:") {
+			failures++
+		}
+	})
+	if err == nil || !strings.Contains(err.Error(), "sudo denied") {
+		t.Fatalf("err = %v", err)
+	}
+	if n != 1 || elevated != 0 || failures != 1 {
+		t.Fatalf("n=%d elevated=%d failures=%d, want 1/0/1", n, elevated, failures)
+	}
+}
+
+func TestApplyDefaultsWrites_StopsWhenCancelled(t *testing.T) {
+	rec := &recordingDefaults{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	p := plan.Plan{Actions: []plan.Action{
+		{Type: plan.ActionDefaultsWrite, Domain: config.DomainDock, Key: "autohide", Value: "true", Kind: "bool"},
+	}}
+	n, err := ApplyDefaultsWrites(ctx, rec, p, DefaultsApplyOptions{}, nil)
+	if n != 0 || len(rec.writes) != 0 || err == nil {
+		t.Fatalf("n=%d writes=%v err=%v, want nothing written and ctx error", n, rec.writes, err)
+	}
+}

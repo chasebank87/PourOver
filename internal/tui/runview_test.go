@@ -237,21 +237,6 @@ func TestRunUpdate_QWhileRunningIgnored(t *testing.T) {
 	}
 }
 
-func TestRunUpdate_CtrlCWhileRunningIgnored(t *testing.T) {
-	m := RunModel{kind: RunApply, done: false}
-
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
-	if _, ok := next.(RunModel); !ok {
-		t.Fatalf("got %T, want RunModel", next)
-	}
-	if cmd != nil {
-		msg := cmd()
-		if _, ok := msg.(tea.QuitMsg); ok {
-			t.Fatal("ctrl+c must not quit while running")
-		}
-	}
-}
-
 func TestRunUpdate_QWhenDoneQuits(t *testing.T) {
 	m := RunModel{kind: RunApply, done: true}
 

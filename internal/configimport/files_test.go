@@ -21,7 +21,7 @@ func TestImportFile_RegularFile(t *testing.T) {
 		TargetDecl: "~/.zshrc",
 		RelSource:  "config/home/zshrc",
 	}
-	link, err := ImportFile(cfgDir, c, true)
+	link, err := ImportFile(cfgDir, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,23 +69,17 @@ func TestImportFile_ExistingSymlink(t *testing.T) {
 		TargetDecl: "~/.config/nvim",
 		RelSource:  "config/nvim",
 	}
-	if _, err := ImportFile(cfgDir, c, true); err != nil {
+	if _, err := ImportFile(cfgDir, c); err != nil {
 		t.Fatal(err)
 	}
 	copied := filepath.Join(cfgDir, "config", "nvim", "init.lua")
 	if _, err := os.Stat(copied); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Lstat(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		t.Fatal("live nvim must be a directory tree, not a symlink")
-	}
-	data, err := os.ReadFile(filepath.Join(target, "init.lua"))
-	if err != nil || string(data) != "-- nvim\n" {
-		t.Fatalf("live init.lua = %q err=%v", data, err)
+	// Import never rewrites the live path: the symlink stays as it was.
+	got, err := os.Readlink(target)
+	if err != nil || got != oldSrc {
+		t.Fatalf("live symlink = %q err=%v, want untouched -> %s", got, err, oldSrc)
 	}
 }
 
@@ -108,7 +102,7 @@ func TestImportFile_DirectoryWithNestedDir(t *testing.T) {
 		TargetDecl: "~/.config/nvim",
 		RelSource:  "config/nvim",
 	}
-	if _, err := ImportFile(cfgDir, c, true); err != nil {
+	if _, err := ImportFile(cfgDir, c); err != nil {
 		t.Fatal(err)
 	}
 	for _, rel := range []string{
@@ -148,7 +142,7 @@ func TestImportFile_SymlinkToDirectoryInsideTree(t *testing.T) {
 		TargetDecl: "~/.config/nvim",
 		RelSource:  "config/nvim",
 	}
-	if _, err := ImportFile(cfgDir, c, true); err != nil {
+	if _, err := ImportFile(cfgDir, c); err != nil {
 		t.Fatal(err)
 	}
 	copied := filepath.Join(cfgDir, "config", "nvim", "lua", "plugins", "x.lua")
@@ -180,24 +174,22 @@ func TestImportFile_ReimportWhenAlreadySymlinkedIntoConfig(t *testing.T) {
 		TargetDecl: "~/.zshrc",
 		RelSource:  "config/home/zshrc",
 	}
-	if _, err := ImportFile(cfgDir, c, true); err != nil {
+	if _, err := ImportFile(cfgDir, c); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(src)
 	if err != nil || string(data) != "export HI=1\n" {
 		t.Fatalf("content = %q err=%v", data, err)
 	}
-	info, err := os.Lstat(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		t.Fatal("reimport must replace legacy symlink with a regular file")
+	// The legacy symlink is left for apply to reconcile; it still resolves.
+	if got, err := os.Readlink(target); err != nil || got != src {
+		t.Fatalf("live symlink = %q err=%v, want untouched -> %s", got, err, src)
 	}
 	got, err := os.ReadFile(target)
 	if err != nil || string(got) != "export HI=1\n" {
 		t.Fatalf("live = %q err=%v", got, err)
 	}
+	assertNoStageDirs(t, filepath.Dir(src))
 }
 
 func TestImportFile_ClearsLeftoverFileWhereDirectoryNeeded(t *testing.T) {
@@ -224,7 +216,7 @@ func TestImportFile_ClearsLeftoverFileWhereDirectoryNeeded(t *testing.T) {
 		TargetDecl: "~/.config/nvim",
 		RelSource:  "config/nvim",
 	}
-	if _, err := ImportFile(cfgDir, c, false); err != nil {
+	if _, err := ImportFile(cfgDir, c); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(leftover)
@@ -310,7 +302,7 @@ func TestImportFile_SkipsNestedJunk(t *testing.T) {
 		TargetDecl: "~/.config/blackbird",
 		RelSource:  "config/blackbird",
 	}
-	if _, err := ImportFile(cfgDir, c, false); err != nil {
+	if _, err := ImportFile(cfgDir, c); err != nil {
 		t.Fatal(err)
 	}
 	copied := filepath.Join(cfgDir, "config", "blackbird")
@@ -322,5 +314,116 @@ func TestImportFile_SkipsNestedJunk(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(copied, "epm-dashboard", ".DS_Store")); !os.IsNotExist(err) {
 		t.Fatalf("copied nested .DS_Store, err=%v", err)
+	}
+}
+
+func assertNoStageDirs(t *testing.T, dir string) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, ".*.pourover-import-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("stage dirs left behind: %v", matches)
+	}
+}
+
+func TestImportFile_LeavesLiveGitTreeUntouched(t *testing.T) {
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, ".pourover")
+	nvim := filepath.Join(home, ".config", "nvim")
+	gitDir := filepath.Join(nvim, ".git")
+	if err := os.MkdirAll(filepath.Join(gitDir, "objects"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nvim, "init.lua"), []byte("-- nvim\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nvim, ".DS_Store"), []byte("junk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(nvim)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := FileCandidate{TargetPath: nvim, TargetDecl: "~/.config/nvim", RelSource: "config/nvim"}
+	if _, err := ImportFile(cfgDir, c); err != nil {
+		t.Fatal(err)
+	}
+
+	// Live tree keeps its git history, junk, and identity.
+	if data, err := os.ReadFile(filepath.Join(gitDir, "HEAD")); err != nil || string(data) != "ref: refs/heads/main\n" {
+		t.Fatalf("live .git/HEAD = %q err=%v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(nvim, ".DS_Store")); err != nil {
+		t.Fatalf("live .DS_Store removed: %v", err)
+	}
+	after, err := os.Stat(nvim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatal("live nvim directory was replaced")
+	}
+
+	// Config copy skips .git and junk.
+	copied := filepath.Join(cfgDir, "config", "nvim")
+	if _, err := os.Stat(filepath.Join(copied, "init.lua")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(copied, ".git")); !os.IsNotExist(err) {
+		t.Fatalf("config copy has .git, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(copied, ".DS_Store")); !os.IsNotExist(err) {
+		t.Fatalf("config copy has .DS_Store, err=%v", err)
+	}
+	assertNoStageDirs(t, filepath.Dir(copied))
+}
+
+func TestImportFile_CopyFailureKeepsPreviousCopy(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, ".pourover")
+	nvim := filepath.Join(home, ".config", "nvim")
+	if err := os.MkdirAll(nvim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nvim, "init.lua"), []byte("-- new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := filepath.Join(nvim, "secret.lua")
+	if err := os.WriteFile(unreadable, []byte("x"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o644) })
+
+	prev := filepath.Join(cfgDir, "config", "nvim")
+	if err := os.MkdirAll(prev, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prev, "init.lua"), []byte("-- old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	c := FileCandidate{TargetPath: nvim, TargetDecl: "~/.config/nvim", RelSource: "config/nvim"}
+	if _, err := ImportFile(cfgDir, c); err == nil {
+		t.Fatal("expected copy error for unreadable file")
+	}
+	data, err := os.ReadFile(filepath.Join(prev, "init.lua"))
+	if err != nil || string(data) != "-- old\n" {
+		t.Fatalf("previous copy = %q err=%v, want untouched", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(prev, "secret.lua")); !os.IsNotExist(err) {
+		t.Fatalf("partial copy leaked into config dir, err=%v", err)
+	}
+	assertNoStageDirs(t, filepath.Dir(prev))
+	if data, err := os.ReadFile(filepath.Join(nvim, "init.lua")); err != nil || string(data) != "-- new\n" {
+		t.Fatalf("live init.lua = %q err=%v", data, err)
 	}
 }

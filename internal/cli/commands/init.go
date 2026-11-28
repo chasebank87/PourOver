@@ -18,6 +18,7 @@ func NewInitCmd() *cobra.Command {
 		Long: `Create ~/.pourover with pourover.lua, packages.lua, and an example
 config/ tree for file-link sources. Refuses to overwrite existing files
 unless --force is set.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runInit(cmd, force)
 		},
@@ -27,15 +28,14 @@ unless --force is set.`,
 }
 
 func runInit(cmd *cobra.Command, force bool) error {
-	root := cmd.Root()
-	configFlag, err := root.PersistentFlags().GetString("config")
+	configPath, err := configFlagPath(cmd)
 	if err != nil {
 		return err
 	}
 
 	var cfgDir string
-	if configFlag != "" {
-		cfgDir = filepath.Dir(configFlag)
+	if configPath != "" {
+		cfgDir = filepath.Dir(configPath)
 	} else {
 		cfgDir, err = paths.DefaultConfigDir()
 		if err != nil {

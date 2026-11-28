@@ -3,10 +3,12 @@ package plan
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/discovery"
+	"github.com/chasebank87/PourOver/internal/generation"
 )
 
 func TestMergePlans_BrewThenFiles(t *testing.T) {
@@ -122,5 +124,90 @@ func TestRenderText_ManagedAndUnlink(t *testing.T) {
 	want := "managed copy ~/.config/foo <- config/foo\nunlink ~/.old-dotfile\nprune file ~/.config/old\nreplace file ~/.zshrc <- config/zshrc (backup)\n"
 	if got != want {
 		t.Fatalf("RenderText() = %q, want %q", got, want)
+	}
+}
+
+func genStatus(kind generation.FileStatusKind, fileKind generation.FileKind, target, mode string) generation.FileStatus {
+	return generation.FileStatus{
+		Entry:      generation.FileEntry{Target: target, Mode: mode, Hash: "desired", Kind: fileKind, Source: "src"},
+		TargetPath: target,
+		Kind:       kind,
+	}
+}
+
+func TestBuildGenerationFilePlan_BlockedBackupKeepsMode(t *testing.T) {
+	for _, fk := range []generation.FileKind{generation.FileKindLink, generation.FileKindManaged, generation.FileKindTemplate} {
+		st := genStatus(generation.FileStatusBlocked, fk, "/home/u/.ssh/config", "0600")
+		p, err := BuildGenerationFilePlan([]generation.FileStatus{st}, config.FileReplaceBackup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := p.Actions[0]
+		if a.Kind != "0600" {
+			t.Fatalf("%s: Kind = %q, want entry mode 0600", fk, a.Kind)
+		}
+		if !a.Backup {
+			t.Fatalf("%s: Backup = false, want true", fk)
+		}
+		if !strings.HasSuffix(RenderText(p), "(backup)\n") {
+			t.Fatalf("%s: render = %q, want (backup) note", fk, RenderText(p))
+		}
+	}
+}
+
+func TestBuildGenerationFilePlan_ModeDriftEmitsModeOnlyUpdate(t *testing.T) {
+	st := genStatus(generation.FileStatusModeDrift, generation.FileKindLink, "/home/u/.netrc", "0600")
+	st.LiveHash = "desired"
+	st.LiveMode = 0o644
+	p, err := BuildGenerationFilePlan([]generation.FileStatus{st}, config.FileReplaceError)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Actions) != 1 {
+		t.Fatalf("actions = %+v", p.Actions)
+	}
+	a := p.Actions[0]
+	if a.Type != ActionLinkUpdate || !a.ModeOnly || a.Kind != "0600" || a.Value != "desired" {
+		t.Fatalf("action = %+v, want mode-only link_update to 0600", a)
+	}
+	if got, want := RenderText(p), "update file /home/u/.netrc <- src (mode -> 0600)\n"; got != want {
+		t.Fatalf("render = %q, want %q", got, want)
+	}
+}
+
+func TestBuildGenerationFilePlanWithHashes_LocalEdits(t *testing.T) {
+	target := "/home/u/.zshrc"
+	edited := genStatus(generation.FileStatusDiffer, generation.FileKindManaged, target, "0644")
+	edited.LiveHash = "user-edit"
+
+	cases := []struct {
+		name    string
+		applied map[string]string
+		live    string
+		want    bool
+	}{
+		{"edited since last apply", map[string]string{target: "last-applied"}, "user-edit", true},
+		{"untouched since last apply", map[string]string{target: "user-edit"}, "user-edit", false},
+		{"no record (old lock)", nil, "user-edit", false},
+		{"symlink leaf has no live hash", map[string]string{target: "last-applied"}, "", false},
+	}
+	for _, tc := range cases {
+		st := edited
+		st.LiveHash = tc.live
+		p, err := BuildGenerationFilePlanWithHashes([]generation.FileStatus{st}, config.FileReplaceError, tc.applied)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := p.Actions[0]
+		if a.LocalEdits != tc.want || a.Backup != tc.want {
+			t.Fatalf("%s: LocalEdits=%v Backup=%v, want %v", tc.name, a.LocalEdits, a.Backup, tc.want)
+		}
+		if a.Kind != "0644" {
+			t.Fatalf("%s: Kind = %q, want mode", tc.name, a.Kind)
+		}
+		hasNote := strings.Contains(RenderText(p), "(local edits will be backed up)")
+		if hasNote != tc.want {
+			t.Fatalf("%s: render = %q", tc.name, RenderText(p))
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -215,5 +216,107 @@ func TestEnsureRemote(t *testing.T) {
 	}
 	if got != url2 {
 		t.Fatalf("remote=%q", got)
+	}
+}
+
+func gitTestRepo(t *testing.T, dir string) {
+	t.Helper()
+	for _, kv := range [][2]string{{"user.email", "test@example.com"}, {"user.name", "Test"}, {"commit.gpgsign", "false"}} {
+		if err := run(dir, "config", kv[0], kv[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPushReconcile_ConflictAbortsRebase(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote.git")
+	if err := os.Mkdir(remote, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(remote, "init", "--bare"); err != nil {
+		t.Fatal(err)
+	}
+
+	a := filepath.Join(root, "a")
+	if err := os.Mkdir(a, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := Init(a); err != nil {
+		t.Fatal(err)
+	}
+	gitTestRepo(t, a)
+	if err := EnsureBranch(a, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureRemote(a, remote); err != nil {
+		t.Fatal(err)
+	}
+	file := "pourover.lua"
+	if err := os.WriteFile(filepath.Join(a, file), []byte("return { v = 0 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddAll(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := Commit(a, "base"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Push(a, "main"); err != nil {
+		t.Fatal(err)
+	}
+
+	b := filepath.Join(root, "b")
+	if err := Clone(remote, b, "main"); err != nil {
+		t.Fatal(err)
+	}
+	gitTestRepo(t, b)
+	if err := os.WriteFile(filepath.Join(b, file), []byte("return { v = 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddAll(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := Commit(b, "remote change"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Push(b, "main"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(a, file), []byte("return { v = 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddAll(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := Commit(a, "local change"); err != nil {
+		t.Fatal(err)
+	}
+	headBefore, err := output(a, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = PushReconcile(a, "main")
+	if err == nil {
+		t.Fatal("expected conflict error")
+	}
+	if !strings.Contains(err.Error(), "aborted") || !strings.Contains(err.Error(), "git rebase --continue") {
+		t.Fatalf("error message = %v", err)
+	}
+	if rebaseInProgress(a) {
+		t.Fatal("repo left mid-rebase")
+	}
+	headAfter, err := output(a, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if headAfter != headBefore {
+		t.Fatalf("HEAD moved: %s -> %s", headBefore, headAfter)
+	}
+	data, err := os.ReadFile(filepath.Join(a, file))
+	if err != nil || string(data) != "return { v = 1 }\n" {
+		t.Fatalf("local file = %q err=%v", data, err)
 	}
 }

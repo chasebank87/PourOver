@@ -83,20 +83,27 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 	}
 
 	existingLinks := []config.FileLink{}
-	var existingTaps, existingFormulae, existingCasks []string
+	var existingTaps []config.TapSpec
+	var existingFormulae, existingCasks []string
 	var existingMas []config.MasApp
 	masConfigured := false
 	var existingAuto config.AutoUpdate
 	if _, err := os.Stat(opts.ConfigPath); err == nil {
-		if m, loadErr := config.LoadManifest(opts.ConfigPath); loadErr == nil {
-			existingLinks = append([]config.FileLink(nil), m.Files.Links...)
-			existingTaps = append([]string(nil), m.Packages.TapNames()...)
-			existingFormulae = append([]string(nil), m.Packages.Formulae...)
-			existingCasks = append([]string(nil), m.Packages.Casks...)
-			existingMas = append([]config.MasApp(nil), m.Packages.Mas...)
-			masConfigured = m.Packages.MasConfigured
-			existingAuto = m.Packages.AutoUpdate
+		// An existing config that fails to load must abort the import: treating
+		// it as empty would overwrite packages.lua and drop declarations.
+		m, loadErr := config.LoadManifest(opts.ConfigPath)
+		if loadErr != nil {
+			return ImportResult{}, fmt.Errorf("load existing config %s: %w", opts.ConfigPath, loadErr)
 		}
+		existingLinks = append([]config.FileLink(nil), m.Files.Links...)
+		existingTaps = append([]config.TapSpec(nil), m.Packages.Taps...)
+		existingFormulae = append([]string(nil), m.Packages.Formulae...)
+		existingCasks = append([]string(nil), m.Packages.Casks...)
+		existingMas = append([]config.MasApp(nil), m.Packages.Mas...)
+		masConfigured = m.Packages.MasConfigured
+		existingAuto = m.Packages.AutoUpdate
+	} else if !os.IsNotExist(err) {
+		return ImportResult{}, fmt.Errorf("stat config %s: %w", opts.ConfigPath, err)
 	}
 
 	links := existingLinks
@@ -111,14 +118,15 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 			return ImportResult{}, fmt.Errorf("discover brew: %w", err)
 		}
 		discoveredTaps := discovery.DeclarableTaps(state.Taps)
-		var taps, formulae, casks []string
+		var taps []config.TapSpec
+		var formulae, casks []string
 		var addedT, addedF, addedC []string
 		if opts.Force {
-			taps = append([]string(nil), discoveredTaps...)
+			taps = configimport.ReplaceTapSpecs(existingTaps, discoveredTaps)
 			formulae = append([]string(nil), state.FormulaeRequested...)
 			casks = append([]string(nil), state.Casks...)
 		} else {
-			taps, addedT = configimport.MergePackageLists(existingTaps, discoveredTaps)
+			taps, addedT = configimport.MergeTapSpecs(existingTaps, discoveredTaps)
 			formulae, addedF = configimport.MergePackageLists(existingFormulae, state.FormulaeRequested)
 			casks, addedC = configimport.MergePackageLists(existingCasks, state.Casks)
 		}
@@ -144,7 +152,7 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 		}
 		result.PackagesDone = true
 		result.PackagesPath = pkgPath
-		result.Taps = taps
+		result.Taps = configimport.TapSpecNames(taps)
 		result.Formulae = formulae
 		result.Casks = casks
 		result.Mas = mas
@@ -194,7 +202,7 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 				imported = append(imported, config.FileLink{Source: c.RelSource, Target: c.TargetDecl})
 				continue
 			}
-			link, err := configimport.ImportFile(opts.ConfigDir, c, true)
+			link, err := configimport.ImportFile(opts.ConfigDir, c)
 			if err != nil {
 				return ImportResult{}, fmt.Errorf("import %s: %w", c.TargetPath, err)
 			}

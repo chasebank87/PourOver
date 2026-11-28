@@ -1,9 +1,10 @@
 package commands
 
 import (
+	"bufio"
+	"context"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -29,21 +30,21 @@ type applyOptions struct {
 	manifest     config.Manifest
 	generationID string
 	now          func() time.Time
+	// skipAutoPush skips config git auto-push (rollback leaves config as is).
+	skipAutoPush bool
 }
 
-func runApply(cmd *cobra.Command, dryRun, autoYes, quiet bool) error {
+func runApply(cmd *cobra.Command, flags applyFlags) error {
 	configPath, verbose, asJSON, err := planDisplayOptions(cmd)
 	if err != nil {
 		return err
 	}
-
-	if _, err := os.Stat(configPath); err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("config not found at %s (run `pourover init` to scaffold)", configPath)
-		}
-		return fmt.Errorf("config file: %w", err)
+	if asJSON && !flags.dryRun {
+		return usageErrorf("--json is only supported with apply --dry-run")
 	}
-
+	if err := requireConfigForRun(configPath); err != nil {
+		return err
+	}
 	if verbose {
 		ui.Mutedf(cmd.ErrOrStderr(), "using config %s", configPath)
 	}
@@ -53,19 +54,36 @@ func runApply(cmd *cobra.Command, dryRun, autoYes, quiet bool) error {
 	if err != nil {
 		return err
 	}
-	res, err := engine.BuildPlanResult(cmd.Context(), configPath, runner, discovery.NewExecDefaultsRunner(), nil, stateDir, time.Now())
+	if !flags.dryRun {
+		lk, err := engine.AcquireRunLock(stateDir)
+		if err != nil {
+			return err
+		}
+		defer lk.Release()
+	}
+	res, err := engine.PlanFor(cmd.Context(), engine.PlanOptions{
+		ConfigPath:             configPath,
+		Runner:                 runner,
+		DefaultsRunner:         discovery.NewExecDefaultsRunner(),
+		StateDir:               stateDir,
+		At:                     time.Now(),
+		Persist:                !flags.dryRun,
+		AllowFirstApplyRemoves: flags.prune,
+	})
 	if err != nil {
 		return err
 	}
+	printConfigWarnings(cmd.ErrOrStderr(), res.Warnings)
 
-	if dryRun {
-		return printPlan(res.Plan, asJSON)
+	if flags.dryRun {
+		return printPlan(cmd, planView{Plan: res.Plan, Deferred: res.DeferredRemoves}, asJSON)
 	}
+	printDeferredRemoves(cmd.ErrOrStderr(), res.DeferredRemoves)
 
 	opts := applyOptions{
 		mode:         policy.ResolveModeFromManifest(res.Manifest),
-		autoYes:      autoYes,
-		quiet:        quiet,
+		autoYes:      flags.autoYes,
+		quiet:        flags.quiet,
 		configPath:   configPath,
 		configDir:    filepath.Dir(configPath),
 		stateDir:     stateDir,
@@ -76,8 +94,20 @@ func runApply(cmd *cobra.Command, dryRun, autoYes, quiet bool) error {
 	return executeApply(cmd, runner, res.Plan, opts)
 }
 
+// printDeferredRemoves tells the user which removes the first apply held back.
+func printDeferredRemoves(w io.Writer, deferred []plan.Action) {
+	if len(deferred) == 0 {
+		return
+	}
+	ui.Warnf(w, "First apply on this machine: not removing %d undeclared package(s)/tap(s). Run apply again or pass --prune to remove them.", len(deferred))
+	for _, line := range deferredLines(deferred) {
+		fmt.Fprintf(w, "  %s\n", line)
+	}
+}
+
 func executeApply(cmd *cobra.Command, runner discovery.Runner, p plan.Plan, opts applyOptions) error {
 	result, applyErr := runApplyActions(cmd, runner, p, opts)
+	errOut := cmd.ErrOrStderr()
 	if err := engine.FinalizeApply(engine.FinalizeOptions{
 		StateDir:             opts.stateDir,
 		ConfigDir:            opts.configDir,
@@ -87,10 +117,13 @@ func executeApply(cmd *cobra.Command, runner discovery.Runner, p plan.Plan, opts
 		SucceededFileTargets: result.SucceededFileTargets(),
 		UnlinkedPaths:        result.UnlinkedPaths,
 		Now:                  opts.now,
+		Warn:                 func(msg string) { ui.Warnf(errOut, "%s", msg) },
 	}, p, applyErr); err != nil {
 		return err
 	}
-	maybeAutoPushConfig(cmd, opts.configPath, opts.manifest)
+	if !opts.skipAutoPush && cmd.Context().Err() == nil {
+		maybeAutoPushConfig(cmd, opts.configPath, opts.manifest)
+	}
 	return nil
 }
 
@@ -138,10 +171,11 @@ func runApplyActions(cmd *cobra.Command, runner discovery.Runner, p plan.Plan, o
 		AutoYes:      opts.autoYes,
 		Quiet:        opts.quiet,
 		Progress:     progress,
-		Confirm:      stdinConfirmer{in: cmd.InOrStdin(), out: out},
+		Confirm:      stdinConfirmer{ctx: cmd.Context(), in: exec.SharedReader(cmd.InOrStdin()), out: out},
 		Stdout:       brewOut,
 		Stderr:       brewOut,
 		Now:          opts.now,
+		Warn:         func(msg string) { ui.Warnf(brewOut, "%s", msg) },
 	}
 	if session != nil && total > 0 {
 		engineOpts.OnPhase = session.SetPhase
@@ -151,7 +185,7 @@ func runApplyActions(cmd *cobra.Command, runner discovery.Runner, p plan.Plan, o
 
 	result, err := engine.Apply(cmd.Context(), runner, p, engineOpts)
 
-	n := result.Taps + result.AutoUpdate + result.Formulae + result.Casks + result.Mas + result.Removed + result.Defaults +
+	n := result.Taps + result.AutoUpdate + result.Formulae + result.Casks + result.Mas + result.PAM + result.Removed + result.Defaults +
 		result.Linked + result.Managed + result.Templates + result.Unlinked + result.Pruned
 
 	sum := ui.Summary{
@@ -160,6 +194,7 @@ func runApplyActions(cmd *cobra.Command, runner discovery.Runner, p plan.Plan, o
 		Formulae:   result.Formulae,
 		Casks:      result.Casks,
 		Mas:        result.Mas,
+		PAM:        result.PAM,
 		Removed:    result.Removed,
 		Defaults:   result.Defaults,
 		Linked:     result.Linked,
@@ -188,13 +223,16 @@ func runApplyActions(cmd *cobra.Command, runner discovery.Runner, p plan.Plan, o
 	return result, err
 }
 
+// stdinConfirmer answers prompts from one shared buffered reader, so several
+// prompts in one run (removes, prunes) never lose read-ahead input.
 type stdinConfirmer struct {
-	in  io.Reader
+	ctx context.Context
+	in  *bufio.Reader
 	out io.Writer
 }
 
 func (c stdinConfirmer) Confirm(prompt string) bool {
-	return exec.ConfirmYes(c.in, c.out, prompt)
+	return exec.ConfirmYesContext(c.ctx, c.in, c.out, prompt)
 }
 
 func printCaskRenameAdvice(out io.Writer, renames []plan.Action) {
@@ -237,15 +275,4 @@ func applyProgress(out io.Writer, quiet bool) exec.Progress {
 	return func(line string) {
 		fmt.Fprintf(out, "☕ %s\n", line)
 	}
-}
-
-func brewRunnerWithProgress(runner discovery.Runner, out io.Writer, quiet bool) discovery.Runner {
-	if quiet {
-		return runner
-	}
-	if er, ok := runner.(*discovery.ExecRunner); ok {
-		styled := discovery.NewBrewStyleWriter(out)
-		return er.WithOutput(styled, styled)
-	}
-	return runner
 }

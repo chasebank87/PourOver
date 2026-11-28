@@ -66,6 +66,10 @@ func ApplyMasInstalls(ctx context.Context, runner discovery.MasRunner, p plan.Pl
 		if a.Type != plan.ActionMasInstall {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		report(progress, a)
 		if err := InstallMas(ctx, runner, a.Value); err != nil {
 			reportFailure(progress, err)

@@ -42,3 +42,12 @@ func TestWriteSummary_Empty(t *testing.T) {
 		t.Fatalf("fancy empty = %q", buf.String())
 	}
 }
+
+func TestWriteSummary_PAMOnlyIsNotNoChanges(t *testing.T) {
+	var b bytes.Buffer
+	WriteSummary(&b, Summary{PAM: 2}, false)
+	got := b.String()
+	if strings.Contains(got, "No changes.") || !strings.Contains(got, "Updated sudo PAM config (2 action(s)).") {
+		t.Fatalf("summary = %q", got)
+	}
+}

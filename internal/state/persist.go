@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/config"
+	"github.com/chasebank87/PourOver/internal/generation"
 	"github.com/chasebank87/PourOver/internal/paths"
 	"github.com/chasebank87/PourOver/internal/plan"
 )
@@ -22,6 +23,10 @@ type Lock struct {
 	AppliedAt    string   `json:"applied_at"`
 	GenerationID string   `json:"generation_id,omitempty"`
 	OwnedFiles   []string `json:"owned_files,omitempty"` // absolute target paths PourOver manages
+	// AppliedHashes maps an owned absolute target to the SHA-256 of the
+	// content PourOver last wrote there. Plan compares it to the live file to
+	// spot local edits. Locks written before this field load with nil.
+	AppliedHashes map[string]string `json:"applied_hashes,omitempty"`
 }
 
 // ManifestHash returns a stable SHA-256 hex digest of the manifest JSON.
@@ -56,16 +61,25 @@ func LoadLock(stateDir string) (Lock, error) {
 // PersistApplyState writes lock.json and last-plan.json under stateDir.
 // owned is the updated absolute path set callers computed (may be nil/empty).
 // generationID may be empty for older callers.
+//
+// Call it after a fully successful apply: applied_hashes keeps the previous
+// lock's entries and records the current on-disk hash of every file write
+// target in p, all limited to owned.
 func PersistApplyState(stateDir string, manifest config.Manifest, p plan.Plan, appliedAt time.Time, owned []string, generationID string) error {
 	hash, err := ManifestHash(manifest)
 	if err != nil {
 		return err
 	}
+	var prevHashes map[string]string
+	if prev, err := LoadLock(stateDir); err == nil {
+		prevHashes = prev.AppliedHashes
+	}
 	lock := Lock{
-		ManifestHash: hash,
-		AppliedAt:    appliedAt.UTC().Format(time.RFC3339),
-		GenerationID: generationID,
-		OwnedFiles:   owned,
+		ManifestHash:  hash,
+		AppliedAt:     appliedAt.UTC().Format(time.RFC3339),
+		GenerationID:  generationID,
+		OwnedFiles:    owned,
+		AppliedHashes: RecordAppliedHashes(prevHashes, FileWriteTargets(p), owned),
 	}
 	if err := WriteJSONAtomic(paths.LockFile(stateDir), lock); err != nil {
 		return fmt.Errorf("write lock.json: %w", err)
@@ -74,6 +88,61 @@ func PersistApplyState(stateDir string, manifest config.Manifest, p plan.Plan, a
 		return fmt.Errorf("write last-plan.json: %w", err)
 	}
 	return nil
+}
+
+// FileWriteTargets returns the absolute targets of p's file write actions
+// (link_create / link_update / link_replace / managed_copy / template_write).
+// Targets that do not resolve to an absolute path are skipped.
+func FileWriteTargets(p plan.Plan) []string {
+	var out []string
+	for _, a := range p.Actions {
+		switch a.Type {
+		case plan.ActionLinkCreate, plan.ActionLinkUpdate, plan.ActionLinkReplace, plan.ActionManagedCopy, plan.ActionTemplateWrite:
+			if abs, err := absOwnedTarget(a.Name); err == nil {
+				out = append(out, abs)
+			}
+		}
+	}
+	return out
+}
+
+// RecordAppliedHashes returns a copy of prev with the SHA-256 of each written
+// path's current on-disk content (symlinks followed), then keeps only keys in
+// owned. Call it right after apply with the paths apply reported as written.
+// A written path that cannot be read is dropped rather than recorded. Returns
+// nil when nothing remains.
+func RecordAppliedHashes(prev map[string]string, written []string, owned []string) map[string]string {
+	out := make(map[string]string, len(prev)+len(written))
+	for k, v := range prev {
+		if k != "" && v != "" {
+			out[filepath.Clean(k)] = v
+		}
+	}
+	for _, path := range written {
+		if path == "" {
+			continue
+		}
+		path = filepath.Clean(path)
+		sum, err := generation.HashFile(path)
+		if err != nil {
+			delete(out, path)
+			continue
+		}
+		out[path] = sum
+	}
+	keep := make(map[string]struct{}, len(owned))
+	for _, path := range owned {
+		keep[filepath.Clean(path)] = struct{}{}
+	}
+	for k := range out {
+		if _, ok := keep[k]; !ok {
+			delete(out, k)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // ComputeOwnedFiles updates the previous owned set from plan file actions.

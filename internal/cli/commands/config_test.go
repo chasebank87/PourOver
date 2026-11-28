@@ -156,3 +156,177 @@ func TestDoctorGitDisabled(t *testing.T) {
 		t.Fatalf("%+v", report.Checks)
 	}
 }
+
+// makeConfigRemote creates a bare git repo whose main branch holds a valid
+// pourover.lua with the given marker comment.
+func makeConfigRemote(t *testing.T, root, marker string) string {
+	t.Helper()
+	gitRun := func(dir string, args ...string) {
+		t.Helper()
+		c := exec.Command("git", args...)
+		c.Dir = dir
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	remote := filepath.Join(root, "remote.git")
+	if err := os.MkdirAll(remote, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(remote, "init", "--bare")
+	work := filepath.Join(root, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(work, "init")
+	gitRun(work, "config", "user.email", "test@example.com")
+	gitRun(work, "config", "user.name", "Test")
+	gitRun(work, "config", "commit.gpgsign", "false")
+	body := "-- " + marker + "\nreturn { policy = { uninstall_mode = \"safe\" } }\n"
+	if err := os.WriteFile(filepath.Join(work, "pourover.lua"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(work, "add", "-A")
+	gitRun(work, "commit", "-m", "init")
+	gitRun(work, "push", remote, "HEAD:refs/heads/main")
+	return remote
+}
+
+func TestConfigGitRestoreForce_BacksUpExistingDir(t *testing.T) {
+	root := t.TempDir()
+	remote := makeConfigRemote(t, root, "from-remote")
+	cfgDir := filepath.Join(root, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(cfgDir, "pourover.lua")
+	if err := os.WriteFile(configPath, []byte("-- old local\nreturn {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "keep.txt"), []byte("precious\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rootCmd := &cobra.Command{Use: "pourover"}
+	rootCmd.PersistentFlags().String("config", "", "")
+	_ = rootCmd.PersistentFlags().Set("config", configPath)
+	rootCmd.AddCommand(NewConfigCmd())
+	var out bytes.Buffer
+	rootCmd.SetOut(&out)
+	rootCmd.SetArgs([]string{"config", "git", "restore", "--force", remote})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(configPath)
+	if err != nil || !strings.Contains(string(data), "from-remote") {
+		t.Fatalf("restored pourover.lua = %q err=%v", data, err)
+	}
+	matches, err := filepath.Glob(cfgDir + ".bak-*")
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("backups = %v err=%v", matches, err)
+	}
+	kept, err := os.ReadFile(filepath.Join(matches[0], "keep.txt"))
+	if err != nil || string(kept) != "precious\n" {
+		t.Fatalf("backup keep.txt = %q err=%v", kept, err)
+	}
+	if !strings.Contains(out.String(), matches[0]) {
+		t.Fatalf("output should name the backup %s:\n%s", matches[0], out.String())
+	}
+	leftovers, _ := filepath.Glob(filepath.Join(root, ".cfg.restore-*"))
+	if len(leftovers) != 0 {
+		t.Fatalf("temp clone dirs left behind: %v", leftovers)
+	}
+}
+
+func TestConfigGitRestoreForce_CloneFailureKeepsExistingDir(t *testing.T) {
+	root := t.TempDir()
+	cfgDir := filepath.Join(root, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(cfgDir, "pourover.lua")
+	if err := os.WriteFile(configPath, []byte("return {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rootCmd := &cobra.Command{Use: "pourover"}
+	rootCmd.PersistentFlags().String("config", "", "")
+	_ = rootCmd.PersistentFlags().Set("config", configPath)
+	rootCmd.AddCommand(NewConfigCmd())
+	rootCmd.SetOut(&bytes.Buffer{})
+	rootCmd.SetErr(&bytes.Buffer{})
+	rootCmd.SetArgs([]string{"config", "git", "restore", "--force", filepath.Join(root, "missing.git")})
+	if err := rootCmd.Execute(); err == nil {
+		t.Fatal("expected clone failure")
+	}
+	if data, err := os.ReadFile(configPath); err != nil || string(data) != "return {}\n" {
+		t.Fatalf("existing config changed: %q err=%v", data, err)
+	}
+	if matches, _ := filepath.Glob(cfgDir + ".bak-*"); len(matches) != 0 {
+		t.Fatalf("unexpected backup on failure: %v", matches)
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(root, ".cfg.restore-*")); len(leftovers) != 0 {
+		t.Fatalf("temp clone dirs left behind: %v", leftovers)
+	}
+}
+
+func TestConfigGitRestoreForce_InvalidCloneKeepsExistingDir(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote.git")
+	work := filepath.Join(root, "work")
+	for _, d := range []string{remote, work} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct {
+		dir  string
+		args []string
+	}{
+		{remote, []string{"init", "--bare"}},
+		{work, []string{"init"}},
+		{work, []string{"config", "user.email", "test@example.com"}},
+		{work, []string{"config", "user.name", "Test"}},
+		{work, []string{"config", "commit.gpgsign", "false"}},
+	} {
+		c := exec.Command("git", step.args...)
+		c.Dir = step.dir
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", step.args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(work, "pourover.lua"), []byte("return {\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-m", "bad"}, {"push", remote, "HEAD:refs/heads/main"}} {
+		c := exec.Command("git", args...)
+		c.Dir = work
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	cfgDir := filepath.Join(root, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(cfgDir, "pourover.lua")
+	if err := os.WriteFile(configPath, []byte("return {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rootCmd := &cobra.Command{Use: "pourover"}
+	rootCmd.PersistentFlags().String("config", "", "")
+	_ = rootCmd.PersistentFlags().Set("config", configPath)
+	rootCmd.AddCommand(NewConfigCmd())
+	rootCmd.SetOut(&bytes.Buffer{})
+	rootCmd.SetErr(&bytes.Buffer{})
+	rootCmd.SetArgs([]string{"config", "git", "restore", "--force", remote})
+	err := rootCmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "invalid") {
+		t.Fatalf("err = %v, want invalid config", err)
+	}
+	if data, err := os.ReadFile(configPath); err != nil || string(data) != "return {}\n" {
+		t.Fatalf("existing config changed: %q err=%v", data, err)
+	}
+}

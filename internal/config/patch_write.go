@@ -1,0 +1,60 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// writePatchedConfig validates patched Lua source as if it were the file at
+// path, then atomically replaces path with it. On any failure the original
+// file is left untouched.
+func writePatchedConfig(path string, patched []byte) error {
+	if _, err := loadSource(path, patched, LoadOptions{}); err != nil {
+		return fmt.Errorf("patched config invalid (left %s unchanged): %w", filepath.Base(path), err)
+	}
+	return writeFileAtomic(path, patched)
+}
+
+// writeFileAtomic writes data to a temp file beside path and renames it over
+// path, keeping the existing file mode when there is one. A symlinked path is
+// resolved first so the link itself survives.
+func writeFileAtomic(path string, data []byte) error {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmpName, mode); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
+}

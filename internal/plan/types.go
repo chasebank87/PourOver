@@ -43,6 +43,10 @@ type Action struct {
 	Kind    string     `json:"kind,omitempty"`
 	Trusted bool       `json:"trusted,omitempty"` // tap_add: whether to brew trust after tap
 	URL     string     `json:"url,omitempty"`     // tap_add: optional clone URL for brew tap name url
+	// File write actions (link_*, managed_copy, template_write) only:
+	Backup     bool `json:"backup,omitempty"`      // back up the existing target before writing
+	LocalEdits bool `json:"local_edits,omitempty"` // live file differs from what PourOver last wrote; backed up first
+	ModeOnly   bool `json:"mode_only,omitempty"`   // bytes already match; only permissions (Kind) change
 }
 
 // Plan is an ordered list of actions to reconcile state.
