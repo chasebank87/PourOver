@@ -38,7 +38,7 @@ func planSummaryText(p plan.Plan) string {
 
 // heldBackSummary is the one-line note for removals the plan held back.
 func heldBackSummary(n int) string {
-	return fmt.Sprintf("%d removal(s) held back: %s", n, pruneHint)
+	return fmt.Sprintf("%s held back: %s", plural(n, "removal", "removals"), pruneHint)
 }
 
 // planNoteLines renders config warnings and the held-back removals list.

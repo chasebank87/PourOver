@@ -75,7 +75,7 @@ func runFilesUnmanage(cmd *cobra.Command, targets []string) error {
 		ui.Successf(out, "☕ Unmanaged %s (was %s)", link.Target, filepath.ToSlash(link.Source))
 	}
 	if n := len(result.ClearedOwned); n > 0 {
-		ui.Mutedf(out, "Cleared %d owned path(s) from lock.json", n)
+		ui.Mutedf(out, "Cleared %s from lock.json", plural(n, "owned path", "owned paths"))
 	}
 	ui.Mutedf(out, "Live files were not deleted. Run `pourover plan` to confirm.")
 	return nil

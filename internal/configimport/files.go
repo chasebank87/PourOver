@@ -154,6 +154,10 @@ type ImportOutcome struct {
 // Declared reports whether the outcome carries a link to declare.
 func (o ImportOutcome) Declared() bool { return o.Link.Target != "" }
 
+// Copies reports whether the outcome installs a new config copy at
+// Link.Source (replacing whatever is there).
+func (o ImportOutcome) Copies() bool { return o.Declared() && !o.Skipped }
+
 // ImportFile copies the candidate into cfgDir at c.RelSource and returns the
 // FileLink declaration for pourover.lua, replacing any previous config copy.
 // Junk entries (.git, .DS_Store, ...) are skipped in the copy. The live path
@@ -430,7 +434,9 @@ func (tm *treeMatcher) match(live, cfg string) (bool, error) {
 		return false, err
 	}
 	if !li.IsDir() {
-		if !ci.Mode().IsRegular() || ci.Size() != li.Size() {
+		// Only regular files are compared: opening a FIFO or device could
+		// block or have side effects, and copyPath refuses them anyway.
+		if !li.Mode().IsRegular() || !ci.Mode().IsRegular() || ci.Size() != li.Size() {
 			return false, nil
 		}
 		return sameFileContent(live, cfg)
@@ -726,6 +732,11 @@ func copyFile(src, dst string) (err error) {
 	}
 	if info.IsDir() {
 		return fmt.Errorf("cannot copy directory %s as a file", src)
+	}
+	if !info.Mode().IsRegular() {
+		// Never open FIFOs, sockets or devices: a FIFO blocks until a writer
+		// appears, and a device read can have side effects.
+		return fmt.Errorf("cannot copy %s: not a regular file (%s)", src, info.Mode().Type())
 	}
 	in, err := os.Open(src)
 	if err != nil {

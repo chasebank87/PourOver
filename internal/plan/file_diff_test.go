@@ -244,3 +244,17 @@ func TestBuildGenerationFilePlanWithHashes_CarriesAppliedHash(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildGenerationFilePlan_BlockedErrorShowsTildeAndHint(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	st := genStatus(generation.FileStatusBlocked, generation.FileKindLink, filepath.Join(home, ".config", "nvim"), "0644")
+	_, err := BuildGenerationFilePlan([]generation.FileStatus{st}, config.FileReplaceError)
+	if err == nil {
+		t.Fatal("expected blocked-target error")
+	}
+	want := `target ~/.config/nvim exists and is not a replaceable file (source src) (set policy.file_replace = "backup" to move it aside)`
+	if err.Error() != want {
+		t.Fatalf("err = %q, want %q", err, want)
+	}
+}

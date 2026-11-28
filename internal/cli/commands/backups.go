@@ -88,7 +88,7 @@ func printFileBackups(out io.Writer, groups []engine.FileBackupGroup, asJSON boo
 			if b.Dir {
 				kind = " (dir)"
 			}
-			fmt.Fprintf(out, "  %s  %8s%s  %s\n", b.CreatedAt.Local().Format("2006-01-02 15:04:05"), humanBytes(b.Size), kind, b.Path)
+			fmt.Fprintf(out, "  %s  %8s%s  %s\n", b.CreatedAt.Local().Format("2006-01-02 15:04:05"), humanBytes(b.Size), kind, paths.DisplayHome(b.Path))
 		}
 	}
 	return nil
@@ -144,7 +144,7 @@ func backupsRestoreIn(cmd *cobra.Command, stateDir, selector string, autoYes boo
 		return nil
 	}
 	if !autoYes {
-		ui.Mutedf(errOut, "Backup: %s (%s)", b.Path, b.CreatedAt.Local().Format("2006-01-02 15:04:05"))
+		ui.Mutedf(errOut, "Backup: %s (%s)", paths.DisplayHome(b.Path), b.CreatedAt.Local().Format("2006-01-02 15:04:05"))
 		if pv.LiveExists {
 			ui.Mutedf(errOut, "The current %s differs; it will be backed up first.", target)
 		}
@@ -157,12 +157,12 @@ func backupsRestoreIn(cmd *cobra.Command, stateDir, selector string, autoYes boo
 	}
 	res, err := engine.RestoreFileBackup(stateDir, b, now)
 	if res.LiveBackup != "" {
-		ui.Mutedf(out, "%s", backupLine(exec.FileBackup{Target: b.Target, Path: res.LiveBackup}))
+		ui.Mutedf(out, "%s%s -> %s", exec.BackupProgressPrefix, target, paths.DisplayHome(res.LiveBackup))
 	}
 	if err != nil {
 		return err
 	}
-	ui.Successf(out, "☕ Restored %s from %s", target, b.Path)
+	ui.Successf(out, "☕ Restored %s from %s", target, paths.DisplayHome(b.Path))
 	if lock, err := state.LoadLock(stateDir); err == nil && ownsPath(lock.OwnedFiles, b.Target) {
 		ui.Warnf(errOut, "PourOver manages %s: the next apply backs it up and writes the config version again. Update the config source (or pourover files unmanage) to keep this one.", target)
 	}
@@ -268,8 +268,12 @@ func parseAge(s string) (time.Duration, error) {
 			return time.Duration(v * float64(unit)), nil
 		}
 	}
-	if strings.HasPrefix(s, "-") {
-		return 0, fmt.Errorf("invalid duration %q: must not be negative", s)
+	if rest, ok := strings.CutPrefix(s, "-"); ok {
+		// Only a real number is "negative"; "-Inf", "-x", "-" are not numbers.
+		if durationSyntax.MatchString(rest) || rest == "0" {
+			return 0, fmt.Errorf("invalid duration %q: must not be negative", s)
+		}
+		return 0, fmt.Errorf("invalid duration %q (use e.g. 90d, 2w, 12h)", s)
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil {
@@ -291,17 +295,17 @@ func printBackupsPrune(out io.Writer, res engine.FileBackupPruneResult, dryRun b
 		verb = "would remove"
 	}
 	for _, b := range res.Removed {
-		fmt.Fprintf(out, "%s %s (%s, %s)\n", verb, b.Path, paths.DisplayHome(b.Target), b.CreatedAt.Local().Format("2006-01-02 15:04:05"))
+		fmt.Fprintf(out, "%s %s (%s, %s)\n", verb, paths.DisplayHome(b.Path), paths.DisplayHome(b.Target), b.CreatedAt.Local().Format("2006-01-02 15:04:05"))
 	}
 	if len(res.Removed) == 0 {
 		fmt.Fprintln(out, "No backups to remove.")
 		return
 	}
 	if dryRun {
-		fmt.Fprintf(out, "Would remove %d backup(s), %s.\n", len(res.Removed), humanBytes(res.Bytes))
+		fmt.Fprintf(out, "Would remove %s, %s.\n", plural(len(res.Removed), "backup", "backups"), humanBytes(res.Bytes))
 		return
 	}
-	fmt.Fprintf(out, "Removed %d backup(s), %s.\n", len(res.Removed), humanBytes(res.Bytes))
+	fmt.Fprintf(out, "Removed %s, %s.\n", plural(len(res.Removed), "backup", "backups"), humanBytes(res.Bytes))
 }
 
 // humanBytes formats n like "512 B", "1.2 KB", "3.4 MB".

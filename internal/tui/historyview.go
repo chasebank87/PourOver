@@ -209,6 +209,20 @@ func (m HistoryModel) startRollback() (tea.Model, tea.Cmd) {
 	m.err = ""
 	rm := NewRollbackRunModel(m.configPath, g.ID, m.home)
 	rm.width, rm.height = m.width, m.height
+	// Declining the review returns to this Generations tab (reloaded: the
+	// rollback run held the lock but changed nothing).
+	back := m
+	rm.onDeclined = func(width, height int) (tea.Model, tea.Cmd) {
+		h := back
+		if width > 0 || height > 0 {
+			h.width, h.height = width, height
+		}
+		h.tab = historyTabGenerations
+		h.detail = false
+		h.err = ""
+		h.loading = true
+		return h, h.Init()
+	}
 	return rm, rm.Init()
 }
 
@@ -317,8 +331,9 @@ func (m HistoryModel) renderGenerations(rows int) string {
 	}
 	lines := make([]string, len(m.gens))
 	for i, g := range m.gens {
-		text := fmt.Sprintf("%s %s  %s — %d formulae, %d casks, %d taps, %d mas, %d files",
-			generationMark(g), g.ID, g.CreatedAt, g.Formulae, g.Casks, g.Taps, g.Mas, g.Files)
+		text := fmt.Sprintf("%s %s  %s — %s, %s, %s, %d mas, %s",
+			generationMark(g), g.ID, g.CreatedAt, plural(g.Formulae, "formula", "formulae"),
+			plural(g.Casks, "cask", "casks"), plural(g.Taps, "tap", "taps"), g.Mas, plural(g.Files, "file", "files"))
 		if g.Current {
 			text += " (current)"
 		}
@@ -371,7 +386,7 @@ func formatHistorySummary(e state.HistoryEntry) string {
 	if !e.Success {
 		status = "FAIL"
 	}
-	line := fmt.Sprintf("[%s] %s  %-8s %d action(s)", status, e.Timestamp, historyKind(e), e.ActionCount)
+	line := fmt.Sprintf("[%s] %s  %-8s %s", status, e.Timestamp, historyKind(e), plural(e.ActionCount, "action", "actions"))
 	if e.GenerationID != "" {
 		line += "  gen " + e.GenerationID
 	}

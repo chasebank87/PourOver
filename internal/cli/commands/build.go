@@ -54,7 +54,7 @@ func runBuild(cmd *cobra.Command) error {
 		return err
 	}
 	out := cmd.OutOrStdout()
-	ui.Successf(out, "☕ Built generation %s (%d files)", res.Manifest.ID, len(res.Manifest.Files))
-	ui.Mutedf(out, "  %s", res.Dir)
+	ui.Successf(out, "☕ Built generation %s (%s)", res.Manifest.ID, plural(len(res.Manifest.Files), "file", "files"))
+	ui.Mutedf(out, "  %s", paths.DisplayHome(res.Dir))
 	return nil
 }

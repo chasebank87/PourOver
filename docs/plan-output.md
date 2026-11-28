@@ -118,7 +118,7 @@ Plan: 1 to add, 0 to change, 0 to remove.
 When nothing else is pending:
 
 ```
-No changes. (1 removal(s) held back: run with --prune to remove)
+No changes. (1 removal held back: run with --prune to remove)
 Held back (not removed; run with --prune to remove):
   remove formula wget
 ```
@@ -129,7 +129,7 @@ The opt-in is `--prune` on `apply`, `upgrade` or `rollback`, or a yes to the pro
 
 ### Diffs (`--diff`)
 
-`plan --diff`, `apply --dry-run --diff` and `rollback --dry-run --diff` print a unified diff for every file write action (`link_*`, `managed_copy`, `template_write`) after the action list, live file first, new content second. The `---` line is the file on disk now, labeled `(live)`; the `+++` line is what apply would write, labeled `(pourover)`. Paths under `$HOME` are shown as `~/…`. A missing target diffs against `/dev/null`. Templates diff the rendered output. For a rollback, the new content is the file stored in that generation. Colors are used on a terminal unless `NO_COLOR` is set.
+`plan --diff`, `apply --dry-run --diff` and `rollback --dry-run --diff` print a unified diff for every file write action (`link_*`, `managed_copy`, `template_write`) after the action list, live file first, new content second. The `---` line is the file on disk now, labeled `(live)`; the `+++` line is what apply would write, labeled `(pourover)`. Paths under `$HOME` are shown as `~/…`. A missing target diffs against `/dev/null`. Templates diff the rendered output. For a rollback, the new content is the file stored in that generation; the current config source is never used in its place. Colors are used on a terminal unless `NO_COLOR` is set.
 
 ```
 --- ~/.zshrc (live)
@@ -149,6 +149,7 @@ Some actions get a note in place of hunks:
 | `(not a regular file; diff skipped)` | The target is a FIFO, socket or device; it is never read |
 | `(content unchanged)` | The bytes already match |
 | `(new content unavailable; diff skipped)` | The new content could not be read (or its source is not a regular file) |
+| `(frozen content unavailable; diff skipped)` | Rollback only: the file content stored in the generation is missing, unreadable, not a regular file or too large |
 
 With `--json`, each file write action carries the same text in `diff` (same `~/…` labels); `name` keeps the absolute path. The `--diff` flag never changes the plan's actions.
 

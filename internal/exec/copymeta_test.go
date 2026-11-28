@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,5 +100,77 @@ func TestBackupCopy_PreservesMtime(t *testing.T) {
 	info, err := os.Lstat(dest)
 	if err != nil || !info.ModTime().Equal(mtime) || info.Mode().Perm() != 0o600 {
 		t.Fatalf("backup = %v (%v), want mtime %v mode 0600", info, err, mtime)
+	}
+}
+
+func TestCopyTree_RecreatesFIFOWithMode(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	if err := os.Mkdir(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(src, "pipe")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	if err := os.Chmod(fifo, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	mtime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(fifo, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := CopyTreeSupported(src); err != nil {
+		t.Fatalf("CopyTreeSupported(fifo dir) = %v", err)
+	}
+	dst := filepath.Join(root, "dst")
+	if err := CopyTree(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(filepath.Join(dst, "pipe"))
+	if err != nil || info.Mode().Type() != os.ModeNamedPipe || info.Mode().Perm() != 0o640 || !info.ModTime().Equal(mtime) {
+		t.Fatalf("copied fifo = %v (%v)", info, err)
+	}
+}
+
+func TestCopyTreeSupported_RejectsSocket(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir) // bind by a short relative name (sun_path is small)
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Skipf("socket: %v", err)
+	}
+	defer unix.Close(fd)
+	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: "sock"}); err != nil {
+		t.Skipf("bind: %v", err)
+	}
+	err = CopyTreeSupported(dir)
+	if err == nil || !strings.Contains(err.Error(), filepath.Join(dir, "sock")) || !strings.Contains(err.Error(), "unsupported file type") {
+		t.Fatalf("CopyTreeSupported(socket dir) = %v", err)
+	}
+	if err := CopyTree(filepath.Join(dir, "sock"), filepath.Join(dir, "copy")); err == nil {
+		t.Fatal("CopyTree copied a socket")
+	}
+}
+
+func TestSameXattrs(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	writeFileMode(t, a, "x", 0o644)
+	writeFileMode(t, b, "x", 0o644)
+	if !SameXattrs(a, b) {
+		t.Fatal("no xattrs: want same")
+	}
+	setTestXattr(t, a, "user.pourover.test", "1")
+	if SameXattrs(a, b) {
+		t.Fatal("xattr only on a: want different")
+	}
+	setTestXattr(t, b, "user.pourover.test", "2")
+	if SameXattrs(a, b) {
+		t.Fatal("different values: want different")
+	}
+	setTestXattr(t, b, "user.pourover.test", "1")
+	if !SameXattrs(a, b) {
+		t.Fatal("same xattrs: want same")
 	}
 }

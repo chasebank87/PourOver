@@ -44,8 +44,18 @@ func TestDoctorReport_SummaryCountsWarnings(t *testing.T) {
 	if got := r.Summary(); got != "All checks passed." {
 		t.Fatalf("got %q", got)
 	}
-	r.Checks = append(r.Checks, DoctorCheck{Name: "b", OK: true, Warn: true}, DoctorCheck{Name: "c", OK: true, Warn: true})
-	if got := r.Summary(); got != "All checks passed (2 warning(s))." {
+	r.Checks = append(r.Checks, DoctorCheck{Name: "b", OK: true, Warn: true})
+	if got := r.Summary(); got != "All checks passed (1 warning)." {
 		t.Fatalf("got %q", got)
+	}
+	r.Checks = append(r.Checks, DoctorCheck{Name: "c", OK: true, Warn: true})
+	if got := r.Summary(); got != "All checks passed (2 warnings)." {
+		t.Fatalf("got %q", got)
+	}
+	if got := countNoun(1, "unknown key", "unknown keys"); got != "1 unknown key" {
+		t.Fatalf("countNoun(1) = %q", got)
+	}
+	if got := countNoun(3, "app", "apps"); got != "3 apps" {
+		t.Fatalf("countNoun(3) = %q", got)
 	}
 }

@@ -16,53 +16,62 @@ func WriteSummary(w io.Writer, sum Summary, fancy bool) {
 	}
 
 	if sum.Taps > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Added %d tap(s).", sum.Taps))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Added %s.", plural(sum.Taps, "tap", "taps")))
 	}
 	if sum.AutoUpdate > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Updated brew autoupdate (%d action(s)).", sum.AutoUpdate))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Updated brew autoupdate (%s).", plural(sum.AutoUpdate, "action", "actions")))
 	}
 	if sum.Formulae > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Installed %d formula(s).", sum.Formulae))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Installed %s.", plural(sum.Formulae, "formula", "formulae")))
 	}
 	if sum.Casks > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Installed %d cask(s).", sum.Casks))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Installed %s.", plural(sum.Casks, "cask", "casks")))
 	}
 	if sum.Mas > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Installed %d Mac App Store app(s).", sum.Mas))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Installed %s.", plural(sum.Mas, "Mac App Store app", "Mac App Store apps")))
 	}
 	if sum.PAM > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Updated sudo PAM config (%d action(s)).", sum.PAM))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Updated sudo PAM config (%s).", plural(sum.PAM, "action", "actions")))
 	}
 	if sum.Upgraded > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Upgraded %d package(s).", sum.Upgraded))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Upgraded %s.", plural(sum.Upgraded, "package", "packages")))
 	}
 	if sum.Removed > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Removed %d package(s).", sum.Removed))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Removed %s.", plural(sum.Removed, "package", "packages")))
 	}
 	if sum.Defaults > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Updated %d macOS default(s).", sum.Defaults))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Updated %s.", plural(sum.Defaults, "macOS default", "macOS defaults")))
 	}
 	if sum.Linked > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Updated %d file(s).", sum.Linked))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Updated %s.", plural(sum.Linked, "file", "files")))
 	}
 	if sum.Managed > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Copied %d managed file(s).", sum.Managed))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Copied %s.", plural(sum.Managed, "managed file", "managed files")))
 	}
 	if sum.Templates > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Wrote %d template file(s).", sum.Templates))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Wrote %s.", plural(sum.Templates, "template file", "template files")))
 	}
 	if sum.Unlinked > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Unlinked %d file(s).", sum.Unlinked))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Unlinked %s.", plural(sum.Unlinked, "file", "files")))
 	}
 	if sum.Pruned > 0 {
-		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Pruned %d owned file(s).", sum.Pruned))
+		writeSummaryLine(w, fancy, kindOK, fmt.Sprintf("Pruned %s.", plural(sum.Pruned, "owned file", "owned files")))
 	}
 	if sum.Skipped > 0 {
-		writeSummaryLine(w, fancy, kindWarn, fmt.Sprintf("Skipped %d unsupported action(s).", sum.Skipped))
+		writeSummaryLine(w, fancy, kindWarn, fmt.Sprintf("Skipped %s.", plural(sum.Skipped, "unsupported action", "unsupported actions")))
 	}
 	if sum.Failures > 0 {
-		writeSummaryLine(w, fancy, kindFail, fmt.Sprintf("%d action(s) failed.", sum.Failures))
+		writeSummaryLine(w, fancy, kindFail, fmt.Sprintf("%s failed.", plural(sum.Failures, "action", "actions")))
 	}
+}
+
+// plural formats a count with the matching noun form, e.g. "1 file" or
+// "2 files".
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
 }
 
 type summaryKind int

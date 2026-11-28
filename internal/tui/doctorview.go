@@ -225,7 +225,7 @@ func (m DoctorModel) offerFix() (tea.Model, tea.Cmd) {
 		m.tip = ""
 		m.pendingFix = "state"
 		m.confirm = ConfirmModel{
-			Prompt: fmt.Sprintf("Create state directory at %s?", m.stateDir),
+			Prompt: fmt.Sprintf("Create state directory at %s?", paths.DisplayHome(m.stateDir)),
 			Active: true,
 		}
 		return m, nil
@@ -233,7 +233,7 @@ func (m DoctorModel) offerFix() (tea.Model, tea.Cmd) {
 		m.tip = ""
 		m.pendingFix = "config"
 		m.confirm = ConfirmModel{
-			Prompt: fmt.Sprintf("Initialize config in %s? (force=false)", filepath.Dir(m.configPath)),
+			Prompt: fmt.Sprintf("Initialize config in %s? (force=false)", paths.DisplayHome(filepath.Dir(m.configPath))),
 			Active: true,
 		}
 		return m, nil
@@ -271,7 +271,7 @@ func (m DoctorModel) header() string {
 	var b strings.Builder
 	b.WriteString(styleTitle.Render("PourOver"))
 	b.WriteString("\n\n")
-	b.WriteString(styleMuted.Render("config: " + m.configPath))
+	b.WriteString(styleMuted.Render("config: " + paths.DisplayHome(m.configPath)))
 	b.WriteString("\n")
 	b.WriteString(styleSummary.Render("Doctor"))
 	b.WriteString("\n\n")
@@ -287,7 +287,7 @@ func (m DoctorModel) bodyLines() []string {
 	case m.fixing:
 		return []string{styleMuted.Render("applying fix…")}
 	case m.err != "":
-		return []string{styleFail.Render("error: " + m.err)}
+		return []string{styleFail.Render("error: " + tildeHome(m.err))}
 	case len(m.report.Checks) == 0:
 		return []string{styleMuted.Render("no checks")}
 	}
@@ -303,7 +303,7 @@ func (m DoctorModel) bodyLines() []string {
 		} else if c.Warn {
 			status = styleWarning.Render("[WARN]")
 		}
-		detail := fmt.Sprintf("%s: %s", c.Name, c.Detail)
+		detail := fmt.Sprintf("%s: %s", c.Name, tildeHome(c.Detail))
 		if i == m.cursor {
 			detail = styleSelected.Render(detail)
 		}

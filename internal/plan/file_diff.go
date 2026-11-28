@@ -68,8 +68,8 @@ func BuildGenerationFilePlanWithHashes(statuses []generation.FileStatus, replace
 				continue
 			}
 			return Plan{}, fmt.Errorf(
-				"target %q exists and is not a replaceable file (source %q)",
-				st.Entry.Target, st.Entry.Source,
+				"target %s exists and is not a replaceable file (source %s) (set policy.file_replace = \"backup\" to move it aside)",
+				displayPath(st.Entry.Target), displayPath(st.Entry.Source),
 			)
 		default:
 			return Plan{}, fmt.Errorf("unknown generation file status %q for target %q", st.Kind, st.Entry.Target)

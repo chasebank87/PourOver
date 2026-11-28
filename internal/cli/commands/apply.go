@@ -41,7 +41,7 @@ records what completed, and exits 130.`,
 	cmd.Flags().BoolVar(&flags.dryRun, "dry-run", false, "preview changes without modifying the system (same as plan)")
 	cmd.Flags().BoolVar(&flags.autoYes, "yes", false, "skip confirmation prompts (for CI / non-interactive use)")
 	cmd.Flags().BoolVarP(&flags.quiet, "quiet", "q", false, "suppress per-action progress output")
-	cmd.Flags().BoolVar(&flags.prune, "prune", false, "also remove installed packages/taps/apps that config does not declare (saved; a no is also saved until the held-back list changes)")
+	cmd.Flags().BoolVar(&flags.prune, "prune", false, "also remove installed packages/taps/apps that config does not declare: removes held-back undeclared packages and saves the opt-in")
 	cmd.Flags().BoolVar(&flags.diff, "diff", false, "with --dry-run, show unified diffs of file and template changes")
 	return markJSON(cmd)
 }

@@ -18,11 +18,12 @@ import (
 // Retention limits, applied automatically after every successful apply (see
 // ApplyRetention). Keep every retention number here.
 const (
-	// RetainGenerations is how many activated generations apply keeps
-	// besides the current one (see generation.Prune).
+	// RetainGenerations is how many distinct activated generations (most
+	// recently activated) apply keeps besides the current one (see
+	// PruneGenerations).
 	RetainGenerations = generation.DefaultKeep
 	// RetainUnactivatedGenerations is how many never-activated generations
-	// (build-only, failed or declined applies) apply keeps.
+	// (build-only, failed or declined applies) apply and build keep.
 	RetainUnactivatedGenerations = generation.DefaultKeepUnactivated
 	// RetainSnapshots is how many local state snapshots are kept.
 	RetainSnapshots = 20
@@ -35,6 +36,26 @@ const (
 	// are always kept.
 	RetainFileBackupsPerTarget = 1
 )
+
+// PruneGenerations deletes old generations (see generation.Prune): it keeps
+// the current generation, the RetainGenerations most recently activated
+// distinct generations and the RetainUnactivatedGenerations newest
+// never-activated ones. When the activated set cannot be read (history or
+// activations.json unreadable) it deletes nothing and returns an error, so a
+// rollback target is never pruned as "never activated". Callers hold the
+// run lock.
+func PruneGenerations(stateDir string) error {
+	activated, order, err := pruneActivations(stateDir)
+	if err != nil {
+		return fmt.Errorf("skipped: cannot tell which generations were activated: %w", err)
+	}
+	return generation.Prune(stateDir, generation.PruneOptions{
+		Activated:       activated,
+		ActivationOrder: order,
+		KeepActivated:   RetainGenerations,
+		KeepUnactivated: RetainUnactivatedGenerations,
+	})
+}
 
 // RetentionResult reports what ApplyRetention removed.
 type RetentionResult struct {

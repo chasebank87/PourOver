@@ -179,7 +179,7 @@ func formatFileRestoreResult(r engine.FileRestoreResult) string {
 	case r.Unchanged:
 		return target + " already matches that backup; nothing changed."
 	case r.LiveBackup != "":
-		return fmt.Sprintf("Restored %s (previous version backed up to %s)", target, r.LiveBackup)
+		return fmt.Sprintf("Restored %s (previous version backed up to %s)", target, paths.DisplayHome(r.LiveBackup))
 	default:
 		return "Restored " + target
 	}
@@ -359,9 +359,9 @@ func (m BackupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.err = ""
-		m.status = fmt.Sprintf("Restored from %s into %s", msg.result.SnapshotPath, msg.result.StateDir)
+		m.status = fmt.Sprintf("Restored from %s into %s", paths.DisplayHome(msg.result.SnapshotPath), paths.DisplayHome(msg.result.StateDir))
 		if msg.result.Warning != "" {
-			m.status += "\n" + msg.result.Warning
+			m.status += "\n" + tildeHome(msg.result.Warning)
 		}
 		return m, nil
 
@@ -482,10 +482,10 @@ func (m BackupModel) activate() (tea.Model, tea.Cmd) {
 func formatBackupResult(r engine.BackupResult) string {
 	var b strings.Builder
 	b.WriteString("Snapshot: ")
-	b.WriteString(r.LocalSnapshot)
+	b.WriteString(paths.DisplayHome(r.LocalSnapshot))
 	if r.MirroredTo != "" {
 		b.WriteString("\nMirrored to: ")
-		b.WriteString(r.MirroredTo)
+		b.WriteString(paths.DisplayHome(r.MirroredTo))
 	} else if r.ICloudEnabled {
 		b.WriteString("\nMirrored to: skipped (path unavailable)")
 	}
@@ -497,7 +497,7 @@ func (m BackupModel) header() string {
 	b.WriteString(styleTitle.Render("PourOver"))
 	b.WriteString("\n\n")
 	if m.stateDir != "" {
-		b.WriteString(styleMuted.Render("state: " + m.stateDir))
+		b.WriteString(styleMuted.Render("state: " + paths.DisplayHome(m.stateDir)))
 		b.WriteString("\n")
 	}
 	b.WriteString(styleSummary.Render("Backup / Restore"))
@@ -516,7 +516,7 @@ func (m BackupModel) footerBlock() string {
 	}
 	if m.err != "" && !m.confirm.Active && !m.busy {
 		b.WriteString("\n")
-		b.WriteString(styleFail.Render("error: " + m.err))
+		b.WriteString(styleFail.Render("error: " + tildeHome(m.err)))
 		b.WriteString("\n")
 	}
 	b.WriteString("\n")
@@ -570,7 +570,7 @@ func (m BackupModel) renderTabs() string {
 func (m BackupModel) renderFilesTab() string {
 	switch {
 	case m.filesErr != "":
-		return styleFail.Render("error: "+m.filesErr) + "\n"
+		return styleFail.Render("error: "+tildeHome(m.filesErr)) + "\n"
 	case len(m.files) == 0:
 		return styleMuted.Render("no file backups (apply backs up files before replacing them)") + "\n"
 	}

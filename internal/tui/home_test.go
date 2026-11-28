@@ -124,7 +124,7 @@ func TestHomeUpdate_RRefreshesAndDropsStaleSummary(t *testing.T) {
 		warnings: []string{"policy.uninstal_mode: unknown key (did you mean uninstall_mode?)"}})
 	hm = next.(HomeModel)
 	view := hm.View()
-	if !strings.Contains(view, "in sync") || !strings.Contains(view, "config warnings: 1") || !strings.Contains(view, "uninstal_mode") {
+	if !strings.Contains(view, "in sync") || !strings.Contains(view, "1 config warning:") || !strings.Contains(view, "uninstal_mode") {
 		t.Fatalf("View() = %q, want summary and warnings", view)
 	}
 }

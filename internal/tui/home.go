@@ -200,7 +200,7 @@ func loadDriftLine(configPath string) (string, []string) {
 // formatDriftLine renders the drift strip for n planned actions and held
 // removals held back by the removal guard.
 func formatDriftLine(n, heldBack int) string {
-	line := fmt.Sprintf("drift: %d action(s)", n)
+	line := "drift: " + plural(n, "action", "actions")
 	if n == 0 {
 		line = "drift: in sync (0 actions)"
 	}
@@ -208,7 +208,7 @@ func formatDriftLine(n, heldBack int) string {
 		if n == 0 {
 			line = "drift: in sync"
 		}
-		line += fmt.Sprintf(" · %d removal(s) held back (use CLI apply --prune)", heldBack)
+		line += fmt.Sprintf(" · %s held back (use CLI apply --prune)", plural(heldBack, "removal", "removals"))
 	}
 	return line
 }
@@ -227,7 +227,7 @@ func loadDoctorLine(configPath string) string {
 	if fail == 0 {
 		return fmt.Sprintf("doctor: ok (%d checks)", len(report.Checks))
 	}
-	return fmt.Sprintf("doctor: %d issue(s)", fail)
+	return "doctor: " + plural(fail, "issue", "issues")
 }
 
 // lookPath is exec.LookPath; tests may replace it.
@@ -446,7 +446,7 @@ func renderHomeWarnings(warnings []string) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString(styleWarning.Render(fmt.Sprintf("config warnings: %d", len(warnings))))
+	b.WriteString(styleWarning.Render(plural(len(warnings), "config warning:", "config warnings:")))
 	b.WriteString("\n")
 	for i, w := range warnings {
 		if i == maxHomeWarnings {
@@ -475,7 +475,7 @@ func renderHomeStatus(line string) string {
 		return styleWarning.Render(line)
 	case strings.Contains(line, "in sync"), strings.Contains(line, "doctor: ok"):
 		return styleSuccess.Render(line)
-	case strings.Contains(line, "action(s)"), strings.Contains(line, "issue"):
+	case strings.HasPrefix(line, "drift: ") && (strings.HasSuffix(line, " action") || strings.HasSuffix(line, " actions")), strings.Contains(line, "issue"):
 		return styleWarning.Render(line)
 	case line == driftLoading, line == doctorLoading, strings.HasSuffix(line, "not checked"):
 		return styleMuted.Render(line)

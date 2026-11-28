@@ -172,7 +172,7 @@ func TestApplyFlow_OptInIncludesHeldBackRemovesAndSavesIt(t *testing.T) {
 	next, _ := rm.Update(keyRune('p'))
 	rm = next.(RunModel)
 	view := rm.View()
-	for _, want := range []string{"Review — 3 action(s)", "1 to remove.", "remove formula wget", "p hold removals back", "saves the opt-in"} {
+	for _, want := range []string{"Review — 3 actions", "1 to remove.", "remove formula wget", "p hold removals back", "saves the opt-in"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("opted-in view missing %q:\n%s", want, view)
 		}
@@ -182,7 +182,7 @@ func TestApplyFlow_OptInIncludesHeldBackRemovesAndSavesIt(t *testing.T) {
 	}
 	// p again restores the held-back view; p once more opts in.
 	next, _ = rm.Update(keyRune('p'))
-	if back := next.(RunModel); back.review.optIn || !strings.Contains(back.View(), "Held back (1;") || !strings.Contains(back.View(), "Review — 2 action(s)") {
+	if back := next.(RunModel); back.review.optIn || !strings.Contains(back.View(), "Held back (1;") || !strings.Contains(back.View(), "Review — 2 actions") {
 		t.Fatalf("second p should hold the removes back again:\n%s", back.View())
 	}
 	next, _ = next.(RunModel).Update(keyRune('p'))
@@ -220,10 +220,9 @@ func TestApplyFlow_WithoutOptInKeepsRemovesHeldBack(t *testing.T) {
 	}
 }
 
-func TestRunReview_PNotOfferedOnFirstApplyOrDeclinedSet(t *testing.T) {
+func TestRunReview_PNotOfferedOnFirstApply(t *testing.T) {
 	for _, res := range []engine.PlanResult{
 		func() engine.PlanResult { r := reviewPlan(); r.FirstApply = true; return r }(),
-		func() engine.PlanResult { r := reviewPlan(); r.RemovalsDeclined = true; return r }(),
 	} {
 		m := NewRunModel(RunApply, "/tmp/pourover.lua", newTestHome())
 		next, _ := m.Update(applyReviewMsg{res: res})
@@ -412,7 +411,7 @@ func TestDoctorView_SummaryCountsWarnings(t *testing.T) {
 		{Name: "brew", OK: true, Detail: "available"},
 		{Name: "pourover", OK: true, Warn: true, Detail: "not on PATH"},
 	}}}
-	if view := m.View(); !strings.Contains(view, "All checks passed (1 warning(s)).") {
+	if view := m.View(); !strings.Contains(view, "All checks passed (1 warning).") {
 		t.Fatalf("view = %q, want the warning count in the summary", view)
 	}
 }

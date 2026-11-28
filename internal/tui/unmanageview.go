@@ -105,7 +105,7 @@ func (m UnmanageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			fmt.Fprintf(&b, "unmanaged %s\n", l.Target)
 		}
 		if n := len(msg.result.ClearedOwned); n > 0 {
-			fmt.Fprintf(&b, "cleared %d owned path(s)\n", n)
+			fmt.Fprintf(&b, "cleared %s\n", plural(n, "owned path", "owned paths"))
 		}
 		m.status = strings.TrimRight(b.String(), "\n")
 		m.err = ""

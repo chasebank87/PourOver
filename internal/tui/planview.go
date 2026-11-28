@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
 	"strings"
 
@@ -192,7 +191,7 @@ func (m PlanModel) header() string {
 	b.WriteString(styleMuted.Render("config: " + m.configPath))
 	b.WriteString("\n")
 	n := len(m.plan.Actions)
-	header := fmt.Sprintf("Plan — %d action(s)", n)
+	header := "Plan — " + plural(n, "action", "actions")
 	if m.showDiff {
 		header += " · file diffs"
 	}

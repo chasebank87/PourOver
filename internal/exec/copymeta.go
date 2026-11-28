@@ -2,19 +2,52 @@ package exec
 
 import (
 	"bytes"
+	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 
 	"golang.org/x/sys/unix"
 )
 
 // CopyTree copies src to dst (which must not exist) the way backups are
-// made: regular files byte for byte, directories recursively, symlinks
-// recreated (not followed), each with its exact mode (permission, setuid,
-// setgid and sticky bits), modification time and extended attributes.
-// Extended attributes that cannot be copied (for example when dst's
-// filesystem does not support them) are skipped, not reported.
+// made: regular files byte for byte, directories recursively, symlinks and
+// FIFOs recreated (not followed or read), each with its exact mode
+// (permission, setuid, setgid and sticky bits), modification time and
+// extended attributes. Extended attributes that cannot be copied (for
+// example when dst's filesystem does not support them) are skipped, not
+// reported. Sockets and devices are an error (see CopyTreeSupported).
 func CopyTree(src, dst string) error {
 	return copyTree(src, dst)
+}
+
+// CopyTreeSupported reports, without copying anything, whether CopyTree can
+// copy src: nil when every entry in it is a regular file, directory, symlink
+// or FIFO, otherwise an error naming the first entry that is not (a socket
+// or device). A backup that fails this check cannot be restored by
+// pourover backups restore.
+func CopyTreeSupported(src string) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !copyableType(info.Mode()) {
+			return unsupportedTypeError(p, info)
+		}
+		return nil
+	})
+}
+
+func copyableType(m os.FileMode) bool {
+	return m.IsRegular() || m.IsDir() || m&(os.ModeSymlink|os.ModeNamedPipe) != 0
+}
+
+func unsupportedTypeError(p string, info os.FileInfo) error {
+	return fmt.Errorf("%s: unsupported file type %s (only regular files, directories, symlinks and FIFOs can be copied)", p, info.Mode().Type())
 }
 
 // exactMode is the part of an os.FileMode that os.Chmod can set.
@@ -54,6 +87,62 @@ func copyXattrs(src, dst string) {
 		}
 		_ = unix.Lsetxattr(dst, attr, val, 0)
 	}
+}
+
+// ignoredXattrs are set by the system, not by the file's owner, so they
+// cannot be restored and are left out of SameXattrs.
+var ignoredXattrs = map[string]bool{"com.apple.provenance": true}
+
+// SameXattrs reports whether a and b (not followed when symlinks) carry the
+// same extended attributes with the same values. Attributes that cannot be
+// listed or read count as absent, as in CopyTree.
+func SameXattrs(a, b string) bool {
+	xa, xb := readXattrs(a), readXattrs(b)
+	if len(xa) != len(xb) {
+		return false
+	}
+	for name, va := range xa {
+		vb, ok := xb[name]
+		if !ok || !bytes.Equal(va, vb) {
+			return false
+		}
+	}
+	return true
+}
+
+// readXattrs returns p's extended attributes (best effort, see copyXattrs),
+// leaving out ignoredXattrs.
+func readXattrs(p string) map[string][]byte {
+	out := map[string][]byte{}
+	size, err := unix.Llistxattr(p, nil)
+	if err != nil || size <= 0 {
+		return out
+	}
+	buf := make([]byte, size)
+	size, err = unix.Llistxattr(p, buf)
+	if err != nil || size <= 0 {
+		return out
+	}
+	for _, name := range bytes.Split(buf[:size], []byte{0}) {
+		attr := string(name)
+		if attr == "" || ignoredXattrs[attr] {
+			continue
+		}
+		n, err := unix.Lgetxattr(p, attr, nil)
+		if err != nil || n < 0 {
+			continue
+		}
+		val := make([]byte, n)
+		if n > 0 {
+			n, err = unix.Lgetxattr(p, attr, val)
+			if err != nil || n < 0 {
+				continue
+			}
+			val = val[:n]
+		}
+		out[attr] = val
+	}
+	return out
 }
 
 // copyTimes sets dst's access and modification times to src's without

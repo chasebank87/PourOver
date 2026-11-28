@@ -185,7 +185,7 @@ func TestRunReview_ViewShowsSummaryNotesAndDiffToggle(t *testing.T) {
 		"Plan: 1 to add, 1 to change, 0 to remove.",
 		"install formula ripgrep",
 		"local edits will be backed up",
-		"1 removal(s) held back",
+		"1 removal held back",
 		"Apply these changes?",
 		"d diff",
 	} {
@@ -224,14 +224,19 @@ func TestRunReview_QuitDeclines(t *testing.T) {
 	m := NewRunModel(RunApply, "/tmp/pourover.lua", newTestHome())
 	next, _ := m.Update(applyReviewMsg{res: reviewPlan()})
 	next, cmd := next.(RunModel).Update(tea.KeyMsg{Type: tea.KeyCtrlC})
-	if cmd == nil {
-		t.Fatal("ctrl+c at review should quit")
-	}
-	if _, ok := cmd().(tea.QuitMsg); !ok {
-		t.Fatal("want tea.QuitMsg")
+	// The quit waits for the decline cleanup (runDoneMsg).
+	if cmd != nil {
+		t.Fatal("ctrl+c at review should wait for the decline cleanup before quitting")
 	}
 	if ans := <-next.(RunModel).approve; ans.yes {
 		t.Fatal("quit must answer no")
+	}
+	_, cmd = next.(RunModel).Update(runDoneMsg{})
+	if cmd == nil {
+		t.Fatal("runDoneMsg after quit at review should quit")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatal("want tea.QuitMsg")
 	}
 }
 
@@ -274,7 +279,7 @@ func TestPlanView_HeldBackOnly(t *testing.T) {
 		notes:    planNoteLines(nil, []plan.Action{{Type: plan.ActionFormulaRemove, Name: "wget"}}),
 	})
 	view := next.(PlanModel).View()
-	if !strings.Contains(view, "No changes. (1 removal(s) held back") || !strings.Contains(view, "remove formula wget") {
+	if !strings.Contains(view, "No changes. (1 removal held back") || !strings.Contains(view, "remove formula wget") {
 		t.Fatalf("view = %q", view)
 	}
 	if strings.Contains(view, "Plan: ") {
@@ -316,9 +321,10 @@ func TestFormatDriftLine(t *testing.T) {
 		want    string
 	}{
 		{0, 0, "drift: in sync (0 actions)"},
-		{0, 3, "drift: in sync · 3 removal(s) held back (use CLI apply --prune)"},
-		{2, 0, "drift: 2 action(s)"},
-		{2, 1, "drift: 2 action(s) · 1 removal(s) held back (use CLI apply --prune)"},
+		{0, 3, "drift: in sync · 3 removals held back (use CLI apply --prune)"},
+		{2, 0, "drift: 2 actions"},
+		{2, 1, "drift: 2 actions · 1 removal held back (use CLI apply --prune)"},
+		{1, 0, "drift: 1 action"},
 	}
 	for _, tc := range cases {
 		if got := formatDriftLine(tc.n, tc.held); got != tc.want {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/generation"
+	tmpl "github.com/chasebank87/PourOver/internal/template"
 )
 
 func TestUnifiedDiff_Golden(t *testing.T) {
@@ -147,6 +148,9 @@ func TestLineEdits_FallbackBeyondLimit(t *testing.T) {
 }
 
 func TestFileDiffs(t *testing.T) {
+	// Own HOME so targets under TMPDIR are not abbreviated to ~ in labels
+	// (TMPDIR can sit inside the real home).
+	t.Setenv("HOME", t.TempDir())
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
 	configDir := filepath.Join(root, "cfg")
@@ -182,7 +186,6 @@ func TestFileDiffs(t *testing.T) {
 		{Type: ActionFormulaInstall, Name: "git"},
 		{Type: ActionLinkUpdate, Name: update, Value: blob("export A=2\n")},
 		{Type: ActionManagedCopy, Name: created, Value: blob("new\n")},
-		{Type: ActionTemplateWrite, Name: tmplTarget, Source: "t.tmpl"},
 		{Type: ActionLinkUpdate, Name: binTarget, Value: blob("text\n")},
 		{Type: ActionLinkUpdate, Name: bigTarget, Value: blob("small\n")},
 		{Type: ActionLinkUpdate, Name: same, Value: blob("same\n"), ModeOnly: true, Kind: "0600"},
@@ -190,8 +193,8 @@ func TestFileDiffs(t *testing.T) {
 		{Type: ActionFileUnlink, Name: same},
 	}}
 	diffs := FileDiffs(p, FileDiffOptions{StateDir: stateDir, GenerationID: "g1", ConfigDir: configDir, MaxBytes: 100})
-	if len(diffs) != 7 {
-		t.Fatalf("diffs = %d, want 7 file write diffs: %+v", len(diffs), diffs)
+	if len(diffs) != 6 {
+		t.Fatalf("diffs = %d, want 6 file write diffs: %+v", len(diffs), diffs)
 	}
 	want := []struct {
 		note    string
@@ -199,7 +202,6 @@ func TestFileDiffs(t *testing.T) {
 	}{
 		{"", "-export A=1\n+export A=2\n"},
 		{"", "--- /dev/null\n+++ " + created + " (pourover)\n@@ -0,0 +1 @@\n+new\n"},
-		{"", "+home="},
 		{DiffNoteSkipped, DiffNoteSkipped},
 		{DiffNoteSkipped, DiffNoteSkipped},
 		{"(mode only -> 0600; content unchanged)", "mode only"},
@@ -217,9 +219,16 @@ func TestFileDiffs(t *testing.T) {
 	if diffs[0].Target != update || diffs[0].Type != ActionLinkUpdate {
 		t.Fatalf("diff 0 = %+v", diffs[0])
 	}
-	home2, _ := os.UserHomeDir()
-	if !strings.Contains(diffs[2].Diff, "+home="+home2+"\n") {
-		t.Fatalf("template diff not rendered: %q", diffs[2].Diff)
+	// A preview (no generation) renders the template source. Expect the
+	// home the template engine itself resolves: the account home with cgo
+	// os/user, $HOME under -tags osusergo.
+	tctx, err := tmpl.DefaultContext()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tdiffs := FileDiffs(Plan{Actions: []Action{{Type: ActionTemplateWrite, Name: tmplTarget, Source: "t.tmpl"}}}, FileDiffOptions{ConfigDir: configDir})
+	if len(tdiffs) != 1 || tdiffs[0].Note != "" || !strings.Contains(tdiffs[0].Diff, "+home="+tctx.Home+"\n") {
+		t.Fatalf("template diff not rendered: %+v", tdiffs)
 	}
 
 	// Without any content source the diff is skipped, not guessed.
@@ -374,5 +383,66 @@ func TestFileDiffs_OversizedSourceSkipped(t *testing.T) {
 	diffs := FileDiffs(Plan{Actions: []Action{{Type: ActionTemplateWrite, Name: filepath.Join(dir, "out"), Source: "big.tmpl"}}}, FileDiffOptions{ConfigDir: dir, MaxBytes: 50})
 	if len(diffs) != 1 || diffs[0].Note != DiffNoteSkipped {
 		t.Fatalf("oversized source = %+v", diffs)
+	}
+}
+
+func TestFileDiffs_StoredGenerationDoesNotFallBackToConfigSource(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	configDir := filepath.Join(root, "cfg")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The current config source differs from what the generation froze.
+	if err := os.WriteFile(filepath.Join(configDir, "rc"), []byte("current config\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "rc")
+	if err := os.WriteFile(target, []byte("live\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := Plan{Actions: []Action{{Type: ActionLinkUpdate, Name: target, Source: "rc", Value: generation.HashBytes([]byte("frozen\n"))}}}
+
+	// Missing blob for a stored generation (e.g. rollback): no config fallback.
+	diffs := FileDiffs(p, FileDiffOptions{StateDir: stateDir, GenerationID: "g1", ConfigDir: configDir})
+	if len(diffs) != 1 || diffs[0].Note != DiffNoteFrozenUnavailable || strings.Contains(diffs[0].Diff, "current config") {
+		t.Fatalf("missing blob = %+v, want %q", diffs, DiffNoteFrozenUnavailable)
+	}
+	// No generation (preview): the config source is the new content.
+	diffs = FileDiffs(p, FileDiffOptions{StateDir: stateDir, ConfigDir: configDir})
+	if len(diffs) != 1 || !strings.Contains(diffs[0].Diff, "+current config\n") {
+		t.Fatalf("preview = %+v, want config source diff", diffs)
+	}
+	// Blob present: it wins over the config source.
+	blobPath := generation.BlobPath(stateDir, "g1", p.Actions[0].Value)
+	if err := os.MkdirAll(filepath.Dir(blobPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blobPath, []byte("frozen\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diffs = FileDiffs(p, FileDiffOptions{StateDir: stateDir, GenerationID: "g1", ConfigDir: configDir})
+	if len(diffs) != 1 || !strings.Contains(diffs[0].Diff, "+frozen\n") {
+		t.Fatalf("blob = %+v, want frozen diff", diffs)
+	}
+	// Oversized blob: bounded read, skipped.
+	if err := os.WriteFile(blobPath, []byte(strings.Repeat("z\n", 100)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diffs = FileDiffs(p, FileDiffOptions{StateDir: stateDir, GenerationID: "g1", ConfigDir: configDir, MaxBytes: 50})
+	if len(diffs) != 1 || diffs[0].Note != DiffNoteSkipped {
+		t.Fatalf("oversized blob = %+v, want %q", diffs, DiffNoteSkipped)
+	}
+	// FIFO in place of the blob: returns promptly, frozen content unavailable.
+	if err := os.Remove(blobPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(blobPath, 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	diffs = fileDiffsWithin(t, p, FileDiffOptions{StateDir: stateDir, GenerationID: "g1", ConfigDir: configDir})
+	if len(diffs) != 1 || diffs[0].Note != DiffNoteFrozenUnavailable {
+		t.Fatalf("fifo blob = %+v, want %q", diffs, DiffNoteFrozenUnavailable)
 	}
 }

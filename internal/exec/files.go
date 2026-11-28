@@ -307,7 +307,8 @@ func ensureRealDirs(base, rel string) (bool, error) {
 
 // copyTree copies src to dst (which must not exist), preserving the exact
 // mode, modification time and extended attributes of every entry (see
-// finishCopy). Symlinks are recreated, not followed.
+// finishCopy). Symlinks and FIFOs are recreated, not followed or read.
+// Sockets and devices are not supported (see CopyTreeSupported).
 func copyTree(src, dst string) error {
 	info, err := os.Lstat(src)
 	if err != nil {
@@ -340,8 +341,14 @@ func copyTree(src, dst string) error {
 		return finishCopy(src, dst, info)
 	case info.Mode().IsRegular():
 		return copyRegularFile(src, dst, info)
+	case info.Mode()&os.ModeNamedPipe != 0:
+		// A FIFO holds no data: recreate it (mode, times and xattrs follow).
+		if err := syscall.Mkfifo(dst, 0o600); err != nil {
+			return err
+		}
+		return finishCopy(src, dst, info)
 	default:
-		return fmt.Errorf("%s: unsupported file type %s", src, info.Mode().Type())
+		return unsupportedTypeError(src, info)
 	}
 }
 

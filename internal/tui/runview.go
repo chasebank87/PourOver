@@ -16,6 +16,7 @@ import (
 	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/engine"
+	pexec "github.com/chasebank87/PourOver/internal/exec"
 	"github.com/chasebank87/PourOver/internal/generation"
 	"github.com/chasebank87/PourOver/internal/paths"
 	"github.com/chasebank87/PourOver/internal/plan"
@@ -76,6 +77,13 @@ type RunModel struct {
 	// home once the run goroutine ends).
 	decided  bool
 	declined bool
+	// quitOnDone: the review was left with q/ctrl+c; quit once the run
+	// goroutine has finished the decline cleanup (runDoneMsg) instead of
+	// returning.
+	quitOnDone bool
+	// onDeclined, when set, is where a declined review returns (e.g. the
+	// History → Generations tab a rollback was opened from); nil is Home.
+	onDeclined func(width, height int) (tea.Model, tea.Cmd)
 
 	width  int
 	height int
@@ -250,7 +258,7 @@ func newRunEnv(m RunModel) *runEnv {
 	}
 	env.line = func(line string) { send(progressLineMsg{line: line}) }
 	env.done = func(summary string, err error) { send(runDoneMsg{summary: summary, err: err}) }
-	env.progress = engine.Progress(env.line)
+	env.progress = func(line string) { env.line(displayBackupLine(line)) }
 	env.brewLog = &logWriter{send: env.line}
 	env.beforeAuth = sudoHandoff(ctx, term, env.line, m.cancel)
 	return env
@@ -347,8 +355,8 @@ func (env *runEnv) applyAndFinalize(res engine.PlanResult, stateDir string, auto
 		Kind:                 kind,
 		RemovalsConfirmed:    env.removesConfirmed,
 	}, res.Plan, applyErr)
-	if len(result.Backups) > 0 {
-		env.line(backupsRestoreHint)
+	for _, l := range backupsRestoreLines(result.Backups) {
+		env.line(l)
 	}
 	if finalErr == nil && autoPush && env.ctx.Err() == nil {
 		env.autoPush(res.Manifest)
@@ -358,6 +366,42 @@ func (env *runEnv) applyAndFinalize(res engine.PlanResult, stateDir string, auto
 
 // backupsRestoreHint follows the "backed up …" lines of a run.
 const backupsRestoreHint = "Restore replaced files from Backup/Restore → File backups (or `pourover backups restore <target>`)."
+
+// copyTreeSupportedFn is exec.CopyTreeSupported; tests replace it.
+var copyTreeSupportedFn = pexec.CopyTreeSupported
+
+// backupsRestoreLines follows a run's "backed up …" lines: a note for each
+// backup restore cannot copy back (a socket or device), and the restore
+// hint when at least one backup can be restored.
+func backupsRestoreLines(backups []pexec.FileBackup) []string {
+	var out []string
+	restorable := false
+	for _, b := range backups {
+		if err := copyTreeSupportedFn(b.Path); err != nil {
+			out = append(out, fmt.Sprintf("%s cannot be restored with pourover backups restore (%v); its backup is at %s", paths.DisplayHome(b.Target), err, paths.DisplayHome(b.Path)))
+			continue
+		}
+		restorable = true
+	}
+	if restorable {
+		out = append(out, backupsRestoreHint)
+	}
+	return out
+}
+
+// displayBackupLine shows the paths of a "backed up <target> -> <backup>"
+// progress line with ~ for $HOME; other lines are returned unchanged.
+func displayBackupLine(line string) string {
+	rest, ok := strings.CutPrefix(line, pexec.BackupProgressPrefix)
+	if !ok {
+		return line
+	}
+	i := strings.LastIndex(rest, " -> ")
+	if i < 0 {
+		return line
+	}
+	return pexec.BackupProgressPrefix + paths.DisplayHome(rest[:i]) + " -> " + paths.DisplayHome(rest[i+len(" -> "):])
+}
 
 // applyPlanForFn plans the apply (stored generation); rollbackPlanForFn
 // plans a rollback; applyPlanFn applies and finalizes a reviewed plan as a
@@ -464,7 +508,7 @@ func reviewAndApply(env *runEnv, stateDir string, res engine.PlanResult, kind st
 		env.done("", env.ctx.Err())
 		return
 	}
-	if ans.optIn && engine.CanOptInDeferredRemoves(res) {
+	if ans.optIn && canOptInAtReview(res) {
 		opted, err := optInDeferredRemovesFn(stateDir, res)
 		if err != nil {
 			env.done("", fmt.Errorf("save removal opt-in: %w", err))
@@ -475,7 +519,20 @@ func reviewAndApply(env *runEnv, stateDir string, res engine.PlanResult, kind st
 	}
 	env.send(phaseMsg{phase: "apply"})
 	result, err := applyPlanFn(env, res, stateDir, kind)
-	env.done(formatApplySummary(result), err)
+	summary := formatApplySummary(result)
+	if kind == state.HistoryKindRollback && err == nil && len(res.Plan.Actions) == 0 {
+		// Finalize still re-points current at the generation.
+		summary = fmt.Sprintf("Re-activated generation %s (no file or package changes).", res.GenerationID)
+	}
+	env.done(summary, err)
+}
+
+// canOptInAtReview reports whether the review offers p (include the
+// held-back removes). Unlike engine.CanOptInDeferredRemoves it ignores a
+// saved "no" (RemovalsDeclined): pressing p is an explicit opt-in, which a
+// yes records with engine.OptInDeferredRemoves (clearing the saved no).
+func canOptInAtReview(res engine.PlanResult) bool {
+	return len(res.DeferredRemoves) > 0 && !res.FirstApply
 }
 
 // optInDeferredRemovesFn is engine.OptInDeferredRemoves; tests replace it.
@@ -690,15 +747,22 @@ func (m RunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Cancelled while planning: the engine sees ctx and stops.
 			return m, waitRunEventCmd(m.events)
 		}
-		m.review = &applyReview{res: msg.res, diffs: msg.diffs, canOptIn: engine.CanOptInDeferredRemoves(msg.res)}
+		m.review = &applyReview{res: msg.res, diffs: msg.diffs, canOptIn: canOptInAtReview(msg.res)}
 		m.phase = "review"
 		return m, waitRunEventCmd(m.events)
 
 	case runDoneMsg:
 		if m.declined {
-			// The user said no at the review: nothing ran.
+			// The user said no at the review: nothing ran, and the decline
+			// cleanup (discarding the generation the plan stored) is done.
 			if m.cancel != nil {
 				m.cancel()
+			}
+			if m.quitOnDone {
+				return m, tea.Quit
+			}
+			if m.onDeclined != nil {
+				return m.onDeclined(m.width, m.height)
 			}
 			return backHome(m.home, m.width, m.height)
 		}
@@ -734,7 +798,8 @@ func (m RunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateReview(key)
 		}
 		if m.declined {
-			// Waiting for the run goroutine to release the lock.
+			// Waiting for the run goroutine to finish the decline cleanup
+			// and release the lock; ctrl+c quits without waiting.
 			if key == "ctrl+c" {
 				return m, tea.Quit
 			}
@@ -805,7 +870,7 @@ func (m RunModel) answerReview(yes bool) RunModel {
 // updateReview handles keys on the review: y/enter apply, n/esc back (esc
 // first closes the diff view), d toggles file diffs, p toggles the held-back
 // removes (when they may be opted in), arrows scroll, q/ctrl+c quit without
-// applying.
+// applying (once the decline cleanup is done; see quitOnDone).
 func (m RunModel) updateReview(key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "y", "Y", "enter":
@@ -830,11 +895,11 @@ func (m RunModel) updateReview(key string) (tea.Model, tea.Cmd) {
 		m.review = &r
 		return m, nil
 	case "q", "ctrl+c":
+		// Quit only after the run goroutine has discarded the generation
+		// the plan stored (runDoneMsg), so nothing is left half done.
 		m = m.answerReview(false)
-		if m.cancel != nil {
-			m.cancel()
-		}
-		return m, tea.Quit
+		m.quitOnDone = true
+		return m, nil
 	case "d":
 		r := *m.review
 		r.showDiff = !r.showDiff
@@ -937,7 +1002,7 @@ func (m RunModel) header() string {
 	b.WriteString(styleMuted.Render("phase: " + m.phase))
 	b.WriteString("\n\n")
 	if m.reviewing() {
-		label := fmt.Sprintf("Review — %d action(s)", len(m.review.shown().Plan.Actions))
+		label := "Review — " + plural(len(m.review.shown().Plan.Actions), "action", "actions")
 		if m.review.showDiff {
 			label += " · file diffs"
 		}
@@ -987,6 +1052,10 @@ func (m RunModel) footer() string {
 		}
 		keys = append(keys, "↑/↓ scroll", "q quit")
 		b.WriteString(styleMuted.Render(strings.Join(keys, " · ")))
+		b.WriteString("\n")
+	case m.declined && m.quitOnDone:
+		b.WriteString("\n")
+		b.WriteString(styleWarning.Render("cancelling… (ctrl+c again to quit now)"))
 		b.WriteString("\n")
 	case m.declined:
 		b.WriteString("\n")

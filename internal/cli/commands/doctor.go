@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/chasebank87/PourOver/internal/engine"
@@ -113,8 +115,10 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 	if fancy {
 		ui.Header(out, "doctor")
 	}
+	homePaths := []string{stateDir, configPath, filepath.Dir(configPath)}
 	for _, c := range report.Checks {
-		line := fmt.Sprintf("[%s] %s: %s", strings.ToUpper(doctorStatus(c)), c.Name, c.Detail)
+		detail := withHomeTilde(c.Detail, homePaths...)
+		line := fmt.Sprintf("[%s] %s: %s", strings.ToUpper(doctorStatus(c)), c.Name, detail)
 		if fancy {
 			switch {
 			case !c.OK:
@@ -128,7 +132,7 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 		fmt.Fprintln(out, line)
 	}
 	if verbose {
-		ui.Mutedf(cmd.ErrOrStderr(), "config=%s state=%s", configPath, stateDir)
+		ui.Mutedf(cmd.ErrOrStderr(), "config=%s state=%s", paths.DisplayHome(configPath), paths.DisplayHome(stateDir))
 	}
 	if !report.OK() {
 		return fmt.Errorf("doctor found problems")
@@ -139,6 +143,25 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 		fmt.Fprintln(out, report.Summary())
 	}
 	return nil
+}
+
+// withHomeTilde rewrites each of the given absolute paths inside s with ~ for
+// $HOME (text output only; doctor --json keeps absolute paths). Longer paths
+// are replaced first so a path is never cut by a shorter prefix of it. Other
+// paths are left alone, e.g. the export PATH="..." hint, where ~ inside
+// quotes would not expand.
+func withHomeTilde(s string, abs ...string) string {
+	sorted := slices.Clone(abs)
+	slices.SortFunc(sorted, func(a, b string) int { return len(b) - len(a) })
+	for _, p := range sorted {
+		if p == "" || p == "." {
+			continue
+		}
+		if d := paths.DisplayHome(p); d != p {
+			s = strings.ReplaceAll(s, p, d)
+		}
+	}
+	return s
 }
 
 func stringsTrim(b []byte) string {

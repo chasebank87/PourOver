@@ -65,7 +65,12 @@ type ImportResult struct {
 	SkippedLinks []string // target decls skipped because already declared (merge mode)
 	Links        []config.FileLink
 	AddedLinks   []config.FileLink
-	WroteRoot    bool
+	// ImportedLinks are the links this import declared (new or updated).
+	ImportedLinks []config.FileLink
+	// ReplacedLinks is set when the whole link set was replaced by the
+	// imported one (--force --files-all); otherwise links were merged.
+	ReplacedLinks bool
+	WroteRoot     bool
 }
 
 // Import discovers brew packages and/or home config files and writes PourOver config.
@@ -86,6 +91,7 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 	}
 
 	existingLinks := []config.FileLink{}
+	var existingSources []configimport.DeclaredSource
 	var existingTaps []config.TapSpec
 	var existingFormulae, existingCasks []string
 	var existingMas []config.MasApp
@@ -99,6 +105,7 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 			return ImportResult{}, fmt.Errorf("load existing config %s: %w", opts.ConfigPath, loadErr)
 		}
 		existingLinks = append([]config.FileLink(nil), m.Files.Links...)
+		existingSources = configimport.ExistingSources(m.Files)
 		existingTaps = append([]config.TapSpec(nil), m.Packages.Taps...)
 		existingFormulae = append([]string(nil), m.Packages.Formulae...)
 		existingCasks = append([]string(nil), m.Packages.Casks...)
@@ -197,6 +204,7 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 		}
 
 		var imported []config.FileLink
+		var outcomes []configimport.ImportOutcome
 		var lines []ImportFileLine
 		var declaredTargets []configimport.FileCandidate
 		if len(opts.FileTargets) > 0 && !opts.Force && len(configimport.FilterCandidatesByTargets(selectable, opts.FileTargets)) == 0 {
@@ -234,10 +242,17 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 			}
 			line.Note = outcome.Note
 			lines = append(lines, line)
+			outcomes = append(outcomes, outcome)
 			if outcome.Declared() {
 				imported = append(imported, outcome.Link)
 			}
 		}
+		// Refuse before anything is written when a copy would replace a
+		// source another declaration (or another target in this import) uses.
+		if err := configimport.CheckSourceConflicts(opts.ConfigDir, home, outcomes, existingSources); err != nil {
+			return ImportResult{}, err
+		}
+		replaceAll := opts.Force && opts.FilesAll && len(opts.FileTargets) == 0 && opts.FileSelect == nil
 		var added []config.FileLink
 		if opts.Force {
 			// Force replaces the full link set with newly imported plus any
@@ -245,7 +260,7 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 			// FilesAll/explicit selection covers the intended set. Callers that
 			// pass FileTargets or FileSelect under --force update only those
 			// targets and keep other existing links.
-			if opts.FilesAll && len(opts.FileTargets) == 0 && opts.FileSelect == nil {
+			if replaceAll {
 				links = imported
 			} else {
 				links, added = mergeForceSelectedLinks(existingLinks, imported)
@@ -258,7 +273,9 @@ func Import(ctx context.Context, runner discovery.Runner, opts ImportOptions) (I
 		result.SkippedLinks = skipped
 		result.Links = links
 		result.AddedLinks = added
-		filesChanged = len(imported) > 0 || (opts.Force && opts.FilesAll && len(opts.FileTargets) == 0 && opts.FileSelect == nil)
+		result.ImportedLinks = imported
+		result.ReplacedLinks = replaceAll
+		filesChanged = len(imported) > 0 || replaceAll
 	}
 
 	var rootBody []byte

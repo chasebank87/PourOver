@@ -44,7 +44,7 @@ func TestPrintPlan_OnlyHeldBackRemoves(t *testing.T) {
 	if err := printPlan(cmd, v, false); err != nil {
 		t.Fatal(err)
 	}
-	want := "No changes. (2 removal(s) held back: run with --prune to remove)\n" +
+	want := "No changes. (2 removals held back: run with --prune to remove)\n" +
 		"Held back (not removed; run with --prune to remove):\n" +
 		"  remove formula wget\n" +
 		"  remove cask vlc\n"
@@ -186,8 +186,15 @@ func TestPrintBackups_UsesHomeTilde(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	var out bytes.Buffer
-	printBackups(&out, []exec.FileBackup{{Target: filepath.Join(home, ".zshrc"), Path: "/s/backups/files/x/.zshrc"}})
-	if !strings.Contains(out.String(), "backed up ~/.zshrc -> /s/backups/files/x/.zshrc") {
+	backupPath := filepath.Join(home, "backups", ".zshrc")
+	if err := os.MkdirAll(filepath.Dir(backupPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(backupPath, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	printBackups(&out, []exec.FileBackup{{Target: filepath.Join(home, ".zshrc"), Path: backupPath}})
+	if !strings.Contains(out.String(), "backed up ~/.zshrc -> ~/backups/.zshrc") {
 		t.Fatalf("output = %q", out.String())
 	}
 }
@@ -228,7 +235,7 @@ func TestBackupsListRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 3 || lines[0] != "~/.zshrc" || !strings.HasSuffix(lines[1], newest) || !strings.Contains(lines[1], "3 B") {
+	if len(lines) != 3 || lines[0] != "~/.zshrc" || !strings.HasSuffix(lines[1], paths.DisplayHome(newest)) || !strings.Contains(lines[1], "3 B") {
 		t.Fatalf("list =\n%s", out.String())
 	}
 	out.Reset()

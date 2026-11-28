@@ -228,7 +228,11 @@ func BuildPlanWith(ctx context.Context, configPath string, runner discovery.Runn
 	return res.Plan, nil
 }
 
-// BuildGeneration evaluates Lua and writes a new activation generation (no live writes).
+// BuildGeneration evaluates Lua and writes a new activation generation (no
+// live writes), then prunes old generations (PruneGenerations) so repeated
+// builds do not pile up never-activated generations. The prune is best
+// effort: the build succeeded, and the next apply prunes (and reports) again.
+// Callers hold the run lock.
 func BuildGeneration(configPath, stateDir string, at time.Time) (generation.BuildResult, config.Manifest, error) {
 	manifest, err := config.LoadManifest(configPath)
 	if err != nil {
@@ -243,11 +247,14 @@ func BuildGeneration(configPath, stateDir string, at time.Time) (generation.Buil
 	if at.IsZero() {
 		at = time.Now()
 	}
-	res, err := generation.Build(stateDir, filepath.Dir(configPath), manifest, at)
+	// Same path as apply: an identical build reuses the current generation
+	// instead of storing a duplicate.
+	gen, err := buildPlanGeneration(stateDir, filepath.Dir(configPath), manifest, at, true)
 	if err != nil {
 		return generation.BuildResult{}, config.Manifest{}, err
 	}
-	return res, manifest, nil
+	_ = PruneGenerations(stateDir)
+	return generation.BuildResult{Manifest: gen, Dir: generation.Dir(stateDir, gen.ID)}, manifest, nil
 }
 
 // BuildPlanResult builds and stores a generation, then plans live state

@@ -196,7 +196,7 @@ func heldBackLines(deferred []plan.Action) []string {
 
 // noChangesHeldBackLine is the plan text when only held-back removes exist.
 func noChangesHeldBackLine(n int) string {
-	return fmt.Sprintf("No changes. (%d removal(s) held back: run with --prune to remove)", n)
+	return fmt.Sprintf("No changes. (%s held back: run with --prune to remove)", plural(n, "removal", "removals"))
 }
 
 func printPlan(cmd *cobra.Command, v planView, asJSON bool) error {

@@ -324,3 +324,292 @@ func TestRestoreFileBackup_DoubleFailureKeepsPreviousCopy(t *testing.T) {
 		t.Fatalf("previous copy at %s: %q (%v)", old, got, err)
 	}
 }
+
+// backupCount is how many backups are stored in all.
+func storedBackupCount(t *testing.T, stateDir string) int {
+	t.Helper()
+	groups, err := ListFileBackups(stateDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, g := range groups {
+		n += len(g.Backups)
+	}
+	return n
+}
+
+func assertNoRestoreStage(t *testing.T, dir string) {
+	t.Helper()
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		if strings.Contains(e.Name(), "pourover-restore") {
+			t.Fatalf("leftover stage dir %s in %s", e.Name(), dir)
+		}
+	}
+}
+
+func TestRestoreFileBackup_StagingFailureLeavesLiveAndBackupsUntouched(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads unreadable files")
+	}
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	target := filepath.Join(root, "home", ".config", "app")
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	dir := makeDirBackup(t, stateDir, at.Format(testSlotLayout), target, at)
+	unreadable := filepath.Join(dir, "secret")
+	writeTestFile(t, unreadable, "backup")
+	if err := os.Chmod(unreadable, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o644) })
+	writeTestFile(t, filepath.Join(target, "b"), "live")
+
+	b, err := ResolveFileBackup(stateDir, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := RestoreFileBackup(stateDir, b, at.Add(time.Hour))
+	if err == nil {
+		t.Fatal("restore of an uncopyable backup succeeded")
+	}
+	if res.LiveBackup != "" || storedBackupCount(t, stateDir) != 1 {
+		t.Fatalf("live was backed up before staging succeeded: %+v (%d backups)", res, storedBackupCount(t, stateDir))
+	}
+	if got, _ := os.ReadFile(filepath.Join(target, "b")); string(got) != "live" {
+		t.Fatalf("live b = %q", got)
+	}
+	assertNoRestoreStage(t, filepath.Dir(target))
+}
+
+func TestRestoreFileBackup_FIFO(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	target := filepath.Join(root, "home", "pipe")
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	bpath := filepath.Join(exec.BackupDir(stateDir), at.Format(testSlotLayout), strings.TrimPrefix(target, "/"))
+	if err := os.MkdirAll(filepath.Dir(bpath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(bpath, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	if err := os.Chmod(bpath, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordFileBackup(stateDir, exec.FileBackup{Target: target, Path: bpath}, at); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, target, "live")
+
+	b, err := ResolveFileBackup(stateDir, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := RestoreFileBackup(stateDir, b, at.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(target)
+	if err != nil || info.Mode().Type() != os.ModeNamedPipe || info.Mode().Perm() != 0o640 {
+		t.Fatalf("restored %v (%v), want a 0640 FIFO", info, err)
+	}
+	if got, _ := os.ReadFile(res.LiveBackup); string(got) != "live" {
+		t.Fatalf("live backup = %q", got)
+	}
+	if res, err := RestoreFileBackup(stateDir, b, at.Add(2*time.Hour)); err != nil || !res.Unchanged {
+		t.Fatalf("second restore = %+v (%v), want unchanged", res, err)
+	}
+}
+
+func TestRestoreFileBackup_SocketFailsBeforeTouchingAnything(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	target := filepath.Join(root, "home", ".app")
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	dir := makeDirBackup(t, stateDir, at.Format(testSlotLayout), target, at)
+	// Bind by a relative name: the full path is too long for sun_path.
+	t.Chdir(dir)
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Skipf("socket: %v", err)
+	}
+	defer unix.Close(fd)
+	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: "sock"}); err != nil {
+		t.Skipf("bind: %v", err)
+	}
+	writeTestFile(t, filepath.Join(target, "b"), "live")
+
+	b, err := ResolveFileBackup(stateDir, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PreviewFileRestore(b); err == nil || !strings.Contains(err.Error(), "unsupported file type") {
+		t.Fatalf("preview err = %v, want unsupported file type", err)
+	}
+	if _, err := RestoreFileBackup(stateDir, b, at.Add(time.Hour)); err == nil || !strings.Contains(err.Error(), "unsupported file type") {
+		t.Fatalf("restore err = %v, want unsupported file type", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(target, "b")); string(got) != "live" {
+		t.Fatalf("live b = %q", got)
+	}
+	if n := storedBackupCount(t, stateDir); n != 1 {
+		t.Fatalf("%d backups, want 1 (no backup of the live dir)", n)
+	}
+	assertNoRestoreStage(t, filepath.Dir(target))
+}
+
+func TestRestoreFileBackup_RefusesNestedEntryThroughParentNowSymlink(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	t.Setenv("HOME", home)
+	stateDir := filepath.Join(root, "state")
+	target := filepath.Join(home, "dir")
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	dir := makeDirBackup(t, stateDir, at.Format(testSlotLayout), target, at)
+	if err := os.Symlink("somewhere", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	// ~/dir is now a symlink to ~/other, which has a regular file "link".
+	other := filepath.Join(home, "other")
+	writeTestFile(t, filepath.Join(other, "link"), "keep")
+	if err := os.Symlink(other, target); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := ResolveFileBackup(stateDir, filepath.Join(dir, "link"))
+	if err != nil || b.Target != filepath.Join(target, "link") {
+		t.Fatalf("resolve = %+v (%v)", b, err)
+	}
+	if _, err := PreviewFileRestore(b); err == nil || !strings.Contains(err.Error(), "~/dir is now a symlink") {
+		t.Fatalf("preview err = %v, want ~/dir is now a symlink", err)
+	}
+	if _, err := RestoreFileBackup(stateDir, b, at.Add(time.Hour)); err == nil || !strings.Contains(err.Error(), "restore manually or move it aside") {
+		t.Fatalf("restore err = %v, want refusal", err)
+	}
+	info, err := os.Lstat(filepath.Join(other, "link"))
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("other/link = %v (%v), want the regular file", info, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(other, "link")); string(got) != "keep" {
+		t.Fatalf("other/link = %q", got)
+	}
+	if ents, _ := os.ReadDir(other); len(ents) != 1 {
+		t.Fatalf("other dir gained entries: %v", ents)
+	}
+	if n := storedBackupCount(t, stateDir); n != 1 {
+		t.Fatalf("%d backups, want 1", n)
+	}
+}
+
+func TestRestoreFileBackup_RefusesWhenRecordedRealParentIsNowSymlink(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	t.Setenv("HOME", home)
+	stateDir := filepath.Join(root, "state")
+	target := filepath.Join(home, ".config", "app", "rc")
+	writeTestFile(t, target, "live at backup time")
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	makeBackup(t, stateDir, target, "backup", at, true) // records ~/.config, ~/.config/app
+
+	// ~/.config is replaced by a symlink to a tree with the same layout.
+	elsewhere := filepath.Join(root, "elsewhere")
+	writeTestFile(t, filepath.Join(elsewhere, "app", "rc"), "keep")
+	if err := os.RemoveAll(filepath.Join(home, ".config")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(home, ".config")); err != nil {
+		t.Fatal(err)
+	}
+	b, err := ResolveFileBackup(stateDir, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreFileBackup(stateDir, b, at.Add(time.Hour)); err == nil || !strings.Contains(err.Error(), "~/.config is now a symlink") {
+		t.Fatalf("restore err = %v, want ~/.config is now a symlink", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(elsewhere, "app", "rc")); string(got) != "keep" {
+		t.Fatalf("elsewhere rc = %q", got)
+	}
+	if n := storedBackupCount(t, stateDir); n != 1 {
+		t.Fatalf("%d backups, want 1", n)
+	}
+}
+
+func TestPreviewFileRestore_MetadataOnlyDifferencesNeedRestore(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	target := filepath.Join(root, "home", ".rc")
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	bpath := makeBackup(t, stateDir, target, "same", at, true)
+	mtime := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(bpath, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	b, err := ResolveFileBackup(stateDir, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	differs := func() bool {
+		t.Helper()
+		pv, err := PreviewFileRestore(b)
+		if err != nil || !pv.LiveExists {
+			t.Fatalf("preview = %+v (%v)", pv, err)
+		}
+		return pv.LiveDiffers
+	}
+	reset := func() { // live = exact copy of the backup
+		t.Helper()
+		_ = os.Remove(target)
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.CopyTree(bpath, target); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reset()
+	if differs() {
+		t.Fatal("exact copy differs")
+	}
+	// mtime only: restore puts the backup's mtime back.
+	if err := os.Chtimes(target, time.Now(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if !differs() {
+		t.Fatal("mtime-only difference reported as matching")
+	}
+	if res, err := RestoreFileBackup(stateDir, b, at.Add(time.Hour)); err != nil || res.Unchanged {
+		t.Fatalf("restore = %+v (%v)", res, err)
+	}
+	if info, _ := os.Lstat(target); !info.ModTime().Equal(mtime) || differs() {
+		t.Fatalf("after restore mtime %v, want %v", info.ModTime(), mtime)
+	}
+	// mode only.
+	reset()
+	if err := os.Chmod(target, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !differs() {
+		t.Fatal("mode-only difference reported as matching")
+	}
+	// xattrs only.
+	reset()
+	if err := unix.Lsetxattr(target, "user.pourover.test", []byte("x"), 0); err != nil {
+		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EPERM) {
+			t.Skipf("xattrs unsupported on temp filesystem: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if !differs() {
+		t.Fatal("xattr-only difference reported as matching")
+	}
+	if _, err := RestoreFileBackup(stateDir, b, at.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if differs() {
+		t.Fatal("xattr difference survived restore")
+	}
+}

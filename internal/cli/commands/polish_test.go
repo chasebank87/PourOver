@@ -176,7 +176,7 @@ func TestHistoryAndGenerationsOutput(t *testing.T) {
 	if err := printHistory(&out, recs, false); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(out.String(), "[FAIL] 2026-01-02T00:00:00Z  apply    3 action(s)  brew failed\n") {
+	if !strings.HasPrefix(out.String(), "[FAIL] 2026-01-02T00:00:00Z  apply    3 actions  brew failed\n") {
 		t.Fatalf("history text = %q", out.String())
 	}
 	out.Reset()

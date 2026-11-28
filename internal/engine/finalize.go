@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/backup"
@@ -66,8 +68,9 @@ func IsWarning(err error) bool {
 // FinalizeApply records apply history and merges succeeded file ownership into
 // lock.json even when applyErr != nil (partial apply). A run counts as a
 // successful activation only when every step that defines success has
-// committed: owned files, last-plan.json, lock.json and the current
-// generation marker. Only then are the activation (activations.json) and
+// committed, in this order: owned files, the current generation marker,
+// last-plan.json and, last, lock.json (applied_at, generation_id). Only then
+// are the activation (activations.json) and
 // the successful history record written; if one of those steps fails, the
 // run is recorded as failed. Snapshot/mirror and retention run only on full
 // success.
@@ -92,18 +95,27 @@ func FinalizeApply(opts FinalizeOptions, p plan.Plan, applyErr error) error {
 		return errors.Join(applyErr, ownedErr, histErr)
 	}
 
+	var warns []error
+	// A corrupt activations.json is moved aside so it is rebuilt from
+	// history (the seed below) instead of failing every activation write.
+	if opts.GenerationID != "" {
+		if err := setAsideCorruptActivations(opts.StateDir, at); err != nil {
+			warns = append(warns, err)
+		}
+	}
 	// Read before this run changes lock.json, so a first activations.json
 	// write keeps what older state says was activated.
 	seed := activationSeed(opts)
 	if err := mergeOwnedFiles(opts, p); err != nil {
+		emitWarnings(opts, warns)
 		return failFinalize(opts, p, at, err)
 	}
 	if err := persistApplyState(opts, p, at); err != nil {
+		emitWarnings(opts, warns)
 		return failFinalize(opts, p, at, err)
 	}
 
 	// Committed: record the activation, then the successful run.
-	var warns []error
 	if opts.GenerationID != "" {
 		if err := appendActivation(opts, at, seed); err != nil {
 			warns = append(warns, fmt.Errorf("record activation: %w", err))
@@ -113,11 +125,7 @@ func FinalizeApply(opts FinalizeOptions, p plan.Plan, applyErr error) error {
 		return err
 	}
 	if opts.GenerationID != "" {
-		if err := generation.Prune(opts.StateDir, generation.PruneOptions{
-			Activated:       activatedSet(opts.StateDir),
-			KeepActivated:   RetainGenerations,
-			KeepUnactivated: RetainUnactivatedGenerations,
-		}); err != nil {
+		if err := PruneGenerations(opts.StateDir); err != nil {
 			warns = append(warns, fmt.Errorf("prune generations: %w", err))
 		}
 	}
@@ -142,6 +150,34 @@ func FinalizeApply(opts FinalizeOptions, p plan.Plan, applyErr error) error {
 		return nil
 	}
 	return &WarningError{Err: errors.Join(warns...)}
+}
+
+// emitWarnings passes warns to opts.Warn, when set (used on paths that
+// return an error, where a *WarningError cannot carry them).
+func emitWarnings(opts FinalizeOptions, warns []error) {
+	if opts.Warn == nil {
+		return
+	}
+	for _, w := range warns {
+		opts.Warn("warning: " + w.Error())
+	}
+}
+
+// setAsideCorruptActivations renames an activations.json that does not parse
+// to activations.json.corrupt-<stamp>, so the next activation write rebuilds
+// it from history and lock.json (see activationSeed). It returns a one-line
+// warning when it moved the file, or when the file could not be moved.
+func setAsideCorruptActivations(stateDir string, at time.Time) error {
+	_, exists, err := state.LoadActivations(stateDir)
+	if !exists || err == nil {
+		return nil
+	}
+	src := state.ActivationsFile(stateDir)
+	dst := src + ".corrupt-" + at.UTC().Format("20060102T150405.000000000Z")
+	if rerr := os.Rename(src, dst); rerr != nil {
+		return fmt.Errorf("%v; could not move it aside: %w", err, rerr)
+	}
+	return fmt.Errorf("%v; moved it to %s and rebuilt it from history", err, filepath.Base(dst))
 }
 
 // failFinalize records a run whose apply succeeded but whose state could not
@@ -251,8 +287,12 @@ func sameStringSlice(a, b []string) bool {
 	return true
 }
 
-// persistApplyState commits a successful apply: last-plan.json and lock.json
-// (state.PersistApplyState), then the current generation marker.
+// persistApplyState commits a successful apply: the current generation
+// marker, then last-plan.json and lock.json (state.PersistApplyState).
+// lock.json (applied_at, generation_id) is the last commit step, so it never
+// claims an activation whose current marker was not written; when
+// last-plan.json or lock.json cannot be written, the previous current marker
+// is restored.
 func persistApplyState(opts FinalizeOptions, p plan.Plan, at time.Time) error {
 	stateDir := opts.StateDir
 	prev, err := state.LoadLock(stateDir)
@@ -272,13 +312,36 @@ func persistApplyState(opts FinalizeOptions, p plan.Plan, at time.Time) error {
 		}
 		owned = state.RemoveOwnedPaths(owned, opts.PrunedPaths)
 	}
-	if err := state.PersistApplyState(stateDir, opts.Manifest, p, at, owned, opts.GenerationID); err != nil {
-		return fmt.Errorf("persist state: %w", err)
-	}
+	prevCurrent := ""
 	if opts.GenerationID != "" {
+		prevCurrent, err = generation.Current(stateDir)
+		if err != nil {
+			return fmt.Errorf("read current generation: %w", err)
+		}
 		if err := generation.SetCurrent(stateDir, opts.GenerationID); err != nil {
 			return fmt.Errorf("set current generation: %w", err)
 		}
 	}
+	if err := state.PersistApplyState(stateDir, opts.Manifest, p, at, owned, opts.GenerationID); err != nil {
+		err = fmt.Errorf("persist state: %w", err)
+		if opts.GenerationID != "" && prevCurrent != opts.GenerationID {
+			if rerr := restoreCurrent(stateDir, prevCurrent); rerr != nil {
+				err = errors.Join(err, fmt.Errorf("restore current generation %q: %w", prevCurrent, rerr))
+			}
+		}
+		return err
+	}
 	return nil
+}
+
+// restoreCurrent puts the current generation marker back to id (removing it
+// when id is empty: there was no current generation).
+func restoreCurrent(stateDir, id string) error {
+	if id == "" {
+		if err := os.Remove(generation.CurrentPath(stateDir)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	return generation.SetCurrent(stateDir, id)
 }

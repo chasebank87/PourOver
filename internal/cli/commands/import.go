@@ -113,7 +113,7 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
 		if flags.dryRun {
-			fmt.Fprintf(cmd.OutOrStdout(), "would scaffold config in %s\n", cfgDir)
+			fmt.Fprintf(cmd.OutOrStdout(), "would scaffold config in %s\n", paths.DisplayHome(cfgDir))
 		} else if err := scaffold.InitConfigDir(cfgDir, false); err != nil {
 			return err
 		}
@@ -172,15 +172,25 @@ func runImport(cmd *cobra.Command, flags importFlags) error {
 	return nil
 }
 
+// importDest describes where an import writes path: "-> ~/x" or, in a dry
+// run, "; would write ~/x".
+func importDest(dryRun bool, path string) string {
+	if dryRun {
+		return "; would write " + paths.DisplayHome(path)
+	}
+	return "-> " + paths.DisplayHome(path)
+}
+
 func printImportResult(out, errOut io.Writer, verbose bool, result engine.ImportResult) {
 	if result.PackagesDone {
+		dest := importDest(result.DryRun, result.PackagesPath)
 		if result.ForceReplace {
-			fmt.Fprintf(out, "packages: replace with %d taps, %d formulae, %d casks, %d mas -> %s\n",
-				len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas), result.PackagesPath)
+			fmt.Fprintf(out, "packages: replace with %d taps, %d formulae, %d casks, %d mas %s\n",
+				len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas), dest)
 		} else {
-			fmt.Fprintf(out, "packages: +%d taps, +%d formulae, +%d casks, +%d mas (total %d taps, %d formulae, %d casks, %d mas) -> %s\n",
+			fmt.Fprintf(out, "packages: +%d taps, +%d formulae, +%d casks, +%d mas (total %d taps, %d formulae, %d casks, %d mas) %s\n",
 				len(result.AddedTaps), len(result.AddedFormulae), len(result.AddedCasks), len(result.AddedMas),
-				len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas), result.PackagesPath)
+				len(result.Taps), len(result.Formulae), len(result.Casks), len(result.Mas), dest)
 			for _, name := range result.AddedTaps {
 				fmt.Fprintf(out, "  + tap %s\n", name)
 			}
@@ -208,14 +218,22 @@ func printImportResult(out, errOut io.Writer, verbose bool, result engine.Import
 			}
 			fmt.Fprintf(out, "file: %s -> %s\n", line.TargetDecl, line.RelSource)
 		}
-		if result.ForceReplace {
-			fmt.Fprintf(out, "files: replace with %d link(s)\n", len(result.Links))
-		} else {
-			fmt.Fprintf(out, "files: +%d link(s) (total %d)\n", len(result.AddedLinks), len(result.Links))
+		switch {
+		case result.ReplacedLinks:
+			fmt.Fprintf(out, "files: replace with %s\n", plural(len(result.Links), "link", "links"))
+		case result.ForceReplace:
+			fmt.Fprintf(out, "files: add/replace %s (+%d new, total %d)\n",
+				plural(len(result.ImportedLinks), "link", "links"), len(result.AddedLinks), len(result.Links))
+		default:
+			fmt.Fprintf(out, "files: +%s (total %d)\n", plural(len(result.AddedLinks), "link", "links"), len(result.Links))
 		}
 	}
 	if result.WroteRoot {
-		fmt.Fprintf(out, "writing %s\n", result.ConfigPath)
+		if result.DryRun {
+			fmt.Fprintf(out, "would write %s\n", paths.DisplayHome(result.ConfigPath))
+		} else {
+			fmt.Fprintf(out, "wrote %s\n", paths.DisplayHome(result.ConfigPath))
+		}
 	}
 }
 
@@ -309,11 +327,11 @@ func printImportMacOSResult(out, errOut io.Writer, verbose bool, result engine.I
 		mode = "replace"
 	}
 	if result.DryRun {
-		fmt.Fprintf(out, "macos: read %d key(s), +%d (%s); would write %s\n",
-			result.ReadCount, result.Added, mode, result.MacOSPath)
+		fmt.Fprintf(out, "macos: read %s, +%d (%s); would write %s\n",
+			plural(result.ReadCount, "key", "keys"), result.Added, mode, paths.DisplayHome(result.MacOSPath))
 	} else {
-		fmt.Fprintf(out, "macos: read %d key(s), +%d (%s) -> %s\n",
-			result.ReadCount, result.Added, mode, result.MacOSPath)
+		fmt.Fprintf(out, "macos: read %s, +%d (%s) -> %s\n",
+			plural(result.ReadCount, "key", "keys"), result.Added, mode, paths.DisplayHome(result.MacOSPath))
 	}
 	if result.HasSystemScope && result.AdminNote != "" {
 		ui.Mutedf(out, "%s", result.AdminNote)

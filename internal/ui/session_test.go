@@ -45,10 +45,10 @@ func TestSession_StepFailFinishPlain(t *testing.T) {
 	if !strings.Contains(out, "failed: brew install neofetch") {
 		t.Fatalf("missing failure: %q", out)
 	}
-	if !strings.Contains(out, "Installed 1 formula(s).") {
+	if !strings.Contains(out, "Installed 1 formula.") {
 		t.Fatalf("missing summary: %q", out)
 	}
-	if !strings.Contains(out, "1 action(s) failed.") {
+	if !strings.Contains(out, "1 action failed.") {
 		t.Fatalf("missing failure summary: %q", out)
 	}
 	if s.FailureCount() != 1 {

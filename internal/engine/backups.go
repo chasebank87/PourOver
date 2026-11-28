@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/chasebank87/PourOver/internal/exec"
+	"github.com/chasebank87/PourOver/internal/paths"
 )
 
 // File backups live under exec.BackupDir(stateDir) as
@@ -36,6 +37,10 @@ type FileBackupRecord struct {
 	// slotSeq is the slot's "-N" suffix (0 for none): it orders backups
 	// taken in the same instant.
 	slotSeq int
+	// realDirs are parent directories of Target, outermost first, that were
+	// real directories (not symlinks) when the backup was made. Restore
+	// refuses to write through any of them that is now a symlink.
+	realDirs []string
 }
 
 // FileBackupGroup is every backup of one target, newest first.
@@ -49,6 +54,10 @@ type fileBackupIndexEntry struct {
 	Target    string    `json:"target"`
 	Path      string    `json:"path"` // relative to exec.BackupDir
 	CreatedAt time.Time `json:"created_at"`
+	// RealParents are the parent directories of Target below $HOME,
+	// outermost first, that were real directories when the backup was
+	// recorded (it stops at the first that was not). Absent in older lines.
+	RealParents []string `json:"real_parents,omitempty"`
 }
 
 // fileBackupIndexPath is stateDir/backups/files-index.jsonl.
@@ -87,7 +96,7 @@ func RecordFileBackup(stateDir string, b exec.FileBackup, at time.Time) error {
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
 		return fmt.Errorf("backup %s is outside %s", b.Path, exec.BackupDir(stateDir))
 	}
-	line, err := json.Marshal(fileBackupIndexEntry{Target: b.Target, Path: rel, CreatedAt: at.UTC()})
+	line, err := json.Marshal(fileBackupIndexEntry{Target: b.Target, Path: rel, CreatedAt: at.UTC(), RealParents: realParentDirs(b.Target)})
 	if err != nil {
 		return err
 	}
@@ -101,6 +110,37 @@ func RecordFileBackup(stateDir string, b exec.FileBackup, at time.Time) error {
 	}
 	_, werr := f.Write(append(line, '\n'))
 	return errors.Join(werr, f.Close())
+}
+
+// realParentDirs lists target's parent directories strictly below $HOME,
+// outermost first, while they are real directories: it stops at the first
+// one that is a symlink, missing or not a directory. Targets outside $HOME
+// get none.
+func realParentDirs(target string) []string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	home = filepath.Clean(home)
+	parent := filepath.Dir(filepath.Clean(target))
+	if !within(parent, home) {
+		return nil
+	}
+	rel, err := filepath.Rel(home, parent)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	cur := home
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil || !info.IsDir() {
+			break
+		}
+		out = append(out, cur)
+	}
+	return out
 }
 
 func readFileBackupIndex(stateDir string) (map[string]fileBackupIndexEntry, error) {
@@ -194,6 +234,7 @@ func listFileBackupRecords(stateDir string) ([]FileBackupRecord, error) {
 			if indexed {
 				rec.Target = entry.Target
 				rec.CreatedAt = entry.CreatedAt
+				rec.realDirs = entry.RealParents
 			} else {
 				inSlot, _ := filepath.Rel(slotDir, p)
 				rec.Target = targetFromSlotPath(inSlot)
@@ -361,6 +402,17 @@ func ResolveFileBackup(stateDir, selector string) (FileBackupRecord, error) {
 			if err != nil {
 				continue
 			}
+			// r.Target and every directory between it and the entry were
+			// real directories when the backup was made (a directory
+			// backup holds them as directories).
+			realDirs := append(append([]string(nil), r.realDirs...), r.Target)
+			cur := r.Target
+			if relDir := filepath.Dir(rel); relDir != "." {
+				for _, part := range strings.Split(relDir, string(filepath.Separator)) {
+					cur = filepath.Join(cur, part)
+					realDirs = append(realDirs, cur)
+				}
+			}
 			return FileBackupRecord{
 				Target:    filepath.Join(r.Target, rel),
 				Path:      entry,
@@ -368,6 +420,7 @@ func ResolveFileBackup(stateDir, selector string) (FileBackupRecord, error) {
 				Size:      treeSize(entry),
 				Dir:       info.IsDir(),
 				slotSeq:   r.slotSeq,
+				realDirs:  realDirs,
 			}, nil
 		}
 		return FileBackupRecord{}, fmt.Errorf("%s is not a stored backup (see pourover backups list)", selector)
@@ -379,7 +432,7 @@ func ResolveFileBackup(stateDir, selector string) (FileBackupRecord, error) {
 		}
 	}
 	if len(match) == 0 {
-		return FileBackupRecord{}, fmt.Errorf("no backups of %s (see pourover backups list)", p)
+		return FileBackupRecord{}, fmt.Errorf("no backups of %s (see pourover backups list)", paths.DisplayHome(p))
 	}
 	sortBackupsNewestFirst(match)
 	return match[0], nil
@@ -424,11 +477,20 @@ type FileRestorePreview struct {
 	LiveDiffers bool
 }
 
-// PreviewFileRestore compares b with its live target.
+// PreviewFileRestore compares b with its live target. It fails, so nothing
+// is restored, when b holds a file type restore cannot recreate (a socket or
+// device) or when a parent directory of the target that was a real directory
+// at backup time is now a symlink (restoring would write through it).
 func PreviewFileRestore(b FileBackupRecord) (FileRestorePreview, error) {
 	pv := FileRestorePreview{Backup: b}
 	if _, err := os.Lstat(b.Path); err != nil {
 		return pv, fmt.Errorf("backup %s: %w", b.Path, err)
+	}
+	if err := exec.CopyTreeSupported(b.Path); err != nil {
+		return pv, fmt.Errorf("cannot restore %s: %w; restore it manually", paths.DisplayHome(b.Target), err)
+	}
+	if err := checkRestoreParents(b); err != nil {
+		return pv, err
 	}
 	if _, err := os.Lstat(b.Target); err != nil {
 		if os.IsNotExist(err) {
@@ -445,6 +507,25 @@ func PreviewFileRestore(b FileBackupRecord) (FileRestorePreview, error) {
 	return pv, nil
 }
 
+// checkRestoreParents fails when one of b.realDirs (outermost first) is now
+// a symlink. A missing one ends the check: nothing below it exists, and
+// restore creates it as a real directory.
+func checkRestoreParents(b FileBackupRecord) error {
+	for _, d := range b.realDirs {
+		info, err := os.Lstat(d)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("restore %s: %w", paths.DisplayHome(b.Target), err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("restore %s: %s is now a symlink; restore manually or move it aside", paths.DisplayHome(b.Target), paths.DisplayHome(d))
+		}
+	}
+	return nil
+}
+
 // FileRestoreResult reports a backup restore.
 type FileRestoreResult struct {
 	Backup FileBackupRecord
@@ -455,10 +536,12 @@ type FileRestoreResult struct {
 	LiveBackup string
 }
 
-// RestoreFileBackup copies backup b back to its original location. A live
-// path that differs from b is backed up first (and recorded like any other
-// backup), so nothing is overwritten without a copy. b itself is kept, so it
-// can be restored again. Callers hold the run lock.
+// RestoreFileBackup copies backup b back to its original location. The copy
+// is staged next to the target first; only then is a live path that differs
+// from b backed up (and recorded like any other backup) and replaced, so
+// nothing is overwritten without a copy and a backup that cannot be copied
+// leaves the live path and the backups untouched. b itself is kept, so it can
+// be restored again. Callers hold the run lock.
 func RestoreFileBackup(stateDir string, b FileBackupRecord, now time.Time) (FileRestoreResult, error) {
 	res := FileRestoreResult{Backup: b}
 	if stateDir == "" {
@@ -471,16 +554,6 @@ func RestoreFileBackup(stateDir string, b FileBackupRecord, now time.Time) (File
 	if pv.LiveExists && !pv.LiveDiffers {
 		res.Unchanged = true
 		return res, nil
-	}
-	if pv.LiveExists {
-		dest, err := exec.BackupCopy(stateDir, b.Target, now)
-		if err != nil {
-			return res, fmt.Errorf("back up current %s: %w", b.Target, err)
-		}
-		res.LiveBackup = dest
-		if err := RecordFileBackup(stateDir, exec.FileBackup{Target: b.Target, Path: dest}, now); err != nil {
-			return res, fmt.Errorf("record backup of %s: %w", b.Target, err)
-		}
 	}
 	parent := filepath.Dir(b.Target)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
@@ -511,6 +584,17 @@ func RestoreFileBackup(stateDir string, b FileBackupRecord, now time.Time) (File
 	if readOnlyDir {
 		if err := os.Chmod(item, itemInfo.Mode().Perm()|0o700); err != nil {
 			return res, fmt.Errorf("restore %s: %w", b.Target, err)
+		}
+	}
+	// The backup copy is ready: only now is the live path backed up.
+	if pv.LiveExists {
+		dest, err := exec.BackupCopy(stateDir, b.Target, now)
+		if err != nil {
+			return res, fmt.Errorf("back up current %s: %w", b.Target, err)
+		}
+		res.LiveBackup = dest
+		if err := RecordFileBackup(stateDir, exec.FileBackup{Target: b.Target, Path: dest}, now); err != nil {
+			return res, fmt.Errorf("record backup of %s: %w", b.Target, err)
 		}
 	}
 	restored, err := swapIntoPlace(item, b.Target, filepath.Join(stage, "old"))
@@ -603,7 +687,9 @@ func removeTree(p string) error {
 }
 
 // sameTree reports whether a and b hold the same tree: same types, file
-// bytes and permission bits, symlink targets and directory entries.
+// bytes, symlink targets and directory entries, and for every entry the same
+// extended attributes and (except symlinks, whose own mode and time restore
+// cannot always set) the same exact mode and modification time.
 func sameTree(a, b string) (bool, error) {
 	ia, err := os.Lstat(a)
 	if err != nil {
@@ -614,6 +700,15 @@ func sameTree(a, b string) (bool, error) {
 		return false, err
 	}
 	if ia.Mode().Type() != ib.Mode().Type() {
+		return false, nil
+	}
+	if ia.Mode()&os.ModeSymlink == 0 {
+		const exact = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+		if ia.Mode()&exact != ib.Mode()&exact || !ia.ModTime().Equal(ib.ModTime()) {
+			return false, nil
+		}
+	}
+	if !exec.SameXattrs(a, b) {
 		return false, nil
 	}
 	switch {
@@ -650,7 +745,7 @@ func sameTree(a, b string) (bool, error) {
 		}
 		return true, nil
 	case ia.Mode().IsRegular():
-		if ia.Size() != ib.Size() || ia.Mode().Perm() != ib.Mode().Perm() {
+		if ia.Size() != ib.Size() {
 			return false, nil
 		}
 		da, err := os.ReadFile(a)
@@ -662,6 +757,8 @@ func sameTree(a, b string) (bool, error) {
 			return false, err
 		}
 		return bytes.Equal(da, db), nil
+	case ia.Mode()&os.ModeNamedPipe != 0:
+		return true, nil // a FIFO holds no data
 	default:
 		return false, nil
 	}

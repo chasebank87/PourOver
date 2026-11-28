@@ -390,12 +390,13 @@ func formatImportResult(r engine.ImportResult) string {
 	var b strings.Builder
 	if r.PackagesDone {
 		pkgCount := len(r.Taps) + len(r.Formulae) + len(r.Casks) + len(r.Mas)
-		fmt.Fprintf(&b, "packages: %d (%d taps, %d formulae, %d casks, %d mas apps)",
-			pkgCount, len(r.Taps), len(r.Formulae), len(r.Casks), len(r.Mas))
+		fmt.Fprintf(&b, "packages: %d (%s, %s, %s, %s)", pkgCount,
+			plural(len(r.Taps), "tap", "taps"), plural(len(r.Formulae), "formula", "formulae"),
+			plural(len(r.Casks), "cask", "casks"), plural(len(r.Mas), "mas app", "mas apps"))
 		b.WriteString("\n")
 	}
 	if r.FilesDone {
-		fmt.Fprintf(&b, "files: %d link(s)", len(r.Links))
+		fmt.Fprintf(&b, "files: %s", plural(len(r.Links), "link", "links"))
 		b.WriteString("\n")
 		for _, line := range r.FileLines {
 			if line.Note != "" {
@@ -403,11 +404,11 @@ func formatImportResult(r engine.ImportResult) string {
 			}
 		}
 		if n := len(r.SkippedLinks); n > 0 {
-			fmt.Fprintf(&b, "skipped: %d existing link(s)", n)
+			fmt.Fprintf(&b, "skipped: %s", plural(n, "existing link", "existing links"))
 			b.WriteString("\n")
 		}
 		if n := len(r.AddedLinks); n > 0 {
-			fmt.Fprintf(&b, "added: %d link(s)", n)
+			fmt.Fprintf(&b, "added: %s", plural(n, "link", "links"))
 			b.WriteString("\n")
 		}
 	}

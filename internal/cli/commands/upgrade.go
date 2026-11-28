@@ -54,7 +54,7 @@ Ctrl-C cancels the running brew/mas step, skips the rest, and exits 130.`,
 	cmd.Flags().BoolVar(&autoYes, "yes", false, "skip confirmation prompts during the apply phase")
 	cmd.Flags().BoolVar(&skipSelf, "skip-self-update", false, "do not self-update the pourover binary")
 	cmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "suppress per-action progress output")
-	cmd.Flags().BoolVar(&prune, "prune", false, "also remove installed packages/taps/apps that config does not declare (saved; a no is also saved until the held-back list changes)")
+	cmd.Flags().BoolVar(&prune, "prune", false, "also remove installed packages/taps/apps that config does not declare: removes held-back undeclared packages and saves the opt-in")
 	return markJSON(cmd)
 }
 

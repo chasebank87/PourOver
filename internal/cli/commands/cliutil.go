@@ -114,3 +114,12 @@ func acquireDefaultRunLock() (release func(), err error) {
 	}
 	return func() { _ = lk.Release() }, nil
 }
+
+// plural formats a count with the matching noun form, e.g.
+// plural(1, "file", "files") = "1 file" and plural(2, ...) = "2 files".
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
+}

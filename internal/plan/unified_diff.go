@@ -29,6 +29,10 @@ const (
 	DiffNoteDirectory   = "(target is a directory; diff skipped)"
 	DiffNoteUnavailable = "(new content unavailable; diff skipped)"
 	DiffNoteNotRegular  = "(not a regular file; diff skipped)"
+	// DiffNoteFrozenUnavailable: the plan is for a stored generation whose
+	// blob is missing or unreadable. The current config source is not used
+	// instead, since it may differ from what the generation froze.
+	DiffNoteFrozenUnavailable = "(frozen content unavailable; diff skipped)"
 )
 
 // Header label suffixes: the live side is what is on disk now, the pourover
@@ -40,8 +44,10 @@ const (
 
 // FileDiffOptions says where FileDiffs finds the new content of each action.
 // Sources are tried in order: Content, then the generation blob (StateDir +
-// GenerationID, Value = blob hash), then the declared source under ConfigDir
-// (templates are rendered, like apply without a generation).
+// GenerationID, Value = blob hash). Only without a GenerationID (a preview
+// built from the current config) is the declared source under ConfigDir read
+// (templates are rendered, like apply without a generation); a stored
+// generation whose blob is missing gets DiffNoteFrozenUnavailable instead.
 type FileDiffOptions struct {
 	StateDir     string
 	GenerationID string
@@ -147,6 +153,9 @@ func fileDiff(a Action, opts FileDiffOptions) FileDiff {
 
 	next, ok := newFileContent(a, opts)
 	if !ok {
+		if opts.GenerationID != "" {
+			return note(oldLabel, DiffNoteFrozenUnavailable)
+		}
 		return note(oldLabel, DiffNoteUnavailable)
 	}
 	if len(next) > opts.MaxBytes || isBinary(live) || isBinary(next) {
@@ -183,17 +192,27 @@ func readRegularFile(path string, limit int) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, int64(limit)+1))
 }
 
-// newFileContent returns the bytes apply would write for a.
+// newFileContent returns the bytes apply would write for a. With a
+// GenerationID only the frozen blob counts: falling back to the current
+// config source would show a payload the generation never froze (e.g. a
+// rollback to an older generation).
 func newFileContent(a Action, opts FileDiffOptions) ([]byte, bool) {
 	if opts.Content != nil {
 		if data, err := opts.Content(a); err == nil {
 			return data, true
 		}
 	}
-	if opts.StateDir != "" && opts.GenerationID != "" && a.Value != "" {
-		if data, err := generation.ReadBlob(opts.StateDir, opts.GenerationID, a.Value); err == nil {
-			return data, true
+	if opts.GenerationID != "" {
+		if opts.StateDir == "" || a.Value == "" {
+			return nil, false
 		}
+		// Bounded and non-blocking like the live read: a FIFO or huge
+		// file in the state dir must not hang or bloat the diff.
+		data, err := readRegularFile(generation.BlobPath(opts.StateDir, opts.GenerationID, a.Value), opts.MaxBytes)
+		if err != nil {
+			return nil, false
+		}
+		return data, true
 	}
 	if opts.ConfigDir == "" || a.Source == "" {
 		return nil, false

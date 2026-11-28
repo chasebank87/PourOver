@@ -118,12 +118,8 @@ func validateConfigFile(configPath string, strict bool) configValidateReport {
 }
 
 func warningSuffix(n int) string {
-	switch n {
-	case 0:
+	if n == 0 {
 		return ""
-	case 1:
-		return " (1 warning)"
-	default:
-		return fmt.Sprintf(" (%d warnings)", n)
 	}
+	return " (" + plural(n, "warning", "warnings") + ")"
 }

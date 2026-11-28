@@ -160,3 +160,47 @@ func TestApplyMasInstalls_ContinuesAfterFailure(t *testing.T) {
 		t.Fatalf("calls = %q", got)
 	}
 }
+
+// execStyleMasRunner fails like discovery.ExecMasRunner: errors already start
+// with "mas <args>: ".
+type execStyleMasRunner struct{ noGet bool }
+
+func (r execStyleMasRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	cmd := "mas " + strings.Join(args, " ")
+	if args[0] == "get" && r.noGet {
+		return nil, fmt.Errorf("%s: exit status 1: error: Unknown command 'get'", cmd)
+	}
+	return nil, fmt.Errorf("%s: exit status 1: boom-%s", cmd, args[0])
+}
+
+func TestInstallMas_CommandPrefixAppearsOnce(t *testing.T) {
+	err := InstallMas(context.Background(), execStyleMasRunner{}, "42")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "mas get 42: exit status 1: boom-get (after mas install 42 failed: exit status 1: boom-install); sign in") {
+		t.Fatalf("error = %q", msg)
+	}
+	if n := strings.Count(msg, "mas get 42"); n != 1 {
+		t.Fatalf("error names mas get %d times: %q", n, msg)
+	}
+	if n := strings.Count(msg, "mas install 42"); n != 1 {
+		t.Fatalf("error names mas install %d times: %q", n, msg)
+	}
+
+	err = InstallMas(context.Background(), execStyleMasRunner{noGet: true}, "42")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	msg = err.Error()
+	if !strings.HasPrefix(msg, "mas install 42: exit status 1: boom-install; sign in") || strings.Count(msg, "mas install 42") != 1 {
+		t.Fatalf("unknown-get error = %q", msg)
+	}
+
+	// Bare runner errors still get the command prefix.
+	err = InstallMas(context.Background(), &recordingMasRunner{failIDs: map[string]bool{"7": true}, failGet: map[string]bool{"7": true}}, "7")
+	if err == nil || !strings.HasPrefix(err.Error(), "mas get 7: mas get failed (after mas install 7 failed: ") {
+		t.Fatalf("bare error = %v", err)
+	}
+}

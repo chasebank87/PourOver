@@ -87,7 +87,7 @@ func printHistory(out io.Writer, records []engine.HistoryRecord, asJSON bool) er
 		if kind == "" {
 			kind = string(state.HistoryKindApply)
 		}
-		line := fmt.Sprintf("[%s] %s  %-8s %d action(s)", status, e.Timestamp, kind, e.ActionCount)
+		line := fmt.Sprintf("[%s] %s  %-8s %s", status, e.Timestamp, kind, plural(e.ActionCount, "action", "actions"))
 		if e.GenerationID != "" {
 			line += "  gen " + e.GenerationID
 		}
@@ -104,26 +104,37 @@ func NewGenerationsCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "generations",
 		Short: "Inspect stored activation generations",
-		Args:  cobra.ArbitraryArgs,
-		RunE:  groupRunE,
+		Long: `Inspect stored activation generations. With no subcommand it runs
+generations list.`,
+		Args: cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				return groupRunE(cmd, args)
+			}
+			return runGenerationsList(cmd)
+		},
 	}
 	cmd.AddCommand(markJSON(&cobra.Command{
 		Use:   "list",
 		Short: "List stored generations (newest first; * marks the current one, - one never applied)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			stateDir, err := paths.DefaultStateDir()
-			if err != nil {
-				return err
-			}
-			gens, err := engine.ListGenerations(stateDir)
-			if err != nil {
-				return err
-			}
-			return printGenerations(cmd.OutOrStdout(), gens, jsonFlag(cmd))
+			return runGenerationsList(cmd)
 		},
 	}))
-	return cmd
+	return markJSON(cmd)
+}
+
+func runGenerationsList(cmd *cobra.Command) error {
+	stateDir, err := paths.DefaultStateDir()
+	if err != nil {
+		return err
+	}
+	gens, err := engine.ListGenerations(stateDir)
+	if err != nil {
+		return err
+	}
+	return printGenerations(cmd.OutOrStdout(), gens, jsonFlag(cmd))
 }
 
 func printGenerations(out io.Writer, gens []engine.GenerationInfo, asJSON bool) error {
@@ -155,8 +166,9 @@ func printGenerations(out io.Writer, gens []engine.GenerationInfo, asJSON bool) 
 			mark = "-"
 		}
 		marked = marked || mark != " "
-		fmt.Fprintf(out, "%s %s  %s  %d formulae, %d casks, %d mas, %d files\n",
-			mark, g.ID, g.CreatedAt, g.Formulae, g.Casks, g.Mas, g.Files)
+		fmt.Fprintf(out, "%s %s  %s  %s, %s, %d mas, %s\n",
+			mark, g.ID, g.CreatedAt, plural(g.Formulae, "formula", "formulae"), plural(g.Casks, "cask", "casks"),
+			g.Mas, plural(g.Files, "file", "files"))
 	}
 	if marked {
 		fmt.Fprintln(out, generationsLegend)
@@ -199,7 +211,7 @@ apply returns to your current config. See pourover generations list for ids.`,
 	cmd.Flags().BoolVar(&flags.dryRun, "dry-run", false, "show the rollback plan without changing anything")
 	cmd.Flags().BoolVar(&flags.autoYes, "yes", false, "skip confirmation prompts")
 	cmd.Flags().BoolVarP(&flags.quiet, "quiet", "q", false, "suppress per-action progress output")
-	cmd.Flags().BoolVar(&flags.prune, "prune", false, "also remove installed packages/taps/apps the generation does not declare (saved; a no is also saved until the held-back list changes)")
+	cmd.Flags().BoolVar(&flags.prune, "prune", false, "also remove installed packages/taps/apps the generation does not declare: removes held-back undeclared packages and saves the opt-in")
 	cmd.Flags().BoolVar(&flags.diff, "diff", false, "with --dry-run, show unified diffs of file and template changes")
 	return markJSON(cmd)
 }

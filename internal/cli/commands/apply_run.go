@@ -179,9 +179,9 @@ func printDeferredRemoves(w io.Writer, res engine.PlanResult) {
 		return
 	}
 	if res.FirstApply {
-		ui.Warnf(w, "First apply on this machine: %d removal(s) of undeclared packages held back. Run with --prune to remove them.", n)
+		ui.Warnf(w, "First apply on this machine: %s of undeclared packages held back. Run with --prune to remove them.", plural(n, "removal", "removals"))
 	} else {
-		ui.Warnf(w, "%d removal(s) of undeclared packages held back. Run with --prune to remove them (the opt-in is saved for later applies).", n)
+		ui.Warnf(w, "%s of undeclared packages held back. Run with --prune to remove them (the opt-in is saved for later applies).", plural(n, "removal", "removals"))
 	}
 	for _, line := range heldBackLines(res.DeferredRemoves) {
 		fmt.Fprintln(w, line)
@@ -343,23 +343,35 @@ func withoutBackupLines(progress engine.Progress) engine.Progress {
 }
 
 // printBackups lists the file backups apply made, e.g.
-// "backed up ~/.zshrc -> <state>/backups/files/<stamp>/Users/me/.zshrc".
+// "backed up ~/.zshrc -> ~/Library/Application Support/.../backups/files/<stamp>/...",
+// then a restore hint. The hint only names backups pourover backups restore
+// can restore (regular files, directories, symlinks and FIFOs); a backup
+// holding a socket or device gets a note instead.
 func printBackups(out io.Writer, backups []exec.FileBackup) {
 	if len(backups) == 0 {
 		return
 	}
+	var restorable []exec.FileBackup
 	for _, b := range backups {
 		ui.Mutedf(out, "%s", backupLine(b))
+		if err := exec.CopyTreeSupported(b.Path); err != nil {
+			ui.Mutedf(out, "  %s cannot be restored with pourover backups restore: %v", paths.DisplayHome(b.Target), err)
+			continue
+		}
+		restorable = append(restorable, b)
 	}
-	target := "<target>"
-	if len(backups) == 1 {
-		target = paths.DisplayHome(backups[0].Target)
+	switch len(restorable) {
+	case 0:
+		return
+	case 1:
+		ui.Mutedf(out, "Restore with: pourover backups restore %s", paths.DisplayHome(restorable[0].Target))
+	default:
+		ui.Mutedf(out, "Restore with: pourover backups restore <target>")
 	}
-	ui.Mutedf(out, "Restore with: pourover backups restore %s", target)
 }
 
 func backupLine(b exec.FileBackup) string {
-	return fmt.Sprintf("%s%s -> %s", exec.BackupProgressPrefix, paths.DisplayHome(b.Target), b.Path)
+	return fmt.Sprintf("%s%s -> %s", exec.BackupProgressPrefix, paths.DisplayHome(b.Target), paths.DisplayHome(b.Path))
 }
 
 // stdinConfirmer answers prompts from one shared buffered reader, so several

@@ -13,6 +13,7 @@ import (
 	"github.com/chasebank87/PourOver/internal/configgit"
 	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/pam"
+	"github.com/chasebank87/PourOver/internal/state"
 )
 
 // DoctorCheck is one health check result.
@@ -39,7 +40,8 @@ func (r DoctorReport) OK() bool {
 }
 
 // Summary is the closing line for a passing report: "All checks passed." or,
-// with advisory warnings, "All checks passed (2 warning(s))."
+// with advisory warnings, "All checks passed (1 warning)." /
+// "All checks passed (2 warnings)."
 func (r DoctorReport) Summary() string {
 	n := 0
 	for _, c := range r.Checks {
@@ -50,7 +52,7 @@ func (r DoctorReport) Summary() string {
 	if n == 0 {
 		return "All checks passed."
 	}
-	return fmt.Sprintf("All checks passed (%d warning(s)).", n)
+	return fmt.Sprintf("All checks passed (%s).", countNoun(n, "warning", "warnings"))
 }
 
 // DoctorInputs supplies paths and pre-probed PATH / brew status for Doctor.
@@ -113,7 +115,7 @@ func Doctor(in DoctorInputs) (DoctorReport, error) {
 			Name:   "config-keys",
 			OK:     true,
 			Warn:   true,
-			Detail: fmt.Sprintf("%d unknown key(s): %s", len(msgs), strings.Join(msgs, "; ")),
+			Detail: fmt.Sprintf("%s: %s", countNoun(len(msgs), "unknown key", "unknown keys"), strings.Join(msgs, "; ")),
 		})
 	}
 
@@ -122,6 +124,7 @@ func Doctor(in DoctorInputs) (DoctorReport, error) {
 	checks = append(checks, autoUpdateDoctorCheck(manifest)...)
 	checks = append(checks, pamWatchIDDoctorCheck(manifest)...)
 	checks = append(checks, stateDoctorCheck(in.StateDir))
+	checks = append(checks, activationsDoctorCheck(in.StateDir)...)
 
 	if manifest.Backup.ICloud.Enabled {
 		path, enabled, err := backup.ResolveICloudDir(manifest)
@@ -143,6 +146,15 @@ func Doctor(in DoctorInputs) (DoctorReport, error) {
 	checks = append(checks, gitDoctorCheck(in.ConfigPath, manifest)...)
 
 	return DoctorReport{Checks: checks}, nil
+}
+
+// countNoun formats a count for doctor details: countNoun(1, "app", "apps")
+// is "1 app", any other count takes the plural form.
+func countNoun(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
 }
 
 // doctorExecutable reports the running binary's path; tests replace it.
@@ -224,6 +236,30 @@ func stateDoctorCheck(stateDir string) DoctorCheck {
 	return DoctorCheck{Name: "state", OK: true, Detail: stateDir}
 }
 
+// activationsDoctorCheck warns about an activations.json that cannot be
+// read or parsed (nothing is reported while it is fine or missing). Apply
+// rebuilds a corrupt one from history, so it is advisory.
+func activationsDoctorCheck(stateDir string) []DoctorCheck {
+	if stateDir == "" {
+		return nil
+	}
+	_, exists, err := state.LoadActivations(stateDir)
+	if err == nil {
+		return nil
+	}
+	path := state.ActivationsFile(stateDir)
+	fix := "move it aside; PourOver rebuilds it from history on the next apply"
+	if !exists {
+		fix = "check its permissions"
+	}
+	return []DoctorCheck{{
+		Name:   "activations",
+		OK:     true,
+		Warn:   true,
+		Detail: fmt.Sprintf("%s: %v (%s)", path, err, fix),
+	}}
+}
+
 func packagesDoctorCheck(cfg doctorConfig) []DoctorCheck {
 	if cfg.statErr != nil {
 		return nil // config check already covers missing file
@@ -236,9 +272,9 @@ func packagesDoctorCheck(cfg doctorConfig) []DoctorCheck {
 	}
 	m := cfg.manifest
 	n := len(m.Packages.Formulae) + len(m.Packages.Casks)
-	detail := fmt.Sprintf("%d brew package(s); Homebrew tokens are lowercase", n)
+	detail := fmt.Sprintf("%s; Homebrew tokens are lowercase", countNoun(n, "brew package", "brew packages"))
 	if m.Packages.MasConfigured {
-		detail = fmt.Sprintf("%d brew + %d mas app(s); Homebrew tokens are lowercase", n, len(m.Packages.Mas))
+		detail = fmt.Sprintf("%d brew + %s; Homebrew tokens are lowercase", n, countNoun(len(m.Packages.Mas), "mas app", "mas apps"))
 	}
 	return []DoctorCheck{{
 		Name:   "packages",
@@ -291,7 +327,7 @@ func masDoctorChecks(m config.Manifest) []DoctorCheck {
 		}
 		lag = append(lag, discovery.FormatMasDiskHint(want.Name, want.ID))
 	}
-	detail := fmt.Sprintf("mas list reports %d app(s); %d declared", len(state.Apps), len(m.Packages.Mas))
+	detail := fmt.Sprintf("mas list reports %s; %d declared", countNoun(len(state.Apps), "app", "apps"), len(m.Packages.Mas))
 	if len(lag) > 0 {
 		return []DoctorCheck{{
 			Name:   "mas",

@@ -109,7 +109,8 @@ func ListActivations(stateDir string) ([]Activation, error) {
 		all = append(all, timedActivation{a, t})
 	}
 	// A corrupt activations.json is skipped: history still names the
-	// generations, and the next FinalizeApply reports the problem.
+	// generations, and the next FinalizeApply moves it aside and rebuilds
+	// it (doctor warns about it meanwhile).
 	stored, exists, loadErr := state.LoadActivations(stateDir)
 	for _, r := range stored {
 		t, err := time.Parse(time.RFC3339Nano, r.At)
@@ -230,6 +231,27 @@ func legacyActivations(stateDir string, recs []HistoryRecord, seen map[string]st
 		}
 	}
 	return out
+}
+
+// pruneActivations returns what generation pruning needs: the set of
+// activated ids and the ids most recently activated first (see
+// ListActivations). An error means the activated set is not known (history
+// or activations.json unreadable), and callers must not prune.
+func pruneActivations(stateDir string) (map[string]struct{}, []string, error) {
+	if _, _, err := state.LoadActivations(stateDir); err != nil {
+		return nil, nil, err
+	}
+	acts, err := ListActivations(stateDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	set := make(map[string]struct{}, len(acts))
+	order := make([]string, 0, len(acts))
+	for _, a := range acts {
+		set[a.GenerationID] = struct{}{}
+		order = append(order, a.GenerationID)
+	}
+	return set, order, nil
 }
 
 // activatedSet returns the ids of every activated generation (see

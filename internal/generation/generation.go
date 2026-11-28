@@ -535,11 +535,40 @@ func Load(stateDir, id string) (Manifest, error) {
 	return man, nil
 }
 
-// ReadBlob returns blob bytes for hash in generation id.
+// MaxBlobSize is the largest generation blob ReadBlob reads.
+const MaxBlobSize = 64 << 20
+
+// ReadBlob returns blob bytes for hash in generation id. Only regular files
+// are read: the open is non-blocking, so a FIFO (or socket or device) in the
+// blob store is an error instead of a hang, and a blob larger than
+// MaxBlobSize is an error.
 func ReadBlob(stateDir, id, hash string) ([]byte, error) {
-	data, err := os.ReadFile(BlobPath(stateDir, id, hash))
+	data, err := readBlobFile(BlobPath(stateDir, id, hash))
 	if err != nil {
 		return nil, fmt.Errorf("read generation blob %s/%s: %w", id, hash, err)
+	}
+	return data, nil
+}
+
+func readBlobFile(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file (%s)", info.Mode().Type())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, MaxBlobSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxBlobSize {
+		return nil, fmt.Errorf("blob is larger than %d MiB", MaxBlobSize>>20)
 	}
 	return data, nil
 }
@@ -554,7 +583,11 @@ func SetCurrent(stateDir, id string) error {
 	if err := os.WriteFile(tmp, []byte(id+"\n"), 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // Current returns the active generation id, or "" if unset.
@@ -580,11 +613,18 @@ type PruneOptions struct {
 	// KeepUnactivated is how many of the newest never-activated generations
 	// to keep (< 1 → DefaultKeepUnactivated).
 	KeepUnactivated int
+	// ActivationOrder optionally lists activated ids, most recently
+	// activated first (duplicates allowed). When set, the activated
+	// generations kept are the first KeepActivated distinct stored ones in
+	// this order (the ones rollback picks from), not the newest by creation
+	// time. Ids not in Activated are ignored.
+	ActivationOrder []string
 }
 
 // Prune deletes old generations. It never deletes the current generation or
-// the newest opts.KeepActivated activated generations (by creation time), so
-// rollback targets survive any number of build-only generations.
+// the newest opts.KeepActivated distinct activated generations (by
+// activation recency when opts.ActivationOrder is set, else by creation
+// time), so rollback targets survive any number of build-only generations.
 // Never-activated generations (build-only, failed or declined applies) beyond
 // the newest opts.KeepUnactivated are deleted. Errors removing a generation
 // dir are joined.
@@ -616,6 +656,26 @@ func Prune(stateDir string, opts PruneOptions) error {
 	if err != nil {
 		return fmt.Errorf("read current generation: %w", err)
 	}
+	// keepAct holds the activated ids to keep when ordered by activation.
+	var keepAct map[string]struct{}
+	if len(opts.ActivationOrder) > 0 {
+		stored := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			stored[id] = struct{}{}
+		}
+		keepAct = make(map[string]struct{}, keepActivated)
+		for _, id := range opts.ActivationOrder {
+			if len(keepAct) == keepActivated {
+				break
+			}
+			if _, ok := opts.Activated[id]; !ok || id == current {
+				continue
+			}
+			if _, ok := stored[id]; ok {
+				keepAct[id] = struct{}{}
+			}
+		}
+	}
 	var drop []string
 	keptActivated, keptUnactivated := 0, 0
 	for i := len(ids) - 1; i >= 0; i-- { // newest first
@@ -624,7 +684,11 @@ func Prune(stateDir string, opts PruneOptions) error {
 			continue
 		}
 		if _, ok := opts.Activated[id]; ok {
-			if keptActivated < keepActivated {
+			if keepAct != nil {
+				if _, keep := keepAct[id]; keep {
+					continue
+				}
+			} else if keptActivated < keepActivated {
 				keptActivated++
 				continue
 			}
