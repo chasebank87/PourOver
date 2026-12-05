@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -35,18 +36,24 @@ type UpgradeResult struct {
 // When masRunner is nil and mas is configured, NewExecMasRunner is used.
 // When DiscoverMasOutdated fails because mas is not on PATH, planning continues
 // without mas upgrades (same soft-skip as BuildPlanWith).
-func BuildUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner) (plan.Plan, error) {
-	return buildUpgradePlan(ctx, configPath, runner, masRunner, true)
+//
+// A failed `brew update` does not stop the upgrade: brew exits non-zero when
+// any single tap fails to fetch (for example a tap whose repository was
+// deleted) even though the other taps refreshed. The failure is passed to
+// warn (when non-nil) and planning continues with the index brew has.
+// Cancellation is still returned as an error.
+func BuildUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner, warn func(string)) (plan.Plan, error) {
+	return buildUpgradePlan(ctx, configPath, runner, masRunner, true, warn)
 }
 
 // PreviewUpgradePlan is BuildUpgradePlan without `brew update`, for dry runs:
 // `brew update` rewrites Homebrew's local index, so a preview must not run it.
 // Outdated detection uses whatever index Homebrew already has.
 func PreviewUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner) (plan.Plan, error) {
-	return buildUpgradePlan(ctx, configPath, runner, masRunner, false)
+	return buildUpgradePlan(ctx, configPath, runner, masRunner, false, nil)
 }
 
-func buildUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner, refreshBrew bool) (plan.Plan, error) {
+func buildUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner, refreshBrew bool, warn func(string)) (plan.Plan, error) {
 	manifest, err := config.LoadManifest(configPath)
 	if err != nil {
 		return plan.Plan{}, fmt.Errorf("load config: %w", err)
@@ -55,7 +62,12 @@ func buildUpgradePlan(ctx context.Context, configPath string, runner discovery.R
 	// upgrade sees current versions (same as a manual brew update).
 	if refreshBrew {
 		if err := exec.UpdateBrew(ctx, runner); err != nil {
-			return plan.Plan{}, err
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return plan.Plan{}, errors.Join(err, ctxErr)
+			}
+			if warn != nil {
+				warn(fmt.Sprintf("%v (continuing with the existing Homebrew index)", err))
+			}
 		}
 	}
 	brewState, err := discovery.DiscoverBrew(ctx, runner)

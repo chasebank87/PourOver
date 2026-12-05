@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -52,7 +53,7 @@ func TestBuildUpgradePlan_FromFixture(t *testing.T) {
 		outdatedCasks:    "raycast\n",
 		outdatedSet:      true,
 	}
-	p, err := BuildUpgradePlan(context.Background(), configPath, runner, nil)
+	p, err := BuildUpgradePlan(context.Background(), configPath, runner, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +416,7 @@ func TestBuildUpgradePlan_RunsBrewUpdateFirst(t *testing.T) {
 			outdatedSet:      true,
 		},
 	}
-	if _, err := BuildUpgradePlan(context.Background(), configPath, runner, nil); err != nil {
+	if _, err := BuildUpgradePlan(context.Background(), configPath, runner, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !runner.updated {
@@ -426,11 +427,79 @@ func TestBuildUpgradePlan_RunsBrewUpdateFirst(t *testing.T) {
 	}
 }
 
+func writeUpgradeFixture(t *testing.T) string {
+	t.Helper()
+	configDir := filepath.Join(t.TempDir(), "cfg")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(configDir, "pourover.lua")
+	if err := os.WriteFile(configPath, []byte(`return {
+  packages = { formulae = { "git" }, casks = {} },
+  files = { links = {} },
+  policy = { uninstall_mode = "safe" },
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return configPath
+}
+
+// A broken tap makes `brew update` exit 1 while every other tap refreshed;
+// upgrade must warn and keep going rather than abort.
+func TestBuildUpgradePlan_BrewUpdateFailureWarnsAndContinues(t *testing.T) {
+	configPath := writeUpgradeFixture(t)
+	runner := &recordingBrewUpdateRunner{
+		stubBrewRunner: stubBrewRunner{
+			formulae:         "git\n",
+			outdatedFormulae: "git\n",
+			outdatedSet:      true,
+		},
+		updateErr: errors.New("brew update: exit status 1: Error: example/homebrew-gone does not exist!"),
+	}
+	var warnings []string
+	p, err := BuildUpgradePlan(context.Background(), configPath, runner, nil, func(msg string) {
+		warnings = append(warnings, msg)
+	})
+	if err != nil {
+		t.Fatalf("BuildUpgradePlan: %v", err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "homebrew-gone does not exist") {
+		t.Fatalf("warnings = %q", warnings)
+	}
+	if len(p.Actions) != 1 || p.Actions[0].Name != "git" {
+		t.Fatalf("expected git upgrade after failed brew update, got %+v", p.Actions)
+	}
+	// nil warn must not panic.
+	if _, err := BuildUpgradePlan(context.Background(), configPath, runner, nil, nil); err != nil {
+		t.Fatalf("nil warn: %v", err)
+	}
+}
+
+func TestBuildUpgradePlan_BrewUpdateCancelledReturnsError(t *testing.T) {
+	configPath := writeUpgradeFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	runner := &recordingBrewUpdateRunner{
+		stubBrewRunner: stubBrewRunner{formulae: "git\n", outdatedSet: true},
+		updateErr:      errors.New("brew update: signal: killed"),
+		onUpdate:       cancel,
+	}
+	warned := false
+	_, err := BuildUpgradePlan(ctx, configPath, runner, nil, func(string) { warned = true })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if warned {
+		t.Fatal("cancellation must not be downgraded to a warning")
+	}
+}
+
 type recordingBrewUpdateRunner struct {
 	stubBrewRunner
 	calls       int
 	updated     bool
 	updateIndex int
+	updateErr   error
+	onUpdate    func()
 }
 
 func (r *recordingBrewUpdateRunner) Run(ctx context.Context, args ...string) ([]byte, error) {
@@ -439,7 +508,10 @@ func (r *recordingBrewUpdateRunner) Run(ctx context.Context, args ...string) ([]
 	if len(args) == 1 && args[0] == "update" {
 		r.updated = true
 		r.updateIndex = idx
-		return []byte(""), nil
+		if r.onUpdate != nil {
+			r.onUpdate()
+		}
+		return []byte(""), r.updateErr
 	}
 	return r.stubBrewRunner.Run(ctx, args...)
 }
@@ -468,7 +540,7 @@ func TestBuildUpgradePlan_MasMissingSoftContinue(t *testing.T) {
 		outdatedSet:      true,
 	}
 	mas := &stubMasRunner{err: &exec.Error{Name: "mas", Err: exec.ErrNotFound}}
-	p, err := BuildUpgradePlan(context.Background(), configPath, runner, mas)
+	p, err := BuildUpgradePlan(context.Background(), configPath, runner, mas, nil)
 	if err != nil {
 		t.Fatalf("BuildUpgradePlan: %v", err)
 	}

@@ -318,12 +318,30 @@ func summarizeBrewStderr(s string) string {
 	if len(keep) == 0 {
 		return ""
 	}
+	// brew prints chatter (analytics notice, donation plea) after the real
+	// failure, so a plain tail can drop the one line that says what broke.
+	if errLines := brewErrorLines(keep); len(errLines) > 0 {
+		keep = errLines
+	}
 	if len(keep) > 3 {
 		keep = keep[len(keep)-3:]
 	}
 	out := strings.Join(keep, " · ")
 	if len(out) > 240 {
 		return out[:237] + "..."
+	}
+	return out
+}
+
+// brewErrorLines returns the lines that report a failure: brew's own
+// "Error:" lines and git's "fatal:" lines (from tap fetches).
+func brewErrorLines(lines []string) []string {
+	var out []string
+	for _, line := range lines {
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "error:") || strings.HasPrefix(lower, "fatal:") {
+			out = append(out, line)
+		}
 	}
 	return out
 }

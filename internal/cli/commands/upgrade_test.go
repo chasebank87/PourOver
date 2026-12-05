@@ -203,7 +203,7 @@ func TestUpgradePlanFor_DryRunSkipsBrewUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	dry := &brewUpdateRecorder{stubBrewRunner: stubBrewRunner{formulae: "git\n"}}
-	p, err := upgradePlanFor(context.Background(), configPath, dry, true)
+	p, err := upgradePlanFor(context.Background(), configPath, dry, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestUpgradePlanFor_DryRunSkipsBrewUpdate(t *testing.T) {
 	}
 
 	live := &brewUpdateRecorder{stubBrewRunner: stubBrewRunner{formulae: "git\n"}}
-	if _, err := upgradePlanFor(context.Background(), configPath, live, false); err != nil {
+	if _, err := upgradePlanFor(context.Background(), configPath, live, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !live.updated {

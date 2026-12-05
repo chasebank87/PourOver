@@ -127,3 +127,34 @@ func TestBrewStyleWriter_CRPaddingDoesNotIndentNextLine(t *testing.T) {
 		t.Fatalf("missing installer line: %q", got)
 	}
 }
+
+func TestSummarizeBrewStderr_PrefersErrorOverTrailingChatter(t *testing.T) {
+	raw := "==> Updating Homebrew...\n" +
+		"remote: Repository not found.\n" +
+		"fatal: repository 'https://github.com/example/gone/' not found\n" +
+		"Error: example/homebrew-gone does not exist! Run `brew untap example/homebrew-gone` to remove it.\n" +
+		"==> Homebrew collects anonymous analytics.\n" +
+		"Read the analytics documentation (and how to opt-out) here:\n" +
+		"  https://docs.brew.sh/Analytics\n" +
+		"No analytics have been recorded yet (nor will be during this `brew` run).\n" +
+		"\n" +
+		"==> Homebrew is run entirely by unpaid volunteers. Please consider donating:\n" +
+		"  https://github.com/Homebrew/brew#-donations\n"
+	got := summarizeBrewStderr(raw)
+	if !strings.Contains(got, "Error: example/homebrew-gone does not exist!") {
+		t.Fatalf("missing brew error: %q", got)
+	}
+	if !strings.Contains(got, "fatal: repository") {
+		t.Fatalf("missing git fatal line: %q", got)
+	}
+	if strings.Contains(got, "analytics") || strings.Contains(got, "donat") {
+		t.Fatalf("chatter kept over the error: %q", got)
+	}
+}
+
+func TestSummarizeBrewStderr_NoErrorLinesKeepsTail(t *testing.T) {
+	got := summarizeBrewStderr("one\ntwo\nthree\nfour\n")
+	if got != "two · three · four" {
+		t.Fatalf("got %q", got)
+	}
+}

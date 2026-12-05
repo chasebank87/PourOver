@@ -626,7 +626,9 @@ func runUpgradeFlow(env *runEnv, stateDir string) {
 	}
 
 	env.send(phaseMsg{phase: "brew update"})
-	upPlan, err := engine.BuildUpgradePlan(env.ctx, env.m.configPath, env.runner, nil)
+	upPlan, err := engine.BuildUpgradePlan(env.ctx, env.m.configPath, env.runner, nil, func(msg string) {
+		env.line("warning: " + msg)
+	})
 	if err != nil {
 		env.done("", err)
 		return
