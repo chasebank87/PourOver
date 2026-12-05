@@ -211,7 +211,7 @@ Symlinks at the target have no content hash and get neither note. Apply also re-
 
 `file_prune` appears for PourOver-owned paths (from `lock.json`) that are no longer declared under links/managed/templates when `policy.files_mode` is `safe` or `strict`. `non_destructive` never plans prune. Apply prompts once in `safe` (multiline `Proceed? [y/N]` list; skipped if declined), removes without prompting in `strict`, and soft-fails per path. A pruned regular file is moved into `state/backups/files/`, not deleted.
 
-`pourover upgrade` runs `brew update` before discovering outdated packages, then merges upgrade actions (outdated declared packages only) ahead of the normal apply plan. `upgrade --dry-run` skips `brew update` and uses Homebrew's existing index.
+`pourover upgrade` runs `brew update` before discovering outdated packages (a failed `brew update` is a warning, not an error), then merges upgrade actions (outdated declared packages only) ahead of the normal apply plan. `upgrade --dry-run` skips `brew update` and uses Homebrew's existing index.
 
 Plan order: upgrade actions (upgrade command only), then brew (including autoupdate start/delete after tap adds), mas/pam/defaults, then generation file actions (links/managed/templates), then unlinks, then owned-file prunes.
 

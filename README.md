@@ -268,7 +268,7 @@ macos = {
 }
 ```
 
-Keep packages (and PourOver itself) up to date. Only **outdated declared** brew and mas packages are upgraded. `upgrade` runs `brew update` before discovering outdated packages; `--dry-run` skips it and uses Homebrew's existing index:
+Keep packages (and PourOver itself) up to date. Only **outdated declared** brew and mas packages are upgraded. `upgrade` runs `brew update` before discovering outdated packages. If `brew update` fails (for example, one tap's repository was deleted), PourOver prints a warning that names the failing tap and keeps going with Homebrew's existing index. `--dry-run` skips it and uses Homebrew's existing index:
 
 ```bash
 pourover self-update

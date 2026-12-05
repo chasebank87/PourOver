@@ -38,6 +38,8 @@ A failed self-update (offline, rate-limited) prints a warning and the package
 upgrades continue. A successful self-update takes effect on the next run; the
 rest of this upgrade runs with the current binary. Development builds skip
 self-update (use pourover self-update --force).
+A failed brew update (for example one tap whose repository is gone) also
+prints a warning, and the upgrade continues with Homebrew's existing index.
 Use --dry-run to preview package upgrade and apply actions without modifying
 the system: it skips self-update and brew update, so outdated detection uses
 Homebrew's existing local index.
@@ -94,7 +96,9 @@ func runUpgrade(cmd *cobra.Command, flags upgradeFlags) error {
 	}
 
 	runner := discovery.NewExecRunner()
-	upgradePlan, err := upgradePlanFor(cmd.Context(), configPath, runner, dryRun)
+	upgradePlan, err := upgradePlanFor(cmd.Context(), configPath, runner, dryRun, func(msg string) {
+		ui.Warnf(cmd.ErrOrStderr(), "Warning: %s", msg)
+	})
 	if err != nil {
 		return err
 	}
@@ -221,14 +225,15 @@ func upgradeSelfUpdate(cmd *cobra.Command, current string) {
 
 // upgradePlanFor builds the package upgrade plan. Dry runs skip `brew update`
 // because it rewrites Homebrew's local index.
-func upgradePlanFor(ctx context.Context, configPath string, runner discovery.Runner, dryRun bool) (plan.Plan, error) {
+// A failed brew update is passed to warn and the upgrade continues.
+func upgradePlanFor(ctx context.Context, configPath string, runner discovery.Runner, dryRun bool, warn func(string)) (plan.Plan, error) {
 	if dryRun {
 		return engine.PreviewUpgradePlan(ctx, configPath, runner, nil)
 	}
-	return engine.BuildUpgradePlan(ctx, configPath, runner, nil)
+	return engine.BuildUpgradePlan(ctx, configPath, runner, nil, warn)
 }
 
 // buildUpgradePlanForTest is used by tests with a custom runner.
 func buildUpgradePlanForTest(ctx context.Context, configPath string, runner discovery.Runner) (plan.Plan, error) {
-	return engine.BuildUpgradePlan(ctx, configPath, runner, nil)
+	return engine.BuildUpgradePlan(ctx, configPath, runner, nil, nil)
 }
