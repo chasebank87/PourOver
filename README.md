@@ -6,11 +6,21 @@ Declarative Homebrew, Mac App Store, defaults, and dotfile management for macOS.
 
 ## Install
 
+With [Homebrew](https://brew.sh):
+
+```bash
+brew install chasebank87/tap/pourover
+```
+
+That installs `pourover` plus a `pour` alias (same CLI). Update it with `brew upgrade pourover`.
+
+Or use the install script:
+
 ```bash
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/chasebank87/PourOver/main/scripts/install.sh)"
 ```
 
-That downloads the latest GitHub Release, checks the archive against the release's `checksums.txt` (SHA-256), bootstraps [Homebrew](https://brew.sh) if it is missing, and installs `pourover` plus a `pour` alias (same CLI). A published `v*` release must exist. The script refuses to install when the checksum is missing or does not match.
+The script downloads the latest GitHub Release, checks the archive against the release's `checksums.txt` (SHA-256), bootstraps Homebrew if it is missing, and installs `pourover` and `pour`. A published `v*` release must exist. The script refuses to install when the checksum is missing or does not match. If Homebrew already manages `pourover`, the script writes nothing and tells you to run `brew upgrade pourover`.
 
 If the install directory is not on `PATH` (often `~/.local/bin`), add it:
 
@@ -20,6 +30,16 @@ eval "$(brew shellenv)"   # if brew was just installed
 ```
 
 Then: `pour init` (or `pourover init`).
+
+### Switching from the install script to Homebrew
+
+Homebrew will not link over files that already exist, so remove the copies the script installed first. They are usually in `$(brew --prefix)/bin` or `~/.local/bin` (`command -v pourover` shows where):
+
+```bash
+rm -f "$(brew --prefix)/bin/pourover" "$(brew --prefix)/bin/pour"
+rm -f ~/.local/bin/pourover ~/.local/bin/pour
+brew install chasebank87/tap/pourover
+```
 
 ## Quick start
 
@@ -84,8 +104,8 @@ Home screens: Plan, Apply, Upgrade, Doctor (opt-in fixes), History, Backup/Resto
 | `build` | Freeze config into an activation generation (no live writes) |
 | `plan` | Show pending actions (`--json`, `--diff` for unified file diffs, `--exit-code` for 0 = none / 2 = pending / 1 = error, `--prune` to include held-back removes) |
 | `apply` | Reconcile the system (`--dry-run`, `--diff` with `--dry-run`, `--yes`, `--quiet`, `--prune`) |
-| `upgrade` | Self-update pourover, `brew update`, upgrade **outdated** declared brew/mas packages, then reapply (`--dry-run`, `--yes`, `--skip-self-update`, `--quiet`, `--prune`) |
-| `self-update` | Replace the pourover binary from the latest GitHub Release (`--force` to replace a development build) |
+| `upgrade` | Self-update pourover (skipped for Homebrew installs), `brew update`, upgrade **outdated** declared brew/mas packages, then reapply (`--dry-run`, `--yes`, `--skip-self-update`, `--quiet`, `--prune`) |
+| `self-update` | Replace the pourover binary from the latest GitHub Release (`--force` to replace a development build). Homebrew installs print `brew upgrade pourover` instead |
 | `doctor` | Check PATH, brew, config, state dir, `activations.json`, iCloud, git sync (`--json`). Text output shows paths under your home directory as `~/…`; `--json` keeps absolute paths. Ends with `All checks passed.`, or `All checks passed (1 warning).` / `(N warnings).` when some checks only warn |
 | `backup` | Force a local state snapshot (+ iCloud mirror when enabled). File backups are `backups` |
 | `backups list` | List file backups by original path, newest first (`--target <path>`, `--json`) |
@@ -278,6 +298,8 @@ pourover upgrade --skip-self-update
 ```
 
 `self-update` and the self-update step of `upgrade` verify the downloaded archive against the release's `checksums.txt` and abort on a missing or mismatched checksum. Development builds (version `dev` or any non-release version) are not replaced: `upgrade` skips the step with a note, and `self-update` refuses unless you pass `--force`.
+
+When Homebrew installed pourover (the binary resolves into `Cellar/pourover/<version>/bin`), neither command touches the binary, even with `--force`. Replacing it would leave Homebrew's record of the installed version wrong. `self-update` prints `brew upgrade pourover` and exits 0, and `upgrade` skips the self-update step with a note and goes on to upgrade packages. Run `brew upgrade pourover` to update PourOver itself.
 
 `apply` only installs missing packages (`HOMEBREW_NO_INSTALL_UPGRADE`). Retired cask tokens show `cask renamed: …` — update `packages.lua`; apply will not keep re-installing the old name. Auto-updating casks that are already current on disk are skipped; use `brew upgrade --cask --greedy` for those.
 
