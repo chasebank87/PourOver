@@ -105,6 +105,10 @@ func CheckAndApply(opts Options) (Result, error) {
 			return Result{}, fmt.Errorf("resolve executable: %w", err)
 		}
 	}
+	// Never replace a binary Homebrew owns, even with Force.
+	if isHomebrewExecutable(exe) {
+		return Result{CurrentTag: current}, ErrHomebrewManaged
+	}
 
 	release, err := fetchLatest(opts.Client, opts.Repo)
 	if err != nil {

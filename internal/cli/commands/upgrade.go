@@ -37,7 +37,8 @@ apply plan and reconciles.
 A failed self-update (offline, rate-limited) prints a warning and the package
 upgrades continue. A successful self-update takes effect on the next run; the
 rest of this upgrade runs with the current binary. Development builds skip
-self-update (use pourover self-update --force).
+self-update (use pourover self-update --force). A pourover installed with
+Homebrew also skips self-update; update it with brew upgrade pourover.
 A failed brew update (for example one tap whose repository is gone) also
 prints a warning, and the upgrade continues with Homebrew's existing index.
 Use --dry-run to preview package upgrade and apply actions without modifying
@@ -205,10 +206,15 @@ func upgradeApplyPlanOptions(configPath string, runner discovery.Runner, stateDi
 }
 
 // upgradeSelfUpdate runs the self-update step of upgrade. It never fails the
-// upgrade: development builds are skipped with a note, and errors (offline,
-// rate-limited, checksum failure) are reported as warnings on stderr.
+// upgrade: Homebrew-managed installs and development builds are skipped with
+// a note, and errors (offline, rate-limited, checksum failure) are reported
+// as warnings on stderr.
 func upgradeSelfUpdate(cmd *cobra.Command, current string) {
 	errOut := cmd.ErrOrStderr()
+	if homebrewManagedFn() {
+		ui.Mutedf(errOut, "Skipping self-update: Homebrew manages pourover; run `%s` to update it.", selfupdate.HomebrewUpgradeHint)
+		return
+	}
 	if !selfupdate.IsReleaseVersion(current) {
 		ui.Mutedf(errOut, "Skipping self-update: development build (version %q); run `pourover self-update --force` to install the latest release.", current)
 		return

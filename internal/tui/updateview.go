@@ -149,6 +149,9 @@ func vtag(tag string) string {
 }
 
 func selfUpdateErrText(err error) string {
+	if errors.Is(err, selfupdate.ErrHomebrewManaged) {
+		return "pourover was installed with Homebrew. Update it with: " + selfupdate.HomebrewUpgradeHint
+	}
 	if errors.Is(err, selfupdate.ErrDevBuild) {
 		return "this is a development build; run `pourover self-update --force` to replace it with the latest release"
 	}

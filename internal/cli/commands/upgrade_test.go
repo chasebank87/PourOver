@@ -81,6 +81,56 @@ func stubSelfUpdate(t *testing.T, fn func(selfupdate.Options) (selfupdate.Result
 	prev := selfUpdateFn
 	selfUpdateFn = fn
 	t.Cleanup(func() { selfUpdateFn = prev })
+	stubHomebrewManaged(t, false)
+}
+
+func stubHomebrewManaged(t *testing.T, managed bool) {
+	t.Helper()
+	prev := homebrewManagedFn
+	homebrewManagedFn = func() bool { return managed }
+	t.Cleanup(func() { homebrewManagedFn = prev })
+}
+
+func TestUpgradeSelfUpdate_HomebrewSkipped(t *testing.T) {
+	stubSelfUpdate(t, func(selfupdate.Options) (selfupdate.Result, error) {
+		t.Fatal("self-update must not run for a Homebrew install")
+		return selfupdate.Result{}, nil
+	})
+	stubHomebrewManaged(t, true)
+	for _, current := range []string{"0.3.0", "dev"} {
+		cmd, out, errOut := newBufferedCmd()
+		upgradeSelfUpdate(cmd, current)
+		if !strings.Contains(errOut.String(), "Skipping self-update: Homebrew manages pourover") ||
+			!strings.Contains(errOut.String(), "brew upgrade pourover") {
+			t.Fatalf("stderr = %q", errOut.String())
+		}
+		if n := strings.Count(strings.TrimSpace(errOut.String()), "\n"); n != 0 {
+			t.Fatalf("note should be one line, got %q", errOut.String())
+		}
+		if out.Len() != 0 {
+			t.Fatalf("stdout = %q, want empty", out.String())
+		}
+	}
+}
+
+func TestSelfUpdateCmd_HomebrewLeavesBinaryAlone(t *testing.T) {
+	stubSelfUpdate(t, func(selfupdate.Options) (selfupdate.Result, error) {
+		t.Fatal("self-update must not run for a Homebrew install")
+		return selfupdate.Result{}, nil
+	})
+	stubHomebrewManaged(t, true)
+	for _, tc := range []struct {
+		current string
+		force   bool
+	}{{"0.3.0", false}, {"0.3.0", true}, {"dev", false}, {"dev", true}} {
+		cmd, out, _ := newBufferedCmd()
+		if err := runSelfUpdate(cmd, tc.current, tc.force); err != nil {
+			t.Fatalf("%+v: err = %v, want nil", tc, err)
+		}
+		if !strings.Contains(out.String(), "pourover was installed with Homebrew. Update it with: brew upgrade pourover") {
+			t.Fatalf("%+v: stdout = %q", tc, out.String())
+		}
+	}
 }
 
 func newBufferedCmd() (*cobra.Command, *bytes.Buffer, *bytes.Buffer) {
