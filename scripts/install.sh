@@ -92,7 +92,19 @@ install_dir() {
   die "could not find a writable install directory"
 }
 
+# A Homebrew-installed pourover lives in the Cellar and is linked into
+# $(brew --prefix)/bin. Writing over that link would break Homebrew's record,
+# so leave updates to brew.
+exit_if_brew_managed() {
+  if brew list --formula "${BINARY}" >/dev/null 2>&1; then
+    ohai "PourOver is managed by Homebrew; this installer will not overwrite it."
+    echo "Update it with: brew upgrade ${BINARY}"
+    exit 0
+  fi
+}
+
 ensure_brew
+exit_if_brew_managed
 
 ohai "Fetching latest PourOver release..."
 API="https://api.github.com/repos/${REPO}/releases/latest"

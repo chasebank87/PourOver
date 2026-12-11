@@ -289,9 +289,38 @@ func TestRunEngine_ClosesChannelsWhenDone(t *testing.T) {
 	lk.Release()
 }
 
+func stubTUIHomebrewManaged(t *testing.T, managed bool) {
+	t.Helper()
+	prev := homebrewManagedFn
+	homebrewManagedFn = func() bool { return managed }
+	t.Cleanup(func() { homebrewManagedFn = prev })
+}
+
+func TestUpgradeSelfUpdateLines_HomebrewSkipped(t *testing.T) {
+	prev := selfUpdateFn
+	t.Cleanup(func() { selfUpdateFn = prev })
+	stubTUIHomebrewManaged(t, true)
+	selfUpdateFn = func(selfupdate.Options) (selfupdate.Result, error) {
+		t.Fatal("self-update must not run for a Homebrew install")
+		return selfupdate.Result{}, nil
+	}
+	lines := upgradeSelfUpdateLines("1.2.3", io.Discard)
+	if len(lines) != 1 || !strings.Contains(lines[0], "Homebrew manages pourover") || !strings.Contains(lines[0], "brew upgrade pourover") {
+		t.Fatalf("homebrew: %v", lines)
+	}
+}
+
+func TestSelfUpdateErrText_Homebrew(t *testing.T) {
+	got := selfUpdateErrText(fmt.Errorf("wrapped: %w", selfupdate.ErrHomebrewManaged))
+	if !strings.Contains(got, "installed with Homebrew") || !strings.Contains(got, "brew upgrade pourover") {
+		t.Fatalf("err text = %q", got)
+	}
+}
+
 func TestUpgradeSelfUpdateLines(t *testing.T) {
 	prev := selfUpdateFn
 	t.Cleanup(func() { selfUpdateFn = prev })
+	stubTUIHomebrewManaged(t, false)
 	calls := 0
 
 	selfUpdateFn = func(selfupdate.Options) (selfupdate.Result, error) {

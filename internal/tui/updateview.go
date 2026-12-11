@@ -20,7 +20,10 @@ type SelfUpdateModel struct {
 	busy   bool
 	result selfupdate.Result
 	err    string
-	done   bool
+	// note is an informational outcome, such as a Homebrew-managed install
+	// that brew updates instead. It is not an error and cannot be retried.
+	note string
+	done bool
 
 	width  int
 	height int
@@ -62,6 +65,12 @@ func (m SelfUpdateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case selfUpdateDoneMsg:
 		m.busy = false
 		m.done = true
+		if errors.Is(msg.err, selfupdate.ErrHomebrewManaged) {
+			m.err = ""
+			m.note = homebrewNote
+			m.result = selfupdate.Result{}
+			return m, nil
+		}
 		if msg.err != nil {
 			m.err = selfUpdateErrText(msg.err)
 			m.result = selfupdate.Result{}
@@ -84,6 +93,9 @@ func (m SelfUpdateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "esc":
 			return backHome(m.home, m.width, m.height)
 		case "r":
+			if m.note != "" {
+				return m, nil
+			}
 			m.busy = true
 			m.done = false
 			m.err = ""
@@ -105,6 +117,9 @@ func (m SelfUpdateModel) View() string {
 	case m.busy:
 		b.WriteString(styleMuted.Render("checking for updates…"))
 		b.WriteString("\n")
+	case m.note != "":
+		b.WriteString(styleSummary.Render(m.note))
+		b.WriteString("\n")
 	case m.err != "":
 		b.WriteString(styleFail.Render("error: " + m.err))
 		b.WriteString("\n")
@@ -117,9 +132,12 @@ func (m SelfUpdateModel) View() string {
 	}
 
 	b.WriteString("\n")
-	if m.busy {
+	switch {
+	case m.busy:
 		b.WriteString(styleMuted.Render("updating… · ctrl+c quit"))
-	} else {
+	case m.note != "":
+		b.WriteString(styleMuted.Render("esc back · q quit"))
+	default:
 		b.WriteString(styleMuted.Render("r retry · esc back · q quit"))
 	}
 	b.WriteString("\n")
@@ -148,7 +166,13 @@ func vtag(tag string) string {
 	return "v" + strings.TrimPrefix(tag, "v")
 }
 
+// homebrewNote is shown instead of an update when Homebrew owns the binary.
+const homebrewNote = "pourover was installed with Homebrew. Update it with: " + selfupdate.HomebrewUpgradeHint
+
 func selfUpdateErrText(err error) string {
+	if errors.Is(err, selfupdate.ErrHomebrewManaged) {
+		return homebrewNote
+	}
 	if errors.Is(err, selfupdate.ErrDevBuild) {
 		return "this is a development build; run `pourover self-update --force` to replace it with the latest release"
 	}

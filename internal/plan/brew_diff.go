@@ -20,7 +20,8 @@ import (
 // Action order is stable: tap adds, tap trusts, formula installs, cask installs,
 // tap removes, formula removes, cask removes; each group sorted alphabetically.
 // Formula removes never include runtime deps of desired formulae
-// (BrewState.ProtectedFormulae from `brew deps --union`).
+// (BrewState.ProtectedFormulae from `brew deps --union`), and tap removes
+// never include BrewState.ProtectedTaps.
 func BuildBrewPlan(desired config.Packages, current discovery.BrewState) Plan {
 	var actions []Action
 
@@ -67,7 +68,11 @@ func BuildBrewPlan(desired config.Packages, current discovery.BrewState) Plan {
 	for _, name := range sortedMissingFromSet(desired.Casks, installedAny) {
 		actions = append(actions, Action{Type: ActionCaskInstall, Name: brewToken(name)})
 	}
+	protectedTaps := sliceSet(current.ProtectedTaps)
 	for _, name := range sortedMissingFromSet(current.RemovableTaps(), sliceSet(desired.TapNames())) {
+		if _, ok := protectedTaps[brewToken(name)]; ok {
+			continue
+		}
 		actions = append(actions, Action{Type: ActionTapRemove, Name: brewToken(name)})
 	}
 	protected := packageKeySet(current.ProtectedFormulae)

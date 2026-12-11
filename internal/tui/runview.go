@@ -581,16 +581,21 @@ func discardNewGeneration(stateDir, id string, before map[string]struct{}) error
 	return nil
 }
 
-// selfUpdateFn and currentVersion are seams for the upgrade self-update step.
+// selfUpdateFn, homebrewManagedFn and currentVersion are seams for the
+// upgrade self-update step.
 var (
-	selfUpdateFn   = engine.SelfUpdate
-	currentVersion = func() string { return version.Version }
+	selfUpdateFn      = engine.SelfUpdate
+	homebrewManagedFn = selfupdate.HomebrewManaged
+	currentVersion    = func() string { return version.Version }
 )
 
 // upgradeSelfUpdateLines runs the upgrade's self-update step with the same
-// rules as the CLI: development builds are skipped, and a failure is only a
-// warning (package upgrades continue).
+// rules as the CLI: Homebrew-managed installs and development builds are
+// skipped, and a failure is only a warning (package upgrades continue).
 func upgradeSelfUpdateLines(current string, w io.Writer) []string {
+	if homebrewManagedFn() {
+		return []string{fmt.Sprintf("Skipping self-update: Homebrew manages pourover; run `%s` to update it.", selfupdate.HomebrewUpgradeHint)}
+	}
 	if !selfupdate.IsReleaseVersion(current) {
 		return []string{fmt.Sprintf("Skipping self-update: development build (version %q); use Self-update with a release build or `pourover self-update --force`.", current)}
 	}

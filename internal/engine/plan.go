@@ -20,6 +20,7 @@ import (
 	"github.com/chasebank87/PourOver/internal/paths"
 	"github.com/chasebank87/PourOver/internal/plan"
 	"github.com/chasebank87/PourOver/internal/policy"
+	"github.com/chasebank87/PourOver/internal/selfupdate"
 	"github.com/chasebank87/PourOver/internal/state"
 )
 
@@ -580,6 +581,7 @@ func planGeneration(ctx context.Context, in generationPlanInput) (PlanResult, er
 		return PlanResult{}, fmt.Errorf("formula deps: %w", err)
 	}
 	brewState.ProtectedFormulae = deps
+	brewState = protectSelfInstall(brewState, homebrewManagedFn())
 	brewPlan := plan.BuildBrewPlan(packages, brewState)
 	brewPlan, err = plan.AdviseCaskRenames(ctx, runner, brewPlan, brewState.Casks)
 	if err != nil {
@@ -747,4 +749,21 @@ func PlanFileDiffs(res PlanResult, stateDir, configDir string) []plan.FileDiff {
 		opts.GenerationID = res.GenerationID
 	}
 	return plan.FileDiffs(res.Plan, opts)
+}
+
+// homebrewManagedFn reports whether Homebrew installed the running binary;
+// tests replace it.
+var homebrewManagedFn = selfupdate.HomebrewManaged
+
+// protectSelfInstall keeps a Homebrew-installed pourover from planning its
+// own removal. When homebrewManaged is true, the pourover formula and its tap
+// are protected even if packages.lua does not declare them, so apply and
+// upgrade --prune never uninstall the running binary or untap its source.
+func protectSelfInstall(state discovery.BrewState, homebrewManaged bool) discovery.BrewState {
+	if !homebrewManaged {
+		return state
+	}
+	state.ProtectedFormulae = append(append([]string{}, state.ProtectedFormulae...), selfupdate.HomebrewFormula)
+	state.ProtectedTaps = append(append([]string{}, state.ProtectedTaps...), selfupdate.HomebrewTap)
+	return state
 }

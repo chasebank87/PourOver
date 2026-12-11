@@ -168,3 +168,21 @@ func selfUpdateMenuIndex(m HomeModel) int {
 	}
 	panic("self-update menu item missing")
 }
+
+func TestSelfUpdateView_HomebrewIsInformational(t *testing.T) {
+	t.Parallel()
+	m := SelfUpdateModel{busy: true}
+	next, _ := m.Update(selfUpdateDoneMsg{err: fmt.Errorf("x: %w", selfupdate.ErrHomebrewManaged)})
+	got := next.(SelfUpdateModel)
+	view := got.View()
+	if !strings.Contains(view, "brew upgrade pourover") {
+		t.Fatalf("View() = %q, want brew upgrade advice", view)
+	}
+	if strings.Contains(view, "error:") || strings.Contains(view, "retry") {
+		t.Fatalf("View() = %q, must not show a Homebrew install as a retryable error", view)
+	}
+	after, cmd := got.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if cmd != nil || after.(SelfUpdateModel).busy {
+		t.Fatal("r must not retry a Homebrew-managed self-update")
+	}
+}
