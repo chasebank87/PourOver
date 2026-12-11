@@ -20,6 +20,9 @@ type BrewState struct {
 	// `brew deps --union`). They are never planned for removal even when also
 	// installed-on-request. Matched by short name (tap prefix stripped).
 	ProtectedFormulae []string
+	// ProtectedTaps are taps never planned for removal even when undeclared,
+	// such as the tap a Homebrew-installed pourover came from.
+	ProtectedTaps []string
 	// Casks is every installed cask.
 	Casks []string
 	// OutdatedFormulae / OutdatedCasks are set when DiscoverOutdated has run.

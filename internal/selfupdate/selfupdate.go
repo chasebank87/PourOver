@@ -84,6 +84,12 @@ func CheckAndApply(opts Options) (Result, error) {
 		opts.Stdout = io.Discard
 	}
 	current := strings.TrimPrefix(opts.Current, "v")
+	// Never replace a binary Homebrew owns, even with Force. Check before the
+	// dev-build gate so a keg with a non-release version gets the brew advice,
+	// not a suggestion to force the update.
+	if homebrewOwns(opts.Executable) {
+		return Result{CurrentTag: current}, ErrHomebrewManaged
+	}
 	devBuild := !IsReleaseVersion(current)
 	if devBuild && !opts.Force {
 		label := current
@@ -105,11 +111,6 @@ func CheckAndApply(opts Options) (Result, error) {
 			return Result{}, fmt.Errorf("resolve executable: %w", err)
 		}
 	}
-	// Never replace a binary Homebrew owns, even with Force.
-	if isHomebrewExecutable(exe) {
-		return Result{CurrentTag: current}, ErrHomebrewManaged
-	}
-
 	release, err := fetchLatest(opts.Client, opts.Repo)
 	if err != nil {
 		return Result{}, err

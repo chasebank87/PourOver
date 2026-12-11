@@ -10,6 +10,9 @@ import (
 // HomebrewFormula is the Homebrew formula name PourOver is published as.
 const HomebrewFormula = "pourover"
 
+// HomebrewTap is the tap the pourover formula is published in.
+const HomebrewTap = "chasebank87/tap"
+
 // HomebrewUpgradeHint is the command that updates a Homebrew-managed pourover.
 const HomebrewUpgradeHint = "brew upgrade " + HomebrewFormula
 
@@ -57,6 +60,15 @@ func HomebrewManaged() bool {
 	exe, err := executablePath()
 	if err != nil {
 		return false
+	}
+	return isHomebrewExecutable(exe)
+}
+
+// homebrewOwns reports whether exe (or the running binary, when exe is empty)
+// lives in a pourover Homebrew keg.
+func homebrewOwns(exe string) bool {
+	if exe == "" {
+		return HomebrewManaged()
 	}
 	return isHomebrewExecutable(exe)
 }

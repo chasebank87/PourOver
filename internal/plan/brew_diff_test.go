@@ -326,3 +326,21 @@ func slicesEqual(a, b []string) bool {
 	}
 	return true
 }
+
+func TestBuildBrewPlan_ProtectedTapsAndFormulaeNotRemoved(t *testing.T) {
+	plan := BuildBrewPlan(
+		config.Packages{},
+		discovery.BrewState{
+			Taps:              []string{"homebrew/core", "chasebank87/tap", "other/tap"},
+			Formulae:          []string{"pourover", "wget"},
+			ProtectedFormulae: []string{"pourover"},
+			ProtectedTaps:     []string{"chasebank87/tap"},
+		},
+	)
+	if names := ActionNames(plan, ActionTapRemove); len(names) != 1 || names[0] != "other/tap" {
+		t.Fatalf("tap removes = %v, want [other/tap]", names)
+	}
+	if names := ActionNames(plan, ActionFormulaRemove); len(names) != 1 || names[0] != "wget" {
+		t.Fatalf("formula removes = %v, want [wget]", names)
+	}
+}

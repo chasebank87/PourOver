@@ -40,7 +40,7 @@ leave Homebrew's record of the installed version wrong.`,
 
 func runSelfUpdate(cmd *cobra.Command, current string, force bool) error {
 	if homebrewManagedFn() {
-		ui.Mutedf(cmd.OutOrStdout(), "pourover was installed with Homebrew. Update it with: %s", selfupdate.HomebrewUpgradeHint)
+		ui.Warnf(cmd.OutOrStdout(), "pourover was installed with Homebrew. Update it with: %s", selfupdate.HomebrewUpgradeHint)
 		return nil
 	}
 	if !force && !selfupdate.IsReleaseVersion(current) {

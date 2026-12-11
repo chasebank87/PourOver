@@ -33,13 +33,19 @@ Then: `pour init` (or `pourover init`).
 
 ### Switching from the install script to Homebrew
 
-Homebrew will not link over files that already exist, so remove the copies the script installed first. They are usually in `$(brew --prefix)/bin` or `~/.local/bin` (`command -v pourover` shows where):
+Homebrew will not link over files that already exist, so remove every copy the script installed first. The script uses `$(brew --prefix)/bin` when it can write there, then `/opt/homebrew/bin` or `/usr/local/bin`, then `~/.local/bin`. `which -a pourover pour` lists every copy on your `PATH`:
 
 ```bash
+which -a pourover pour
 rm -f "$(brew --prefix)/bin/pourover" "$(brew --prefix)/bin/pour"
+rm -f /usr/local/bin/pourover /usr/local/bin/pour
 rm -f ~/.local/bin/pourover ~/.local/bin/pour
 brew install chasebank87/tap/pourover
 ```
+
+If you ran `brew install` before removing the old files, Homebrew installed pourover but did not link it, and the old copy is still the one on your `PATH`. Remove the old files, then run `brew link --overwrite pourover`.
+
+To check the result, run `readlink -f "$(command -v pourover)"`. The path should contain `Cellar/pourover/`.
 
 ## Quick start
 
@@ -299,7 +305,7 @@ pourover upgrade --skip-self-update
 
 `self-update` and the self-update step of `upgrade` verify the downloaded archive against the release's `checksums.txt` and abort on a missing or mismatched checksum. Development builds (version `dev` or any non-release version) are not replaced: `upgrade` skips the step with a note, and `self-update` refuses unless you pass `--force`.
 
-When Homebrew installed pourover (the binary resolves into `Cellar/pourover/<version>/bin`), neither command touches the binary, even with `--force`. Replacing it would leave Homebrew's record of the installed version wrong. `self-update` prints `brew upgrade pourover` and exits 0, and `upgrade` skips the self-update step with a note and goes on to upgrade packages. Run `brew upgrade pourover` to update PourOver itself.
+When Homebrew installed pourover (the binary resolves into `Cellar/pourover/<version>/bin`), neither command touches the binary, even with `--force`. Replacing it would leave Homebrew's record of the installed version wrong. `self-update` prints `brew upgrade pourover` and exits 0, and `upgrade` skips the self-update step with a note and goes on to upgrade packages. Run `brew upgrade pourover` to update PourOver itself. `apply` and `upgrade --prune` also leave the `pourover` formula and the `chasebank87/tap` tap installed even when `packages.lua` does not declare them, so PourOver never uninstalls itself.
 
 `apply` only installs missing packages (`HOMEBREW_NO_INSTALL_UPGRADE`). Retired cask tokens show `cask renamed: …` — update `packages.lua`; apply will not keep re-installing the old name. Auto-updating casks that are already current on disk are skipped; use `brew upgrade --cask --greedy` for those.
 

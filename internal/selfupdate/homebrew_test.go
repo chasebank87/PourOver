@@ -118,11 +118,16 @@ func TestCheckAndApply_RefusesHomebrewKeg(t *testing.T) {
 	clearTokens(t)
 	root, kegExe := fakeKeg(t)
 	for _, exe := range []string{kegExe, filepath.Join(root, "bin", "pourover")} {
-		for _, force := range []bool{false, true} {
+		// "dev" covers a keg built without the release version ldflag: it
+		// must get the Homebrew error, not ErrDevBuild.
+		for _, tc := range []struct {
+			current string
+			force   bool
+		}{{"0.1.0", false}, {"0.1.0", true}, {"dev", false}, {"dev", true}} {
 			client := newFakeRelease(t, []byte("new-binary"))
-			res, err := CheckAndApply(Options{Current: "0.1.0", Executable: exe, Client: client, Force: force})
+			res, err := CheckAndApply(Options{Current: tc.current, Executable: exe, Client: client, Force: tc.force})
 			if !errors.Is(err, ErrHomebrewManaged) {
-				t.Fatalf("exe=%s force=%v: err = %v, want ErrHomebrewManaged", exe, force, err)
+				t.Fatalf("exe=%s current=%s force=%v: err = %v, want ErrHomebrewManaged", exe, tc.current, tc.force, err)
 			}
 			if res.Updated {
 				t.Fatal("must not report Updated for a Homebrew keg")
@@ -138,5 +143,19 @@ func TestCheckAndApply_RefusesHomebrewKeg(t *testing.T) {
 				t.Fatalf("keg binary changed: %q", got)
 			}
 		}
+	}
+}
+
+func TestCheckAndApply_RefusesRunningHomebrewKeg(t *testing.T) {
+	clearTokens(t)
+	root, _ := fakeKeg(t)
+	stubExecutable(t, filepath.Join(root, "bin", "pourover"), nil)
+	client := newFakeRelease(t, []byte("new-binary"))
+	_, err := CheckAndApply(Options{Current: "dev", Client: client})
+	if !errors.Is(err, ErrHomebrewManaged) {
+		t.Fatalf("err = %v, want ErrHomebrewManaged", err)
+	}
+	if len(client.apiAuth) != 0 {
+		t.Fatal("must not contact GitHub for a Homebrew keg")
 	}
 }
