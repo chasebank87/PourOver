@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 
 	"github.com/chasebank87/PourOver/internal/config"
 	"github.com/chasebank87/PourOver/internal/discovery"
 	"github.com/chasebank87/PourOver/internal/exec"
 	"github.com/chasebank87/PourOver/internal/plan"
+	"github.com/chasebank87/PourOver/internal/selfupdate"
 )
 
 // UpgradeOptions configures package upgrade execution (not self-update).
@@ -22,6 +25,18 @@ type UpgradeOptions struct {
 	// BeforeAuth parks fancy UI (or hands the terminal over, in the TUI)
 	// before the sudo password prompt that precedes cask upgrades.
 	BeforeAuth func()
+}
+
+// UpgradePlanOptions configures BuildUpgradePlan and PreviewUpgradePlan.
+type UpgradePlanOptions struct {
+	// IncludeSelf upgrades pourover itself when Homebrew installed the
+	// running binary and the pourover formula is outdated, even when
+	// packages.lua does not declare it. This is how upgrade updates a
+	// Homebrew install: self-update must not replace a file in the Cellar,
+	// so brew upgrades it like any other formula.
+	IncludeSelf bool
+	// Warn receives non-fatal problems, such as a failed `brew update`.
+	Warn func(string)
 }
 
 // UpgradeResult summarizes brew/mas upgrade outcomes for declared outdated packages.
@@ -40,20 +55,20 @@ type UpgradeResult struct {
 // A failed `brew update` does not stop the upgrade: brew exits non-zero when
 // any single tap fails to fetch (for example a tap whose repository was
 // deleted) even though the other taps refreshed. The failure is passed to
-// warn (when non-nil) and planning continues with the index brew has.
+// opts.Warn (when non-nil) and planning continues with the index brew has.
 // Cancellation is still returned as an error.
-func BuildUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner, warn func(string)) (plan.Plan, error) {
-	return buildUpgradePlan(ctx, configPath, runner, masRunner, true, warn)
+func BuildUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner, opts UpgradePlanOptions) (plan.Plan, error) {
+	return buildUpgradePlan(ctx, configPath, runner, masRunner, true, opts)
 }
 
 // PreviewUpgradePlan is BuildUpgradePlan without `brew update`, for dry runs:
 // `brew update` rewrites Homebrew's local index, so a preview must not run it.
 // Outdated detection uses whatever index Homebrew already has.
-func PreviewUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner) (plan.Plan, error) {
-	return buildUpgradePlan(ctx, configPath, runner, masRunner, false, nil)
+func PreviewUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner, opts UpgradePlanOptions) (plan.Plan, error) {
+	return buildUpgradePlan(ctx, configPath, runner, masRunner, false, opts)
 }
 
-func buildUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner, refreshBrew bool, warn func(string)) (plan.Plan, error) {
+func buildUpgradePlan(ctx context.Context, configPath string, runner discovery.Runner, masRunner discovery.MasRunner, refreshBrew bool, opts UpgradePlanOptions) (plan.Plan, error) {
 	manifest, err := config.LoadManifest(configPath)
 	if err != nil {
 		return plan.Plan{}, fmt.Errorf("load config: %w", err)
@@ -65,8 +80,8 @@ func buildUpgradePlan(ctx context.Context, configPath string, runner discovery.R
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return plan.Plan{}, errors.Join(err, ctxErr)
 			}
-			if warn != nil {
-				warn(fmt.Sprintf("%v (continuing with the existing Homebrew index)", err))
+			if opts.Warn != nil {
+				opts.Warn(fmt.Sprintf("%v (continuing with the existing Homebrew index)", err))
 			}
 		}
 	}
@@ -106,7 +121,25 @@ func buildUpgradePlan(ctx context.Context, configPath string, runner discovery.R
 		}
 	}
 
-	return plan.BuildUpgradePlan(manifest.Packages, brewState, masState), nil
+	desired := manifest.Packages
+	if opts.IncludeSelf && homebrewManagedFn() {
+		// plan.BuildUpgradePlan only upgrades what is installed and outdated
+		// and skips names already declared, so adding the formula is a no-op
+		// when pourover is current or packages.lua already lists it.
+		desired.Formulae = append(slices.Clone(desired.Formulae), selfupdate.HomebrewFormula)
+	}
+	return plan.BuildUpgradePlan(desired, brewState, masState), nil
+}
+
+// UpgradesSelf reports whether p upgrades the pourover formula.
+func UpgradesSelf(p plan.Plan) bool {
+	for _, a := range p.Actions {
+		name := strings.ToLower(a.Name)
+		if a.Type == plan.ActionFormulaUpgrade && (name == selfupdate.HomebrewFormula || strings.HasSuffix(name, "/"+selfupdate.HomebrewFormula)) {
+			return true
+		}
+	}
+	return false
 }
 
 // UpgradePackages runs formula_upgrade, cask_upgrade, and mas_upgrade actions.

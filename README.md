@@ -110,7 +110,7 @@ Home screens: Plan, Apply, Upgrade, Doctor (opt-in fixes), History, Backup/Resto
 | `build` | Freeze config into an activation generation (no live writes) |
 | `plan` | Show pending actions (`--json`, `--diff` for unified file diffs, `--exit-code` for 0 = none / 2 = pending / 1 = error, `--prune` to include held-back removes) |
 | `apply` | Reconcile the system (`--dry-run`, `--diff` with `--dry-run`, `--yes`, `--quiet`, `--prune`) |
-| `upgrade` | Self-update pourover (skipped for Homebrew installs), `brew update`, upgrade **outdated** declared brew/mas packages, then reapply (`--dry-run`, `--yes`, `--skip-self-update`, `--quiet`, `--prune`) |
+| `upgrade` | Self-update pourover (Homebrew installs are upgraded with brew instead), `brew update`, upgrade **outdated** declared brew/mas packages, then reapply (`--dry-run`, `--yes`, `--skip-self-update`, `--quiet`, `--prune`) |
 | `self-update` | Replace the pourover binary from the latest GitHub Release (`--force` to replace a development build). Homebrew installs print `brew upgrade pourover` instead |
 | `doctor` | Check PATH, brew, config, state dir, `activations.json`, iCloud, git sync (`--json`). Text output shows paths under your home directory as `~/…`; `--json` keeps absolute paths. Ends with `All checks passed.`, or `All checks passed (1 warning).` / `(N warnings).` when some checks only warn |
 | `backup` | Force a local state snapshot (+ iCloud mirror when enabled). File backups are `backups` |
@@ -305,7 +305,7 @@ pourover upgrade --skip-self-update
 
 `self-update` and the self-update step of `upgrade` verify the downloaded archive against the release's `checksums.txt` and abort on a missing or mismatched checksum. Development builds (version `dev` or any non-release version) are not replaced: `upgrade` skips the step with a note, and `self-update` refuses unless you pass `--force`.
 
-When Homebrew installed pourover (the binary resolves into `Cellar/pourover/<version>/bin`), neither command touches the binary, even with `--force`. Replacing it would leave Homebrew's record of the installed version wrong. `self-update` prints `brew upgrade pourover` and exits 0, and `upgrade` skips the self-update step with a note and goes on to upgrade packages. Run `brew upgrade pourover` to update PourOver itself. `apply` and `upgrade --prune` also leave the `pourover` formula and the `chasebank87/tap` tap installed even when `packages.lua` does not declare them, so PourOver never uninstalls itself.
+When Homebrew installed pourover (the binary resolves into `Cellar/pourover/<version>/bin`), neither command touches the binary, even with `--force`. Replacing it would leave Homebrew's record of the installed version wrong. `self-update` prints `brew upgrade pourover` and exits 0. `upgrade` skips the GitHub download and upgrades the `pourover` formula with brew alongside your packages when it is outdated, even if `packages.lua` does not declare it. The new version takes effect on the next run. `--skip-self-update` leaves an undeclared `pourover` formula alone. `apply` and `upgrade --prune` also leave the `pourover` formula and the `chasebank87/tap` tap installed even when `packages.lua` does not declare them, so PourOver never uninstalls itself.
 
 `apply` only installs missing packages (`HOMEBREW_NO_INSTALL_UPGRADE`). Retired cask tokens show `cask renamed: …` — update `packages.lua`; apply will not keep re-installing the old name. Auto-updating casks that are already current on disk are skipped; use `brew upgrade --cask --greedy` for those.
 

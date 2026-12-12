@@ -590,11 +590,12 @@ var (
 )
 
 // upgradeSelfUpdateLines runs the upgrade's self-update step with the same
-// rules as the CLI: Homebrew-managed installs and development builds are
-// skipped, and a failure is only a warning (package upgrades continue).
+// rules as the CLI: development builds are skipped, and a failure is only a
+// warning (package upgrades continue). A Homebrew-managed install is left to
+// the package step, which upgrades the pourover formula with brew.
 func upgradeSelfUpdateLines(current string, w io.Writer) []string {
 	if homebrewManagedFn() {
-		return []string{fmt.Sprintf("Skipping self-update: Homebrew manages pourover; run `%s` to update it.", selfupdate.HomebrewUpgradeHint)}
+		return nil
 	}
 	if !selfupdate.IsReleaseVersion(current) {
 		return []string{fmt.Sprintf("Skipping self-update: development build (version %q); use Self-update with a release build or `pourover self-update --force`.", current)}
@@ -631,8 +632,11 @@ func runUpgradeFlow(env *runEnv, stateDir string) {
 	}
 
 	env.send(phaseMsg{phase: "brew update"})
-	upPlan, err := engine.BuildUpgradePlan(env.ctx, env.m.configPath, env.runner, nil, func(msg string) {
-		env.line("warning: " + msg)
+	upPlan, err := engine.BuildUpgradePlan(env.ctx, env.m.configPath, env.runner, nil, engine.UpgradePlanOptions{
+		IncludeSelf: true,
+		Warn: func(msg string) {
+			env.line("warning: " + msg)
+		},
 	})
 	if err != nil {
 		env.done("", err)
@@ -645,6 +649,9 @@ func runUpgradeFlow(env *runEnv, stateDir string) {
 		env.line("No package upgrades.")
 	} else {
 		upResult, upErr = engine.UpgradePackages(env.ctx, env.runner, upPlan, env.upgradeOptions())
+		if engine.UpgradesSelf(upPlan) && upResult.Failures == 0 && upErr == nil {
+			env.line(selfupdate.HomebrewUpgradedNote)
+		}
 	}
 	if err := env.ctx.Err(); err != nil {
 		env.done(formatUpgradeSummary(upResult), errors.Join(upErr, err))

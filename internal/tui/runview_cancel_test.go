@@ -304,8 +304,8 @@ func TestUpgradeSelfUpdateLines_HomebrewSkipped(t *testing.T) {
 		t.Fatal("self-update must not run for a Homebrew install")
 		return selfupdate.Result{}, nil
 	}
-	lines := upgradeSelfUpdateLines("1.2.3", io.Discard)
-	if len(lines) != 1 || !strings.Contains(lines[0], "Homebrew manages pourover") || !strings.Contains(lines[0], "brew upgrade pourover") {
+	// brew upgrades pourover in the package step; nothing to say here.
+	if lines := upgradeSelfUpdateLines("1.2.3", io.Discard); len(lines) != 0 {
 		t.Fatalf("homebrew: %v", lines)
 	}
 }

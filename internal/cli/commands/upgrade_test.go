@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/chasebank87/PourOver/internal/engine"
 	"github.com/chasebank87/PourOver/internal/plan"
 	"github.com/chasebank87/PourOver/internal/selfupdate"
 	"github.com/spf13/cobra"
@@ -100,12 +101,9 @@ func TestUpgradeSelfUpdate_HomebrewSkipped(t *testing.T) {
 	for _, current := range []string{"0.3.0", "dev"} {
 		cmd, out, errOut := newBufferedCmd()
 		upgradeSelfUpdate(cmd, current)
-		if !strings.Contains(errOut.String(), "Skipping self-update: Homebrew manages pourover") ||
-			!strings.Contains(errOut.String(), "brew upgrade pourover") {
-			t.Fatalf("stderr = %q", errOut.String())
-		}
-		if n := strings.Count(strings.TrimSpace(errOut.String()), "\n"); n != 0 {
-			t.Fatalf("note should be one line, got %q", errOut.String())
+		// brew upgrades pourover in the package step; nothing to say here.
+		if errOut.Len() != 0 {
+			t.Fatalf("stderr = %q, want empty", errOut.String())
 		}
 		if out.Len() != 0 {
 			t.Fatalf("stdout = %q, want empty", out.String())
@@ -253,7 +251,7 @@ func TestUpgradePlanFor_DryRunSkipsBrewUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	dry := &brewUpdateRecorder{stubBrewRunner: stubBrewRunner{formulae: "git\n"}}
-	p, err := upgradePlanFor(context.Background(), configPath, dry, true, nil)
+	p, err := upgradePlanFor(context.Background(), configPath, dry, true, engine.UpgradePlanOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +263,7 @@ func TestUpgradePlanFor_DryRunSkipsBrewUpdate(t *testing.T) {
 	}
 
 	live := &brewUpdateRecorder{stubBrewRunner: stubBrewRunner{formulae: "git\n"}}
-	if _, err := upgradePlanFor(context.Background(), configPath, live, false, nil); err != nil {
+	if _, err := upgradePlanFor(context.Background(), configPath, live, false, engine.UpgradePlanOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if !live.updated {
