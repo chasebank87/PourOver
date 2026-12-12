@@ -53,7 +53,7 @@ func TestBuildUpgradePlan_FromFixture(t *testing.T) {
 		outdatedCasks:    "raycast\n",
 		outdatedSet:      true,
 	}
-	p, err := BuildUpgradePlan(context.Background(), configPath, runner, nil, nil)
+	p, err := BuildUpgradePlan(context.Background(), configPath, runner, nil, UpgradePlanOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +416,7 @@ func TestBuildUpgradePlan_RunsBrewUpdateFirst(t *testing.T) {
 			outdatedSet:      true,
 		},
 	}
-	if _, err := BuildUpgradePlan(context.Background(), configPath, runner, nil, nil); err != nil {
+	if _, err := BuildUpgradePlan(context.Background(), configPath, runner, nil, UpgradePlanOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if !runner.updated {
@@ -457,9 +457,9 @@ func TestBuildUpgradePlan_BrewUpdateFailureWarnsAndContinues(t *testing.T) {
 		updateErr: errors.New("brew update: exit status 1: Error: example/homebrew-gone does not exist!"),
 	}
 	var warnings []string
-	p, err := BuildUpgradePlan(context.Background(), configPath, runner, nil, func(msg string) {
+	p, err := BuildUpgradePlan(context.Background(), configPath, runner, nil, UpgradePlanOptions{Warn: func(msg string) {
 		warnings = append(warnings, msg)
-	})
+	}})
 	if err != nil {
 		t.Fatalf("BuildUpgradePlan: %v", err)
 	}
@@ -470,7 +470,7 @@ func TestBuildUpgradePlan_BrewUpdateFailureWarnsAndContinues(t *testing.T) {
 		t.Fatalf("expected git upgrade after failed brew update, got %+v", p.Actions)
 	}
 	// nil warn must not panic.
-	if _, err := BuildUpgradePlan(context.Background(), configPath, runner, nil, nil); err != nil {
+	if _, err := BuildUpgradePlan(context.Background(), configPath, runner, nil, UpgradePlanOptions{}); err != nil {
 		t.Fatalf("nil warn: %v", err)
 	}
 }
@@ -484,7 +484,7 @@ func TestBuildUpgradePlan_BrewUpdateCancelledReturnsError(t *testing.T) {
 		onUpdate:       cancel,
 	}
 	warned := false
-	_, err := BuildUpgradePlan(ctx, configPath, runner, nil, func(string) { warned = true })
+	_, err := BuildUpgradePlan(ctx, configPath, runner, nil, UpgradePlanOptions{Warn: func(string) { warned = true }})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
@@ -540,7 +540,7 @@ func TestBuildUpgradePlan_MasMissingSoftContinue(t *testing.T) {
 		outdatedSet:      true,
 	}
 	mas := &stubMasRunner{err: &exec.Error{Name: "mas", Err: exec.ErrNotFound}}
-	p, err := BuildUpgradePlan(context.Background(), configPath, runner, mas, nil)
+	p, err := BuildUpgradePlan(context.Background(), configPath, runner, mas, UpgradePlanOptions{})
 	if err != nil {
 		t.Fatalf("BuildUpgradePlan: %v", err)
 	}

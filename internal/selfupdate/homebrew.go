@@ -16,6 +16,10 @@ const HomebrewTap = "chasebank87/tap"
 // HomebrewUpgradeHint is the command that updates a Homebrew-managed pourover.
 const HomebrewUpgradeHint = "brew upgrade " + HomebrewFormula
 
+// HomebrewUpgradedNote is printed after upgrade has upgraded a
+// Homebrew-managed pourover with brew.
+const HomebrewUpgradedNote = "Homebrew upgraded pourover; the new version takes effect on the next run."
+
 // ErrHomebrewManaged is returned by CheckAndApply when the binary lives in a
 // Homebrew keg. Homebrew owns that file: replacing it in place would leave
 // Homebrew's record of the installed version wrong.
